@@ -1,8 +1,10 @@
 //! Native Shell (NSH) cross-platform desktop UI crate for Ecclesia Vanity.
 
 pub mod format;
+pub mod privacy_shield;
+pub mod settings;
 pub mod state;
-mod ui;
+pub mod ui;
 
 use nsh_base::tokens_of;
 use nsh_core::{
@@ -10,7 +12,14 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::state::AppController;
+use crate::{
+    settings::AppSettings,
+    state::AppController,
+    ui::{
+        controls::{Press, Segmented, Toggle},
+        icons::Icon,
+    },
+};
 
 /// Application identifier shared with `app/nsh.json` and platform data directories.
 pub const APP_ID: &str = "com.ecclesiavanity.app";
@@ -20,23 +29,52 @@ const THEME_JSON: &str = include_str!("../../../app/themes/default.json");
 #[native_module("ecclesia_vanity/app")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+    registry.register::<Press>();
+    registry.register::<Toggle>();
+    registry.register::<Segmented>();
+    registry.register::<Icon>();
 }
 
 /// Root NSH desktop component for Ecclesia Vanity.
+///
+/// Activates OS screen-capture protection ("Privacy Shield") on mount and on the first painted
+/// frame, installs the window-unfocus secret auto-mask guard, and renders the tactile workbench.
 #[component]
 pub fn App() -> impl IntoElement {
     let ctrl = AppController::new();
-    let content = move || ui::workbench(ctrl.clone());
-    app_window().id("main").content(content)
+    ctrl.install_lifecycle_privacy_guard();
+
+    let content = move || {
+        // Apply OS window display affinity immediately and again on the first painted frame
+        // so newly created native windows are protected against screen capture from frame 1.
+        let _ = privacy_shield::refresh_process_windows();
+        spawn(async {
+            next_frame().await;
+            let _ = privacy_shield::refresh_process_windows();
+        });
+        ui::workbench(ctrl.clone())
+    };
+
+    app_window()
+        .id("main")
+        .title("Ecclesia Vanity")
+        .default_size(size(px(1280.0), px(820.0)))
+        .content(content)
 }
 
-/// Constructs the configured NSH [`Root`] with Ecclesia Vanity's design tokens and dark default.
+/// Constructs the configured NSH [`Root`] with Ecclesia Vanity's design tokens and saved appearance.
 #[must_use]
 pub fn root() -> Root {
+    let saved = AppSettings::load_from(&AppSettings::default_path());
     let tokens = tokens_of(Some(THEME_JSON)).unwrap_or_default();
     Root::of::<App>()
         .tokens(tokens)
-        .appearance(Appearance::Dark)
+        .app_id(APP_ID)
+        .appearance(if saved.dark_mode {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        })
 }
 
 #[cfg(test)]
@@ -47,7 +85,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_workbench_renders_and_switches_modes_and_tabs() {
+    fn headless_workbench_renders_gallery_controls_and_privacy_shield() {
+        let prev = privacy_shield::is_active();
         let mut app = Headless::start(EngineConfig::new(windowed_root::<App>()))
             .expect("start headless NSH engine");
 
@@ -56,12 +95,15 @@ mod tests {
         app.wait_for("Start Search")
             .expect("renders primary action button");
         app.wait_for("1. Wallet Mode & Derivation")
-            .expect("renders mode config section");
+            .expect("renders mode config card");
         app.wait_for("2. Vanity Filter & Target")
-            .expect("renders filter config section");
+            .expect("renders filter config card");
         app.wait_for("3. Compute Hardware")
-            .expect("renders compute hardware section");
+            .expect("renders hardware config card");
+        app.wait_for("4. Privacy & Capture Shield")
+            .expect("renders privacy shield card");
 
+        // Switch between Mnemonic and Private Key modes via spring Segmented control.
         app.press("Private Key Only")
             .expect("switches to direct private key mode");
         app.press("BIP-39 Mnemonic")
@@ -69,8 +111,24 @@ mod tests {
         app.wait_for("Seed Length")
             .expect("shows seed length selector in mnemonic mode");
 
+        // Toggle secrets visibility and verify Privacy Lock re-masks them cleanly.
         app.press("Reveal Secrets").expect("reveals secrets");
         app.wait_for("Hide Secrets")
             .expect("button toggles to Hide Secrets");
+        app.press("Lock").expect("invokes Privacy Lock");
+        app.wait_for("Reveal Secrets")
+            .expect("Privacy Lock re-masks secrets");
+
+        // Toggle OS Privacy Shield directly from the top bar pill.
+        app.press("Shield ON")
+            .expect("disables Privacy Shield from header");
+        app.wait_for("Shield OFF")
+            .expect("header updates to Shield OFF");
+        app.press("Shield OFF")
+            .expect("re-enables Privacy Shield from header");
+        app.wait_for("Shield ON")
+            .expect("header updates back to Shield ON");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev);
     }
 }

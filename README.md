@@ -33,9 +33,10 @@ EcclesiaVanity/
 - **Vanity Filtering & Difficulty Estimation**:
   - Supports hexadecimal `--prefix`, `--suffix`, `--contains` (any or `--strict` all), and `--regex` (with safe literal hint extraction for GPU pre-filtering).
   - Computes real-time expected attempts and ETA estimates.
-- **Local SQLite WAL Vault & Safe Secret Handling**:
+- **Local SQLite WAL Vault & Built-in Privacy Protections**:
   - Persists verified matches locally in SQLite3 WAL mode with search, deletion, and CSV/JSON export.
-  - Desktop UI masks mnemonics and private keys by default with an explicit reveal toggle and one-click clipboard copy; `Wallet` wipes sensitive memory on drop and redacts secrets in `Debug`.
+  - **OS Privacy Shield (Prevent Screenshots & Capture)**: Enabled by default on desktop via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on Windows 10/11 and `NSWindowSharingNone` on macOS, with instant zero-restart toggle and persisted settings.
+  - **Clipboard & Focus Hygiene**: Optional 30-second automatic clipboard clearing after copying seeds or private keys, automatic secret re-masking when the window loses focus, one-click Privacy Lock, redacted `Debug`, and `Zeroize` memory wiping on drop.
 
 ## GPU vs CPU Speed Characteristics
 
@@ -52,6 +53,10 @@ EcclesiaVanity/
 ### Build & Run Desktop App
 
 ```bash
+# Run directly with Native Shell CLI (`nsh` 0.10+)
+nsh run app
+
+# Or build and run the standalone native desktop binary
 cargo run --release -p ecclesia-vanity-app
 ```
 
@@ -75,6 +80,7 @@ cargo run --release -p ecclesia-vanity-cli -- -n 0 --export-csv wallets.csv --ex
 
 ```bash
 cargo xtask verify
+cargo xtask nsh-check
 cargo xtask audit
 ```
 

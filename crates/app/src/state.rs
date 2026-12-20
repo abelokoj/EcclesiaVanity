@@ -1,11 +1,12 @@
-//! Application state, background GPU/CPU search orchestration, vault persistence, and file actions.
+//! Application state, background GPU/CPU search orchestration, Privacy Shield coordination,
+//! clipboard auto-wipe timer, vault persistence, and file dialogs.
 
 use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -21,10 +22,11 @@ use ecclesia_vanity_gpu::{
 use ecclesia_vanity_store::{StoredWallet, VaultStore, load_passphrases_from_file};
 use nsh_core::{
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    platform::Lifecycle,
     prelude::*,
 };
 
-use crate::APP_ID;
+use crate::{APP_ID, privacy_shield, settings::AppSettings};
 
 /// Active tab in the right-hand results workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,36 +139,69 @@ pub struct AppController {
     /// Live filter query for the SQLite vault tab.
     pub vault_search: Signal<String>,
 
-    /// Dark appearance flag (`true` = dark studio theme, `false` = crisp light theme).
+    /// Native OS screen-capture protection state ("Privacy Shield").
+    pub prevent_screen_capture: Signal<bool>,
+    /// Short OS protection mode label (e.g. `Exclude from Capture`, `NSWindowSharingNone`, `Off`).
+    pub shield_mode_label: Signal<String>,
+    /// Automatically wipe sensitive clipboard entries after copying.
+    pub auto_clear_clipboard: Signal<bool>,
+    /// Remaining seconds before copied secret is cleared from clipboard (`None` = idle).
+    pub clipboard_countdown: Signal<Option<u64>>,
+    /// Automatically mask revealed secrets when the window loses focus.
+    pub auto_mask_on_blur: Signal<bool>,
+
+    /// Dark appearance flag (`true` = dark graphite, `false` = crisp paper light).
     pub dark_mode: Signal<bool>,
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
     pub error_message: Signal<Option<String>>,
 
+    /// Configured auto-clear delay in seconds.
+    clipboard_clear_secs: u64,
+    /// Monotonic counter invalidating earlier clipboard auto-clear timers on new copies.
+    clipboard_gen: Arc<AtomicU64>,
     /// Path to the SQLite vault database.
     vault_path: PathBuf,
+    /// Optional settings file path (`None` in ephemeral unit tests).
+    settings_path: Option<PathBuf>,
     /// Handle to the active background run, if running.
     active_run: Arc<Mutex<Option<Arc<ActiveRun>>>>,
 }
 
 impl AppController {
-    /// Creates and initializes a new controller with live OpenCL discovery and SQLite vault load.
+    /// Creates and initializes a new controller with live OpenCL discovery, saved privacy settings,
+    /// and SQLite vault load.
     #[must_use]
     pub fn new() -> Self {
         let vault_path = resolve_vault_path();
-        Self::with_vault_path(vault_path)
+        let settings_path = AppSettings::default_path();
+        let saved = AppSettings::load_from(&settings_path);
+        Self::with_paths(vault_path, Some(settings_path), saved)
     }
 
-    /// Creates a controller backed by an explicit SQLite vault path (useful for tests).
+    /// Creates a controller with explicit paths and settings (ideal for isolated tests).
     #[must_use]
-    pub fn with_vault_path(vault_path: PathBuf) -> Self {
+    pub fn with_paths(
+        vault_path: PathBuf,
+        settings_path: Option<PathBuf>,
+        saved: AppSettings,
+    ) -> Self {
         let devices = list_devices().unwrap_or_default();
         let has_gpu = !devices.is_empty();
+        let shield_report =
+            privacy_shield::apply_screen_capture_protection(saved.prevent_screen_capture);
         let initial_status = if has_gpu {
-            format!("Ready - detected {} OpenCL GPU(s)", devices.len())
+            format!(
+                "Ready - {} OpenCL GPU(s) detected | Privacy Shield {}",
+                devices.len(),
+                if shield_report.enabled { "ON" } else { "OFF" }
+            )
         } else {
-            "Ready - CPU engine active (no OpenCL GPU detected)".to_owned()
+            format!(
+                "Ready - CPU engine active | Privacy Shield {}",
+                if shield_report.enabled { "ON" } else { "OFF" }
+            )
         };
 
         let ctrl = Self {
@@ -200,14 +235,130 @@ impl AppController {
             vault_rows: signal(Vec::new()),
             vault_total: signal(0),
             vault_search: signal(String::new()),
-            dark_mode: signal(true),
+            prevent_screen_capture: signal(saved.prevent_screen_capture),
+            shield_mode_label: signal(shield_report.mode_label.to_owned()),
+            auto_clear_clipboard: signal(saved.auto_clear_clipboard),
+            clipboard_countdown: signal(None),
+            auto_mask_on_blur: signal(saved.auto_mask_on_blur),
+            dark_mode: signal(saved.dark_mode),
             status_message: signal(initial_status),
             error_message: signal(None),
+            clipboard_clear_secs: saved.clipboard_clear_secs.max(5),
+            clipboard_gen: Arc::new(AtomicU64::new(0)),
             vault_path,
+            settings_path,
             active_run: Arc::new(Mutex::new(None)),
         };
         ctrl.refresh_vault();
         ctrl
+    }
+
+    /// Installs a reactive lifecycle watcher that hides revealed secrets when the app loses focus.
+    pub fn install_lifecycle_privacy_guard(&self) {
+        let auto_mask = self.auto_mask_on_blur;
+        let reveal = self.reveal_secrets;
+        let status = self.status_message;
+        effect(move || {
+            let state = lifecycle();
+            if state != Lifecycle::Active && auto_mask.get_untracked() && reveal.get_untracked() {
+                reveal.set(false);
+                status.set("Secrets automatically masked when window lost focus".to_owned());
+            }
+        });
+    }
+
+    /// Persists current privacy and appearance settings atomically when a settings file is active.
+    fn persist_settings(&self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let snapshot = AppSettings {
+            prevent_screen_capture: self.prevent_screen_capture.get_untracked(),
+            auto_clear_clipboard: self.auto_clear_clipboard.get_untracked(),
+            clipboard_clear_secs: self.clipboard_clear_secs,
+            auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
+            dark_mode: self.dark_mode.get_untracked(),
+        };
+        let _ = snapshot.save_to(path);
+    }
+
+    /// Applies OS screen-capture protection instantaneously without restarting.
+    pub fn set_privacy_shield(&self, enabled: bool) {
+        let report = privacy_shield::apply_screen_capture_protection(enabled);
+        batch(|| {
+            self.prevent_screen_capture.set(report.enabled);
+            self.shield_mode_label.set(report.mode_label.to_owned());
+            self.status_message
+                .set(privacy_shield::status_message(report).to_owned());
+        });
+        self.persist_settings();
+    }
+
+    /// Toggles OS screen-capture protection on or off immediately.
+    pub fn toggle_privacy_shield(&self) {
+        let next = !self.prevent_screen_capture.get_untracked();
+        self.set_privacy_shield(next);
+    }
+
+    /// Updates automatic clipboard clearing after copying sensitive material.
+    pub fn set_auto_clear_clipboard(&self, enabled: bool) {
+        self.auto_clear_clipboard.set(enabled);
+        if !enabled {
+            self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+            self.clipboard_countdown.set(None);
+        }
+        self.status_message.set(if enabled {
+            format!(
+                "Auto-clear clipboard enabled ({}s timer for copied secrets)",
+                self.clipboard_clear_secs
+            )
+        } else {
+            "Auto-clear clipboard disabled".to_owned()
+        });
+        self.persist_settings();
+    }
+
+    /// Updates automatic secret masking when the app leaves foreground focus.
+    pub fn set_auto_mask_on_blur(&self, enabled: bool) {
+        self.auto_mask_on_blur.set(enabled);
+        self.status_message.set(if enabled {
+            "Auto-mask on window unfocus enabled".to_owned()
+        } else {
+            "Auto-mask on window unfocus disabled".to_owned()
+        });
+        self.persist_settings();
+    }
+
+    /// Immediately hides all revealed secrets, wipes the clipboard, and enforces Privacy Shield.
+    pub fn lock_privacy(&self) {
+        self.reveal_secrets.set(false);
+        self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        self.clipboard_countdown.set(None);
+        let report = privacy_shield::apply_screen_capture_protection(true);
+        batch(|| {
+            self.prevent_screen_capture.set(report.enabled);
+            self.shield_mode_label.set(report.mode_label.to_owned());
+        });
+        self.persist_settings();
+
+        let status = self.status_message;
+        spawn(async move {
+            let _ = set_clipboard_text(String::new()).await;
+            status.set(
+                "Privacy Lock applied: secrets masked, clipboard cleared, shield ON".to_owned(),
+            );
+        });
+    }
+
+    /// Immediately clears the OS clipboard and cancels any pending auto-clear timer.
+    pub fn clear_clipboard_now(&self) {
+        self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        self.clipboard_countdown.set(None);
+        let status = self.status_message;
+        spawn(async move {
+            let _ = set_clipboard_text(String::new()).await;
+            status.set("Clipboard cleared".to_owned());
+        });
     }
 
     /// Builds a [`VanitySpec`] from the current reactive filter signals.
@@ -315,7 +466,7 @@ impl AppController {
         }
     }
 
-    /// Toggles dark/light theme live via NSH's color scheme controller.
+    /// Toggles dark/light theme live via NSH's color scheme controller and saves preference.
     pub fn toggle_appearance(&self) {
         let next_dark = !self.dark_mode.get_untracked();
         self.dark_mode.set(next_dark);
@@ -324,6 +475,7 @@ impl AppController {
         } else {
             Appearance::Light
         });
+        self.persist_settings();
     }
 
     /// Reloads persisted wallets from the SQLite vault using the current search query.
@@ -372,12 +524,38 @@ impl AppController {
             .set("Cleared live session matches".to_owned());
     }
 
-    /// Copies text to the OS clipboard and posts confirmation to the status bar.
-    pub fn copy_text(&self, label: &'static str, value: String) {
+    /// Copies text to the OS clipboard; when `is_secret` and auto-clear are enabled, schedules
+    /// an automatic clipboard wipe with a live countdown.
+    pub fn copy_text(&self, label: &'static str, value: String, is_secret: bool) {
         let status = self.status_message;
+        let auto_clear = is_secret && self.auto_clear_clipboard.get_untracked();
+        let clear_secs = self.clipboard_clear_secs;
+        let countdown = self.clipboard_countdown;
+        let gen_counter = Arc::clone(&self.clipboard_gen);
+        let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+
         spawn(async move {
             let _ = set_clipboard_text(value).await;
-            status.set(format!("Copied {label} to clipboard"));
+            if !auto_clear {
+                countdown.set(None);
+                status.set(format!("Copied {label} to clipboard"));
+                return;
+            }
+            status.set(format!(
+                "Copied {label} to clipboard (auto-clearing in {clear_secs}s)"
+            ));
+            for remaining in (1..=clear_secs).rev() {
+                if gen_counter.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                countdown.set(Some(remaining));
+                timer(Duration::from_secs(1)).await;
+            }
+            if gen_counter.load(Ordering::Acquire) == my_gen {
+                let _ = set_clipboard_text(String::new()).await;
+                countdown.set(None);
+                status.set("Sensitive clipboard entry automatically cleared".to_owned());
+            }
         });
     }
 
@@ -607,7 +785,6 @@ impl AppController {
                 .set(format!("Running on {engine_label}..."));
         });
 
-        // Spawn dedicated worker coordinator OS thread.
         thread::spawn(move || {
             let store_lock = if run_mode == RunMode::Live {
                 VaultStore::open(&vault_path).ok().map(Mutex::new)
@@ -653,7 +830,6 @@ impl AppController {
             }
         });
 
-        // Spawn lightweight UI-thread telemetry poller (10 Hz).
         let ctrl = self.clone();
         spawn(async move {
             loop {

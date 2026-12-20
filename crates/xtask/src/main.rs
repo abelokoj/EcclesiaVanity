@@ -27,6 +27,10 @@ enum Task {
     Audit,
     /// Build optimized release binaries for CLI and desktop app.
     BuildRelease,
+    /// Validate the Native Shell app manifest and crate via `nsh check app`.
+    NshCheck,
+    /// Launch the Native Shell desktop app in the installed `nsh` host (`nsh run app`).
+    NshRun,
     /// Show CLI usage help.
     Help,
 }
@@ -78,6 +82,8 @@ Commands:
   verify [--online]     Run rustfmt check, clippy (-D warnings), and full workspace tests
   audit                 Scan tracked files for em dashes, hardcoded personal paths, and leaks
   build-release         Compile optimized release binaries (CLI and NSH desktop app)
+  nsh-check             Validate `app/nsh.json` and Rust UI crate using the installed `nsh` CLI
+  nsh-run               Launch `app/` in the installed Native Shell (`nsh`) desktop host
   help                  Show this help message";
 
 fn main() -> ExitCode {
@@ -115,6 +121,26 @@ fn parse_args(args: &[String]) -> Result<Task, TaskError> {
             } else {
                 Err(TaskError::Usage(format!(
                     "unexpected arguments for `build-release`: {}",
+                    rest.join(" ")
+                )))
+            }
+        }
+        "nsh-check" => {
+            if rest.is_empty() {
+                Ok(Task::NshCheck)
+            } else {
+                Err(TaskError::Usage(format!(
+                    "unexpected arguments for `nsh-check`: {}",
+                    rest.join(" ")
+                )))
+            }
+        }
+        "nsh-run" => {
+            if rest.is_empty() {
+                Ok(Task::NshRun)
+            } else {
+                Err(TaskError::Usage(format!(
+                    "unexpected arguments for `nsh-run`: {}",
                     rest.join(" ")
                 )))
             }
@@ -190,6 +216,14 @@ fn run_task(task: Task) -> Result<(), TaskError> {
                 ],
                 &root,
             )
+        }
+        Task::NshCheck => {
+            let root = workspace_root()?;
+            run_checked("nsh", &["check", "app"], &root)
+        }
+        Task::NshRun => {
+            let root = workspace_root()?;
+            run_checked("nsh", &["run", "app"], &root)
         }
     }
 }

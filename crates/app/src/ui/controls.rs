@@ -1,0 +1,333 @@
+//! Spring-animated tactile controls inspired by Native Shell's gallery (`Press`, `Toggle`, `Segmented`).
+
+use nsh_core::{
+    Bounds, Points,
+    element::{JsObject, PropEnum},
+    prelude::*,
+};
+
+use super::theme::{Finish, Finished, colors, inset_shadow, motion, rgb_a};
+
+/// Accessibility role for [`Press`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum PressRole {
+    /// Standard button.
+    #[default]
+    Button,
+    /// Selectable tab.
+    Tab,
+    /// Toggle switch.
+    Switch,
+}
+
+impl PressRole {
+    fn into_a11y(self) -> AccessibilityRole {
+        match self {
+            Self::Button => AccessibilityRole::Button,
+            Self::Tab => AccessibilityRole::Tab,
+            Self::Switch => AccessibilityRole::Switch,
+        }
+    }
+}
+
+/// Props for [`Press`].
+#[derive(Debug, Clone, Copy, PartialEq, Props)]
+pub struct PressProps {
+    /// Pressed scale factor.
+    #[prop(default = 0.97)]
+    pub scale: Prop<f32>,
+    /// Disables presses and dims the control.
+    #[prop(default)]
+    pub disabled: Prop<bool>,
+    /// Accessibility role.
+    #[prop(default)]
+    pub role: Prop<PressRole>,
+    /// Accessibility label.
+    pub label: Prop<Option<SharedString>>,
+    /// Child content.
+    pub children: Children,
+}
+
+/// Events emitted by [`Press`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum PressEvent {
+    /// Triggered on release inside the target bounds.
+    Press,
+}
+
+/// Pressable wrapper that springs cleanly down on press and back up on release.
+#[component]
+pub fn Press(props: PressProps, cx: Scope<PressEvent>) -> impl IntoElement {
+    let scale = animated_value(1.0);
+    view()
+        .bind_scale(&scale)
+        .opacity(move || if props.disabled.get() { 0.45_f32 } else { 1.0 })
+        .disabled(props.disabled)
+        .role(props.role.get_untracked().into_a11y())
+        .when(props.label.with_untracked(Option::is_some), |v| {
+            v.label(move || props.label.get().unwrap_or_default())
+        })
+        .on_press_down(move || {
+            scale.spring(props.scale.get_untracked(), motion::PRESS);
+        })
+        .on_press_up(move || {
+            scale.spring(1.0, motion::PRESS);
+        })
+        .on_press(move || cx.emit(PressEvent::Press))
+        .child(props.children)
+}
+
+/// Props for [`Toggle`].
+#[derive(Debug, Clone, Copy, PartialEq, Props)]
+pub struct ToggleProps {
+    /// Whether the toggle is on.
+    #[prop(default)]
+    pub value: Prop<bool>,
+    /// Whether interaction is disabled.
+    #[prop(default)]
+    pub disabled: Prop<bool>,
+    /// Accessibility label.
+    pub label: Prop<Option<SharedString>>,
+}
+
+/// Events emitted by [`Toggle`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum ToggleEvent {
+    /// Emits the requested next boolean value.
+    Change(bool),
+}
+
+fn knob_pos(on: bool) -> f32 {
+    if on { 1.0 } else { 0.0 }
+}
+
+/// Tactile 46x26 spring-animated toggle switch with a specular glass knob.
+#[component]
+pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
+    let on = animated_value(knob_pos(props.value.get_untracked()));
+    let shown = stored(props.value.get_untracked());
+    effect(move || {
+        let value = props.value.get();
+        if shown.replace(value) != value {
+            on.spring(knob_pos(value), motion::SETTLE);
+        }
+    });
+    let (knob_light, _) = Finish::Knob.shadows();
+    view()
+        .w(px(46.0))
+        .h(px(26.0))
+        .rounded(px(13.0))
+        .p(px(2.5))
+        .border_1()
+        .border_color(colors::BORDER)
+        .finish_shadow(Finish::Track)
+        .opacity(move || if props.disabled.get() { 0.45_f32 } else { 1.0 })
+        .disabled(props.disabled)
+        .role(AccessibilityRole::Switch)
+        .label(move || props.label.get().unwrap_or_default())
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if props.value.get() {
+                nsh_core::Checked::True
+            } else {
+                nsh_core::Checked::False
+            }),
+            disabled: props.disabled.get(),
+            ..AccessibilityState::default()
+        })
+        .hit_slop(EdgeInsets::all(px(6.0)))
+        .on_press(move || {
+            if props.disabled.get_untracked() {
+                return;
+            }
+            let next = !props.value.get_untracked();
+            on.spring(knob_pos(next), motion::SETTLE);
+            cx.emit(ToggleEvent::Change(next));
+        })
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .rounded(px(12.0))
+                .pointer_events(PointerEvents::None)
+                .bind_background(
+                    &on.interpolate_colors(&[0.0, 1.0], &[colors::TRACK, colors::ACCENT_FILL]),
+                ),
+        )
+        .child(
+            view()
+                .size(px(19.0))
+                .rounded(px(9.5))
+                .bg(move || {
+                    if props.value.get() {
+                        colors::ON_ACCENT
+                    } else {
+                        colors::KNOB
+                    }
+                })
+                .bg_linear_to_b()
+                .gradient_from(rgb_a(0xffffff, 0.3))
+                .gradient_to(rgb_a(0xffffff, 0.0))
+                .gradient_to_position(percentage(0.6))
+                .adaptive_shadow(
+                    knob_light.iter().copied(),
+                    [
+                        inset_shadow(1.0, 0.0, rgb_a(0xffffff, 0.2)),
+                        BoxShadow {
+                            offset_x: px(0.0),
+                            offset_y: px(1.0),
+                            blur: px(3.0),
+                            spread: px(0.0),
+                            color: rgb_a(0x000000, 0.4).to_packed(),
+                            inset: false,
+                        },
+                    ],
+                )
+                .bind_translate_x(&on.interpolate(&[0.0, 1.0], &[0.0, 19.0])),
+        )
+}
+
+/// Option item inside [`Segmented`].
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct Segment {
+    /// Segment label text.
+    pub label: SharedString,
+    /// Optional quiet count displayed beside the label.
+    pub count: Option<u32>,
+}
+
+impl Segment {
+    /// Creates a new segment with `label`.
+    #[must_use]
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            count: None,
+        }
+    }
+
+    /// Attaches a quiet tabular count badge.
+    #[must_use]
+    pub fn count(mut self, count: u32) -> Self {
+        self.count = Some(count);
+        self
+    }
+}
+
+/// Props for [`Segmented`].
+#[derive(Debug, Clone, Copy, PartialEq, Props)]
+pub struct SegmentedProps {
+    /// Available segment options.
+    pub options: Prop<Vec<Segment>>,
+    /// Currently selected zero-based index.
+    #[prop(default)]
+    pub selected: Prop<u32>,
+    /// Disables interaction.
+    #[prop(default)]
+    pub disabled: Prop<bool>,
+}
+
+/// Events emitted by [`Segmented`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum SegmentedEvent {
+    /// Selected segment index changed.
+    Change(u32),
+}
+
+/// Equal-width pill selector whose glass indicator springs smoothly across options.
+#[component]
+pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoElement {
+    let width = signal(0.0_f32);
+    let count = computed(move || props.options.with(Vec::len).max(1));
+    let seg_width = computed(move || (width.get() - 6.0) / count.get() as f32);
+    let x = animated_value(0.0);
+    let placed = stored(false);
+    effect(move || {
+        let index = (props.selected.get() as usize).min(count.get() - 1);
+        let to = index as f32 * seg_width.get();
+        if width.get() <= 0.0 {
+            return;
+        }
+        if placed.replace(true) {
+            x.spring(to, motion::SETTLE);
+        } else {
+            x.set(to);
+        }
+    });
+    let height = 34.0_f32;
+    let (track_light, track_dark) = Finish::Track.shadows();
+    let segments = dynamic(move || {
+        props
+            .options
+            .get()
+            .into_iter()
+            .enumerate()
+            .map(|(i, option)| {
+                let i = i as u32;
+                let selected = computed(move || props.selected.get() == i);
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .role(AccessibilityRole::Tab)
+                    .disabled(props.disabled)
+                    .accessibility_state(move || AccessibilityState {
+                        selected: selected.get(),
+                        disabled: props.disabled.get(),
+                        ..AccessibilityState::default()
+                    })
+                    .on_press(move || {
+                        if !props.disabled.get_untracked() {
+                            cx.emit(SegmentedEvent::Change(i));
+                        }
+                    })
+                    .child(
+                        text(option.label)
+                            .number_of_lines(1)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if selected.get() {
+                                    colors::TEXT
+                                } else {
+                                    colors::MUTED
+                                }
+                            }),
+                    )
+                    .children(option.count.map(|c| {
+                        text(c.to_string())
+                            .text_size(px(11.5))
+                            .text_color(colors::FAINT)
+                            .tabular_nums()
+                    }))
+            })
+            .collect::<Vec<_>>()
+    });
+    view()
+        .h(px(height))
+        .flex_row()
+        .p(px(3.0))
+        .rounded(px(height / 2.0))
+        .bg(colors::INSET)
+        .adaptive_shadow(track_light.iter().copied(), track_dark.iter().copied())
+        .border_1()
+        .border_color(colors::BORDER)
+        .opacity(move || if props.disabled.get() { 0.5_f32 } else { 1.0 })
+        .role(AccessibilityRole::Tablist)
+        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .child(
+            view()
+                .absolute()
+                .top(px(3.0))
+                .left(px(3.0))
+                .bottom(px(3.0))
+                .w(move || px(seg_width.get().max(0.0)))
+                .rounded(px((height - 6.0) / 2.0))
+                .finish(Finish::Pill)
+                .border_1()
+                .pointer_events(PointerEvents::None)
+                .bind_translate_x(&x),
+        )
+        .child(segments)
+}

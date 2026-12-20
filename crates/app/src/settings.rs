@@ -1,0 +1,117 @@
+//! Atomic JSON persistence for Ecclesia Vanity privacy and appearance preferences.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::APP_ID;
+
+const SETTINGS_FILE: &str = "settings.json";
+
+/// Persisted user preferences for privacy protections and appearance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Prevent screenshots, screen recording, and screen sharing at the OS window level.
+    pub prevent_screen_capture: bool,
+    /// Automatically wipe sensitive clipboard contents after `clipboard_clear_secs` seconds.
+    pub auto_clear_clipboard: bool,
+    /// Delay in seconds before auto-clearing a copied seed phrase or private key.
+    pub clipboard_clear_secs: u64,
+    /// Automatically re-mask revealed seeds/private keys when the app loses focus.
+    pub auto_mask_on_blur: bool,
+    /// Dark studio appearance (`true` = dark graphite, `false` = crisp paper light).
+    pub dark_mode: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            prevent_screen_capture: true,
+            auto_clear_clipboard: true,
+            clipboard_clear_secs: 30,
+            auto_mask_on_blur: true,
+            dark_mode: true,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Returns the default platform settings path under NSH's application support folder.
+    #[must_use]
+    pub fn default_path() -> PathBuf {
+        nsh_engine::support_dir()
+            .map(|base| base.join(APP_ID))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(SETTINGS_FILE)
+    }
+
+    /// Loads saved preferences from `path`, falling back to secure defaults when missing or invalid.
+    #[must_use]
+    pub fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Atomically writes preferences to `path` via a temporary sibling file and rename.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body)?;
+        if fs::rename(&tmp, path).is_err() {
+            // Windows rename can fail if target exists; fall back to direct overwrite.
+            fs::write(path, fs::read(&tmp)?)?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_enable_privacy_protections_and_roundtrip_atomically() {
+        let defaults = AppSettings::default();
+        assert!(defaults.prevent_screen_capture);
+        assert!(defaults.auto_clear_clipboard);
+        assert!(defaults.auto_mask_on_blur);
+        assert_eq!(defaults.clipboard_clear_secs, 30);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+
+        let custom = AppSettings {
+            prevent_screen_capture: false,
+            auto_clear_clipboard: true,
+            clipboard_clear_secs: 45,
+            auto_mask_on_blur: false,
+            dark_mode: false,
+        };
+        custom.save_to(&path).expect("save settings");
+        let loaded = AppSettings::load_from(&path);
+        assert_eq!(loaded, custom);
+    }
+
+    #[test]
+    fn missing_or_corrupt_settings_fall_back_to_secure_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nonexistent.json");
+        assert_eq!(AppSettings::load_from(&missing), AppSettings::default());
+
+        let corrupt = dir.path().join("corrupt.json");
+        fs::write(&corrupt, "{not valid json").expect("write corrupt");
+        assert_eq!(AppSettings::load_from(&corrupt), AppSettings::default());
+    }
+}

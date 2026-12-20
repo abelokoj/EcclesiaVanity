@@ -15,13 +15,16 @@ fn main() -> impl std::process::Termination {
         .format_timestamp_millis()
         .init();
 
+    // Register both NSH base widgets and Ecclesia Vanity's custom tactile components.
+    platform::set_ui_sets(vec![nsh_base::registry(), ecclesia_vanity_app::registry()]);
+
     platform::run_app(
         platform::AppSource::Rust(ecclesia_vanity_app::root()),
         platform::AppOptions {
             title: "Ecclesia Vanity".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: ecclesia_vanity_app::APP_ID.to_owned(),
-            size: (1240, 800),
+            size: (1280, 820),
             ..Default::default()
         },
     )
