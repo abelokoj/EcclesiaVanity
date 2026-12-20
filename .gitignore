@@ -1,0 +1,15 @@
+/target/
+/dist/
+.nsh/
+
+# Local database files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local build and script caches
+__pycache__/
+**/.cargo-ok

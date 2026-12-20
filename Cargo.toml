@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+repository = "https://github.com/EccleSoftLabs/EcclesiaVanity"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "deny"
+private_interfaces = "deny"
+
+# Every dependency is declared once at the workspace root; member crates use `name.workspace = true`.
+[workspace.dependencies]
+# Native Shell (NSH) UI runtime aligned with the installed CLI (0.10.x).
+nsh-core = { version = "0.10", features = ["svg"] }
+nsh-base = { version = "0.10", default-features = false }
+nsh-platform-windows = { version = "0.10", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.10", default-features = false, features = ["svg"] }
+nsh-platform-linux = { version = "0.10", default-features = false, features = ["svg"] }
+nsh-engine = { version = "0.10", default-features = false }
+nsh-testing = { version = "0.10", default-features = false }
+
+# Cryptography and hashing
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "expose-field"] }
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+sha2 = "0.10"
+hmac = "0.12"
+unicode-normalization = "0.1"
+getrandom = "0.3"
+zeroize = { version = "1", features = ["derive"] }
+hex = "0.4"
+
+# Concurrency, filtering, dynamic OpenCL loading, storage, and CLI
+regex = "1"
+libloading = "0.9"
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+env_logger = "0.11"
+tempfile = "3"
+
+# Workspace crates
+ecclesia-vanity-core = { path = "crates/core" }
+ecclesia-vanity-gpu = { path = "crates/gpu" }
+ecclesia-vanity-store = { path = "crates/store" }
+
+# Shipping builds: compact UI shell with maximum speed on cryptographic and GPU dispatch hot paths.
+# Panics stay `unwind` so NSH can catch a view panic without crashing the whole window.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.ecclesia-vanity-core]
+opt-level = 3
+
+[profile.release.package.ecclesia-vanity-gpu]
+opt-level = 3
+
+[profile.release.package.k256]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
+
+[profile.release.package.tiny-keccak]
+opt-level = 3
+
+# Keep pure-Rust crypto primitives fast in dev/test builds so gTable generation and unit tests run in milliseconds.
+[profile.dev.package.k256]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.tiny-keccak]
+opt-level = 3

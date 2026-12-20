@@ -1,0 +1,13 @@
+{
+  "name": "Ecclesia Vanity",
+  "id": "com.ecclesiavanity.app",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "rust": "../crates/app",
+  "root": "App",
+  "capabilities": {
+    "clipboard": true,
+    "windows": { "kinds": ["normal"] }
+  }
+}

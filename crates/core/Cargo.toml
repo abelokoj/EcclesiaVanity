@@ -1,0 +1,25 @@
+[package]
+name = "ecclesia-vanity-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Core Ethereum vanity derivation, BIP-39/BIP-44 cryptography, filter matching, and multi-threaded CPU search"
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+k256.workspace = true
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tiny-keccak.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true

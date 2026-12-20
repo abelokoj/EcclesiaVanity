@@ -1,0 +1,11 @@
+# Enforce LF across source, OpenCL kernels, wordlists, and metadata so checksums and embeds stay identical across platforms.
+* text=auto eol=lf
+*.rs text eol=lf
+*.cl text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ps1 text eol=crlf

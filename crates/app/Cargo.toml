@@ -1,0 +1,38 @@
+[package]
+name = "ecclesia-vanity-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Native Shell (NSH) cross-platform desktop application for Ecclesia Vanity"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ecclesia-vanity"
+path = "src/main.rs"
+
+[dependencies]
+ecclesia-vanity-core.workspace = true
+ecclesia-vanity-gpu.workspace = true
+ecclesia-vanity-store.workspace = true
+env_logger.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+nsh-engine.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux.workspace = true
+
+[dev-dependencies]
+nsh-testing.workspace = true
+tempfile.workspace = true

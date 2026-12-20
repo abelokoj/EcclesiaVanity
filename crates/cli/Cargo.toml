@@ -1,0 +1,27 @@
+[package]
+name = "ecclesia-vanity-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Headless CLI for Ecclesia Vanity Ethereum address generation"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ecclesia-vanity-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ecclesia-vanity-core.workspace = true
+ecclesia-vanity-gpu.workspace = true
+ecclesia-vanity-store.workspace = true
+env_logger.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
