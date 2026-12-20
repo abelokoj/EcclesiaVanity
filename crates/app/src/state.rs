@@ -26,7 +26,12 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::{APP_ID, privacy_shield, settings::AppSettings};
+use crate::{
+    APP_ID,
+    app_icon::{self, AppIconStyle},
+    privacy_shield,
+    settings::AppSettings,
+};
 
 /// Active tab in the right-hand results workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -152,6 +157,8 @@ pub struct AppController {
 
     /// Dark appearance flag (`true` = dark graphite, `false` = crisp paper light).
     pub dark_mode: Signal<bool>,
+    /// Selected desktop application icon family (follows Day/Night mode automatically).
+    pub app_icon: Signal<AppIconStyle>,
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
@@ -191,6 +198,7 @@ impl AppController {
         let has_gpu = !devices.is_empty();
         let shield_report =
             privacy_shield::apply_screen_capture_protection(saved.prevent_screen_capture);
+        app_icon::set_active_icon_quiet(saved.app_icon, saved.dark_mode);
         let initial_status = if has_gpu {
             format!(
                 "Ready - {} OpenCL GPU(s) detected | Privacy Shield {}",
@@ -241,6 +249,7 @@ impl AppController {
             clipboard_countdown: signal(None),
             auto_mask_on_blur: signal(saved.auto_mask_on_blur),
             dark_mode: signal(saved.dark_mode),
+            app_icon: signal(saved.app_icon),
             status_message: signal(initial_status),
             error_message: signal(None),
             clipboard_clear_secs: saved.clipboard_clear_secs.max(5),
@@ -278,6 +287,7 @@ impl AppController {
             clipboard_clear_secs: self.clipboard_clear_secs,
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
             dark_mode: self.dark_mode.get_untracked(),
+            app_icon: self.app_icon.get_untracked(),
         };
         let _ = snapshot.save_to(path);
     }
@@ -466,15 +476,42 @@ impl AppController {
         }
     }
 
-    /// Toggles dark/light theme live via NSH's color scheme controller and saves preference.
-    pub fn toggle_appearance(&self) {
-        let next_dark = !self.dark_mode.get_untracked();
+    /// Sets the active Day/Night appearance live, adapts the OS app icon (window, Start Menu,
+    /// Desktop, and Pinned Taskbar) to the matching Dark or Light artwork, and saves preferences.
+    pub fn set_dark_mode(&self, next_dark: bool) {
         self.dark_mode.set(next_dark);
         set_color_scheme(if next_dark {
             Appearance::Dark
         } else {
             Appearance::Light
         });
+        let icon = self.app_icon.get_untracked();
+        app_icon::apply_style_os_wide(icon, next_dark, true);
+        self.status_message.set(format!(
+            "Switched to {} mode ({} icon updated)",
+            if next_dark { "Dark" } else { "Light" },
+            icon.short_label()
+        ));
+        self.persist_settings();
+    }
+
+    /// Toggles dark/light theme live via NSH's color scheme controller and updates the app icon.
+    pub fn toggle_appearance(&self) {
+        let next_dark = !self.dark_mode.get_untracked();
+        self.set_dark_mode(next_dark);
+    }
+
+    /// Selects a new application icon family, immediately hot-swaps all open OS window icons,
+    /// refreshes Start Menu, Desktop, and Pinned Taskbar shortcuts, and persists the choice.
+    pub fn set_app_icon(&self, style: AppIconStyle) {
+        let dark = self.dark_mode.get_untracked();
+        self.app_icon.set(style);
+        app_icon::apply_style_os_wide(style, dark, true);
+        self.status_message.set(format!(
+            "App icon set to {} ({} mode)",
+            style.label(),
+            if dark { "Dark" } else { "Light" }
+        ));
         self.persist_settings();
     }
 

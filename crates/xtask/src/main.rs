@@ -27,6 +27,8 @@ enum Task {
     Audit,
     /// Build optimized release binaries for CLI and desktop app.
     BuildRelease,
+    /// Build versioned Windows installer via Inno Setup 6 (`platforms/windows/build-installer.ps1`).
+    BuildInstaller,
     /// Validate the Native Shell app manifest and crate via `nsh check app`.
     NshCheck,
     /// Launch the Native Shell desktop app in the installed `nsh` host (`nsh run app`).
@@ -82,6 +84,7 @@ Commands:
   verify [--online]     Run rustfmt check, clippy (-D warnings), and full workspace tests
   audit                 Scan tracked files for em dashes, hardcoded personal paths, and leaks
   build-release         Compile optimized release binaries (CLI and NSH desktop app)
+  build-installer       Build a versioned Windows installer in `dist/` (requires Inno Setup 6)
   nsh-check             Validate `app/nsh.json` and Rust UI crate using the installed `nsh` CLI
   nsh-run               Launch `app/` in the installed Native Shell (`nsh`) desktop host
   help                  Show this help message";
@@ -121,6 +124,16 @@ fn parse_args(args: &[String]) -> Result<Task, TaskError> {
             } else {
                 Err(TaskError::Usage(format!(
                     "unexpected arguments for `build-release`: {}",
+                    rest.join(" ")
+                )))
+            }
+        }
+        "build-installer" => {
+            if rest.is_empty() {
+                Ok(Task::BuildInstaller)
+            } else {
+                Err(TaskError::Usage(format!(
+                    "unexpected arguments for `build-installer`: {}",
                     rest.join(" ")
                 )))
             }
@@ -213,6 +226,20 @@ fn run_task(task: Task) -> Result<(), TaskError> {
                     "ecclesia-vanity-cli",
                     "-p",
                     "ecclesia-vanity-app",
+                ],
+                &root,
+            )
+        }
+        Task::BuildInstaller => {
+            let root = workspace_root()?;
+            let script = root.join("platforms/windows/build-installer.ps1");
+            run_checked(
+                "powershell",
+                &[
+                    OsStr::new("-ExecutionPolicy"),
+                    OsStr::new("Bypass"),
+                    OsStr::new("-File"),
+                    script.as_os_str(),
                 ],
                 &root,
             )

@@ -1,5 +1,6 @@
 /target/
 /dist/
+/platforms/windows/dist/
 .nsh/
 
 # Local database files

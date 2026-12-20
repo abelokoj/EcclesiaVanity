@@ -3,7 +3,7 @@
   "id": "com.ecclesiavanity.app",
   "version": "0.1.0",
   "build": 1,
-  "icon": "icon.svg",
+  "icon": "icon.png",
   "appearance": "system",
   "theme": "themes/default.json",
   "rust": "../crates/app",

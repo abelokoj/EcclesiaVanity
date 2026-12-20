@@ -1,5 +1,6 @@
 //! Native Shell (NSH) cross-platform desktop UI crate for Ecclesia Vanity.
 
+pub mod app_icon;
 pub mod format;
 pub mod privacy_shield;
 pub mod settings;
@@ -45,12 +46,14 @@ pub fn App() -> impl IntoElement {
     ctrl.install_lifecycle_privacy_guard();
 
     let content = move || {
-        // Apply OS window display affinity immediately and again on the first painted frame
-        // so newly created native windows are protected against screen capture from frame 1.
+        // Apply OS window display affinity and active Day/Night app icon immediately and again on
+        // the first painted frame so newly created native windows receive both from frame 1.
         let _ = privacy_shield::refresh_process_windows();
+        app_icon::apply_process_window_icons();
         spawn(async {
             next_frame().await;
             let _ = privacy_shield::refresh_process_windows();
+            app_icon::apply_process_window_icons();
         });
         ui::workbench(ctrl.clone())
     };
@@ -86,7 +89,8 @@ mod tests {
 
     #[test]
     fn headless_workbench_renders_gallery_controls_and_privacy_shield() {
-        let prev = privacy_shield::is_active();
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
         let mut app = Headless::start(EngineConfig::new(windowed_root::<App>()))
             .expect("start headless NSH engine");
 
@@ -102,6 +106,8 @@ mod tests {
             .expect("renders hardware config card");
         app.wait_for("4. Privacy & Capture Shield")
             .expect("renders privacy shield card");
+        app.wait_for("5. Appearance & App Icon")
+            .expect("renders app icon selector card");
 
         // Switch between Mnemonic and Private Key modes via spring Segmented control.
         app.press("Private Key Only")
@@ -110,6 +116,28 @@ mod tests {
             .expect("switches back to mnemonic mode");
         app.wait_for("Seed Length")
             .expect("shows seed length selector in mnemonic mode");
+
+        // Switch app icon to Ruby Shield and verify Day/Night mode updates the active icon variant.
+        app.press("Ruby Shield").expect("selects Ruby Shield icon");
+        assert_eq!(
+            app_icon::active_icon_variant().0,
+            app_icon::AppIconStyle::RubyShield
+        );
+        app.press("Light Mode").expect("switches to Light mode");
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, false)
+        );
+        app.press("Dark Mode").expect("switches back to Dark mode");
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true)
+        );
+        app.press("0xC0DE").expect("restores default Monolith icon");
+        assert_eq!(
+            app_icon::active_icon_variant().0,
+            app_icon::AppIconStyle::Monolith
+        );
 
         // Toggle secrets visibility and verify Privacy Lock re-masks them cleanly.
         app.press("Reveal Secrets").expect("reveals secrets");
@@ -129,6 +157,7 @@ mod tests {
         app.wait_for("Shield ON")
             .expect("header updates back to Shield ON");
 
-        let _ = privacy_shield::apply_screen_capture_protection(prev);
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 }

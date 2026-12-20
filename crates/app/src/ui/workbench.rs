@@ -6,6 +6,7 @@ use nsh_base::input;
 use nsh_core::prelude::*;
 
 use crate::{
+    app_icon::AppIconStyle,
     format::{
         format_count, format_difficulty, format_elapsed, format_eta, format_rate,
         format_secret_preview,
@@ -52,8 +53,7 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
     let c_meter_vis = ctrl.clone();
     let c_shield_toggle = ctrl.clone();
     let c_shield_lbl = ctrl.clone();
-    let c_shield_icon = ctrl.clone();
-    let c_shield_tone = ctrl.clone();
+    let c_brand_icon = ctrl.clone();
     let c_lock = ctrl.clone();
     let c_theme_btn = ctrl.clone();
     let c_theme_lbl = ctrl.clone();
@@ -86,21 +86,25 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
                         .items_center()
                         .gap_3()
                         .child(
-                            IconTile::new(move || {
-                                if c_shield_icon.prevent_screen_capture.get() {
-                                    IconName::Shield
-                                } else {
-                                    IconName::Key
-                                }
-                            })
-                            .size(38.0)
-                            .tint(move || {
-                                if c_shield_tone.prevent_screen_capture.get() {
-                                    colors::ACCENT
-                                } else {
-                                    colors::WARN
-                                }
-                            }),
+                            view()
+                                .w(px(40.0))
+                                .h(px(40.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(9.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .overflow_hidden()
+                                .child(
+                                    image(move || {
+                                        c_brand_icon
+                                            .app_icon
+                                            .get()
+                                            .data_uri(c_brand_icon.dark_mode.get())
+                                    })
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .object_fit(ResizeMode::Contain),
+                                ),
                         )
                         .child(
                             view()
@@ -282,7 +286,8 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                         .child(mode_card(ctrl.clone()))
                         .child(vanity_card(ctrl.clone()))
                         .child(engine_card(ctrl.clone()))
-                        .child(privacy_card(ctrl)),
+                        .child(privacy_card(ctrl.clone()))
+                        .child(appearance_card(ctrl)),
                 ),
         )
 }
@@ -725,6 +730,89 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                     .variant(ButtonVariant::Secondary)
             },
         ))
+}
+
+fn appearance_card(ctrl: AppController) -> impl IntoElement {
+    let dark_sig = ctrl.dark_mode;
+    let icon_sig = ctrl.app_icon;
+    let c_mode = ctrl.clone();
+
+    let mut row_top = view().flex_row().gap_2();
+    let mut row_bot = view().flex_row().gap_2();
+
+    for (idx, style) in AppIconStyle::ALL.into_iter().enumerate() {
+        let c_pick = ctrl.clone();
+        let tile = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(4.0))
+            .py(px(7.0))
+            .rounded(px(radius::CONTROL))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(move || {
+                if icon_sig.get() == style {
+                    colors::ACCENT
+                } else {
+                    colors::BORDER
+                }
+            })
+            .bg(move || {
+                if icon_sig.get() == style {
+                    colors::RAISED
+                } else {
+                    colors::SURFACE
+                }
+            })
+            .role(AccessibilityRole::Button)
+            .label(style.label())
+            .on_press(move || c_pick.set_app_icon(style))
+            .child(
+                image(move || style.data_uri(dark_sig.get()))
+                    .w(px(42.0))
+                    .h(px(42.0))
+                    .rounded(px(9.0))
+                    .object_fit(ResizeMode::Contain),
+            )
+            .child(
+                text(style.short_label())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if icon_sig.get() == style {
+                            colors::TEXT
+                        } else {
+                            colors::MUTED
+                        }
+                    }),
+            );
+
+        if idx < 4 {
+            row_top = row_top.child(tile);
+        } else {
+            row_bot = row_bot.child(tile);
+        }
+    }
+
+    Card::new()
+        .icon(IconName::Moon)
+        .icon_tint(colors::INFO)
+        .title("5. Appearance & App Icon")
+        .subtitle("Follows Day/Night mode across window, Start Menu, and Taskbar")
+        .right(Badge::new(move || icon_sig.get().short_label()).tone(Tone::Accent))
+        .child(
+            segmented()
+                .options(vec![Segment::new("Dark Mode"), Segment::new("Light Mode")])
+                .selected(move || u32::from(!dark_sig.get()))
+                .on_change(move |&idx: &u32| c_mode.set_dark_mode(idx == 0)),
+        )
+        .child(field_label(
+            "App Icon Style (updates Start Menu & Pinned Taskbar)",
+        ))
+        .child(view().flex_col().gap_2().child(row_top).child(row_bot))
 }
 
 fn results_workspace(ctrl: AppController) -> impl IntoElement {

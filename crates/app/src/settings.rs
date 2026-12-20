@@ -7,11 +7,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::APP_ID;
+use crate::{APP_ID, app_icon::AppIconStyle};
 
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Persisted user preferences for privacy protections and appearance.
+/// Persisted user preferences for privacy protections, theme, and application icon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -25,6 +25,8 @@ pub struct AppSettings {
     pub auto_mask_on_blur: bool,
     /// Dark studio appearance (`true` = dark graphite, `false` = crisp paper light).
     pub dark_mode: bool,
+    /// Selected desktop application icon family (follows Day/Night mode automatically).
+    pub app_icon: AppIconStyle,
 }
 
 impl Default for AppSettings {
@@ -35,6 +37,7 @@ impl Default for AppSettings {
             clipboard_clear_secs: 30,
             auto_mask_on_blur: true,
             dark_mode: true,
+            app_icon: AppIconStyle::default(),
         }
     }
 }
@@ -88,6 +91,7 @@ mod tests {
         assert!(defaults.auto_clear_clipboard);
         assert!(defaults.auto_mask_on_blur);
         assert_eq!(defaults.clipboard_clear_secs, 30);
+        assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
@@ -98,6 +102,7 @@ mod tests {
             clipboard_clear_secs: 45,
             auto_mask_on_blur: false,
             dark_mode: false,
+            app_icon: AppIconStyle::RubyShield,
         };
         custom.save_to(&path).expect("save settings");
         let loaded = AppSettings::load_from(&path);
