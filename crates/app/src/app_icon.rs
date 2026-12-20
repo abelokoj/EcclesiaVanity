@@ -352,6 +352,68 @@ fn same_exe_name(target_path: &str, expected_exe_name: &str) -> bool {
     !target_name.is_empty() && target_name.eq_ignore_ascii_case(expected_exe_name)
 }
 
+/// Returns `true` for Inno Setup uninstaller filenames (`unins000.exe`, `unins001.exe`, ...).
+#[cfg(any(target_os = "windows", test))]
+fn is_inno_uninstaller_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(mid) = lower
+        .strip_prefix("unins")
+        .and_then(|rest| rest.strip_suffix(".exe"))
+    else {
+        return false;
+    };
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Splits a Windows path string into `(parent_dir, file_name)` handling both `\` and `/`.
+#[cfg(any(target_os = "windows", test))]
+fn split_path_components(path: &str) -> (&str, &str) {
+    match path.rfind(['\\', '/']) {
+        Some(idx) => (&path[..idx], &path[idx + 1..]),
+        None => ("", path),
+    }
+}
+
+/// Compares two directory paths case-insensitively with normalized separators and trailing slashes.
+#[cfg(any(target_os = "windows", test))]
+fn same_normalized_dir(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+/// Returns `true` when shortcut `lnk` (pointing to `target_path`) belongs to Ecclesia Vanity or its
+/// Inno Setup uninstaller (`unins*.exe`), without ever matching another application's uninstaller.
+#[cfg(any(target_os = "windows", test))]
+fn matches_app_or_uninstaller_shortcut(lnk: &Path, target_path: &str, exe_path: &Path) -> bool {
+    let Some(exe_name) = exe_path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    if same_exe_name(target_path, exe_name) {
+        return true;
+    }
+
+    let (target_dir, target_name) = split_path_components(target_path);
+    if !is_inno_uninstaller_name(target_name) {
+        return false;
+    }
+
+    if let Some(exe_dir) = exe_path.parent().and_then(Path::to_str)
+        && same_normalized_dir(target_dir, exe_dir)
+    {
+        return true;
+    }
+
+    lnk.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Uninstall Ecclesia Vanity.lnk"))
+}
+
 /// Formats a Windows icon resource location string (`"{exe_path},{shortcut_icon_index}"`).
 #[cfg(any(target_os = "windows", test))]
 fn format_icon_resource_location(exe_path: &Path, style: AppIconStyle, dark_mode: bool) -> String {
@@ -373,7 +435,8 @@ mod win {
     };
 
     use super::{
-        AppIconStyle, active_icon_variant, format_icon_resource_location, ico_bytes, same_exe_name,
+        AppIconStyle, active_icon_variant, format_icon_resource_location, ico_bytes,
+        matches_app_or_uninstaller_shortcut,
     };
 
     type Hwnd = *mut c_void;
@@ -418,9 +481,11 @@ mod win {
     const ERROR_SUCCESS: i32 = 0;
     /// Sign-extended `((HKEY)(ULONG_PTR)((LONG)0x80000001))` from `winreg.h`.
     const HKEY_CURRENT_USER_RAW: usize = (0x8000_0001u32 as i32 as isize) as usize;
+    /// Sign-extended `((HKEY)(ULONG_PTR)((LONG)0x80000002))` from `winreg.h`.
+    const HKEY_LOCAL_MACHINE_RAW: usize = (0x8000_0002u32 as i32 as isize) as usize;
 
-    /// Existing `HKCU` `(subkey, value_name)` entries updated when installed via Inno Setup.
-    const HKCU_ICON_TARGETS: &[(&str, &str)] = &[(
+    /// Existing Uninstall `(subkey, value_name)` entries updated when installed via Inno Setup.
+    const UNINSTALL_ICON_TARGETS: &[(&str, &str)] = &[(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E3C9F12-6D4A-4B87-9C51-2A7F3E91B40D}_is1",
         "DisplayIcon",
     )];
@@ -778,6 +843,10 @@ mod win {
         std::ptr::without_provenance_mut(HKEY_CURRENT_USER_RAW)
     }
 
+    fn hkey_local_machine() -> Hkey {
+        std::ptr::without_provenance_mut(HKEY_LOCAL_MACHINE_RAW)
+    }
+
     pub(super) fn resolve_hicon(
         hinst: Hinstance,
         style: AppIconStyle,
@@ -1045,7 +1114,12 @@ mod win {
 
         let _com = ComApartmentGuard::init();
         sync_shell_shortcuts(&exe_path, distinct_ico.as_deref(), style, dark_mode);
-        sync_existing_hkcu_registry_icons(&exe_path, distinct_ico.as_deref(), style, dark_mode);
+        sync_existing_uninstall_registry_icons(
+            &exe_path,
+            distinct_ico.as_deref(),
+            style,
+            dark_mode,
+        );
 
         unsafe {
             SHChangeNotify(
@@ -1159,9 +1233,6 @@ mod win {
         style: AppIconStyle,
         dark_mode: bool,
     ) {
-        let Some(exe_name) = exe_path.file_name().and_then(OsStr::to_str) else {
-            return;
-        };
         let (icon_target_w, icon_index) = match distinct_ico {
             Some(ico_path) => (wide_nul(ico_path.as_os_str()), 0),
             None => (
@@ -1170,11 +1241,11 @@ mod win {
             ),
         };
         for lnk in shortcut_candidates() {
-            update_one_shortcut(&lnk, exe_name, &icon_target_w, icon_index);
+            update_one_shortcut(&lnk, exe_path, &icon_target_w, icon_index);
         }
     }
 
-    fn update_one_shortcut(lnk: &Path, exe_name: &str, icon_w: &[u16], icon_index: i32) {
+    fn update_one_shortcut(lnk: &Path, exe_path: &Path, icon_w: &[u16], icon_index: i32) {
         let mut raw_link: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
             CoCreateInstance(
@@ -1236,7 +1307,7 @@ mod win {
             .position(|&ch| ch == 0)
             .unwrap_or(target_buf.len());
         let target = String::from_utf16_lossy(&target_buf[..end]);
-        if !same_exe_name(&target, exe_name) {
+        if !matches_app_or_uninstaller_shortcut(lnk, &target, exe_path) {
             return;
         }
 
@@ -1265,7 +1336,7 @@ mod win {
         }
     }
 
-    fn sync_existing_hkcu_registry_icons(
+    fn sync_existing_uninstall_registry_icons(
         exe_path: &Path,
         distinct_ico: Option<&Path>,
         style: AppIconStyle,
@@ -1282,37 +1353,39 @@ mod win {
             return;
         };
 
-        for &(subkey, value_name) in HKCU_ICON_TARGETS {
-            let subkey_w = wide_nul(OsStr::new(subkey));
-            let mut raw_key: Hkey = std::ptr::null_mut();
-            let open_status = unsafe {
-                RegOpenKeyExW(
-                    hkey_current_user(),
-                    subkey_w.as_ptr(),
-                    0,
-                    KEY_SET_VALUE,
-                    &raw mut raw_key,
-                )
-            };
-            if open_status != ERROR_SUCCESS || raw_key.is_null() {
-                continue;
-            }
-            let key_guard = RegKeyGuard(raw_key);
-            let value_w = wide_nul(OsStr::new(value_name));
-            let value_ptr = if value_name.is_empty() {
-                std::ptr::null()
-            } else {
-                value_w.as_ptr()
-            };
-            unsafe {
-                let _ = RegSetValueExW(
-                    key_guard.0,
-                    value_ptr,
-                    0,
-                    REG_SZ,
-                    data_w.as_ptr().cast::<u8>(),
-                    cb_data,
-                );
+        for root_key in [hkey_current_user(), hkey_local_machine()] {
+            for &(subkey, value_name) in UNINSTALL_ICON_TARGETS {
+                let subkey_w = wide_nul(OsStr::new(subkey));
+                let mut raw_key: Hkey = std::ptr::null_mut();
+                let open_status = unsafe {
+                    RegOpenKeyExW(
+                        root_key,
+                        subkey_w.as_ptr(),
+                        0,
+                        KEY_SET_VALUE,
+                        &raw mut raw_key,
+                    )
+                };
+                if open_status != ERROR_SUCCESS || raw_key.is_null() {
+                    continue;
+                }
+                let key_guard = RegKeyGuard(raw_key);
+                let value_w = wide_nul(OsStr::new(value_name));
+                let value_ptr = if value_name.is_empty() {
+                    std::ptr::null()
+                } else {
+                    value_w.as_ptr()
+                };
+                unsafe {
+                    let _ = RegSetValueExW(
+                        key_guard.0,
+                        value_ptr,
+                        0,
+                        REG_SZ,
+                        data_w.as_ptr().cast::<u8>(),
+                        cb_data,
+                    );
+                }
             }
         }
     }
@@ -1433,6 +1506,36 @@ mod tests {
             format_icon_resource_location(exe, AppIconStyle::RubyShield, true),
             r"D:\Program Files\Ecclesia Vanity\ecclesia-vanity.exe,-3"
         );
+
+        // Uninstaller shortcuts in the same install directory or named Uninstall Ecclesia Vanity.lnk
+        // match cleanly while unrelated applications' Inno Setup uninstallers are strictly ignored.
+        let unins_lnk = Path::new(r"D:\StartMenu\Ecclesia Vanity\Uninstall Ecclesia Vanity.lnk");
+        let other_lnk = Path::new(r"D:\StartMenu\Other App\Uninstall Other App.lnk");
+        assert!(matches_app_or_uninstaller_shortcut(
+            unins_lnk,
+            r"D:\Program Files\Ecclesia Vanity\unins000.exe",
+            exe
+        ));
+        assert!(matches_app_or_uninstaller_shortcut(
+            Path::new(r"D:\StartMenu\CustomUninstall.lnk"),
+            r"d:/Program Files/Ecclesia Vanity/UNINS001.EXE",
+            exe
+        ));
+        assert!(matches_app_or_uninstaller_shortcut(
+            unins_lnk,
+            r"D:\AltInstall\Ecclesia Vanity\unins000.exe",
+            exe
+        ));
+        assert!(!matches_app_or_uninstaller_shortcut(
+            other_lnk,
+            r"D:\Program Files\Other App\unins000.exe",
+            exe
+        ));
+        assert!(!matches_app_or_uninstaller_shortcut(
+            unins_lnk,
+            r"D:\Program Files\Ecclesia Vanity\bin\ecclesia-vanity-cli.exe",
+            exe
+        ));
     }
 
     #[cfg(target_os = "windows")]
