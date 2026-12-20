@@ -30,6 +30,10 @@ pub enum CoreError {
     #[error("invalid regex filter: {0}")]
     InvalidRegex(#[from] regex::Error),
 
+    /// An extended PCRE/Oniguruma regular expression filter failed to compile.
+    #[error("invalid extended regex filter: {0}")]
+    InvalidExtendedRegex(#[from] Box<fancy_regex::Error>),
+
     /// A 32-byte secp256k1 scalar was zero or exceeded the curve order.
     #[error("invalid secp256k1 private key scalar")]
     InvalidPrivateKey,

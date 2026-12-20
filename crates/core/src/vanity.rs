@@ -1,47 +1,155 @@
-//! Vanity pattern specification, raw-byte nibble matcher, GPU filter hints, and difficulty estimation.
+//! Multi-rule vanity pattern specification, raw-byte nibble matcher, multi-engine regex support,
+//! GPU filter hints, and union difficulty estimation.
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreError;
+use crate::{error::CoreError, hd::format_eip55_address};
 
-/// Matching rule when multiple `contains` substrings are specified.
+/// Maximum number of expanded `(prefix, suffix)` pairs offloaded directly to GPU `__constant` memory.
+pub const MAX_GPU_PAIR_RULES: usize = 32;
+
+/// Matching rule when multiple `contains` substrings or multiple regex patterns are specified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ContainsMode {
-    /// Address matches if it contains at least one of the listed substrings.
+    /// Address matches if it satisfies at least one of the listed patterns (logical OR).
     #[default]
     Any,
-    /// Address matches only if it contains every listed substring.
+    /// Address matches only if it satisfies every listed pattern (logical AND).
     All,
+}
+
+/// Regular expression engine and syntax dialect used to evaluate regex vanity filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegexEngine {
+    /// Rust `regex` (RE2-style finite-automaton DFA/NFA engine). Guaranteed O(n) linear time with
+    /// zero catastrophic backtracking; ideal for high-throughput grinding.
+    #[default]
+    RustDfa,
+    /// `fancy-regex` PCRE/ECMAScript-compatible backtracking engine supporting backreferences
+    /// (`\1`-`\9`, e.g. `^0x([0-9a-f]{4}).*\1$`), lookaheads (`(?=...)`, `(?!...)`), and
+    /// lookbehinds (`(?<=...)`, `(?<!...)`).
+    PcreBackref,
+    /// `fancy-regex` running in Oniguruma syntax mode (character class intersection, POSIX classes,
+    /// backreferences, and lookarounds).
+    Oniguruma,
+}
+
+impl RegexEngine {
+    /// All supported regex engine dialects in UI display order.
+    pub const ALL: [Self; 3] = [Self::RustDfa, Self::PcreBackref, Self::Oniguruma];
+
+    /// Compact label for segmented controls.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::RustDfa => "RE2 (Fast)",
+            Self::PcreBackref => "PCRE (\\1)",
+            Self::Oniguruma => "Oniguruma",
+        }
+    }
+
+    /// Detailed engine version and capability summary for UI tooltips and help copy.
+    #[must_use]
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::RustDfa => {
+                "Rust regex 1.13 (RE2 linear-time DFA): fastest, ReDoS-proof; no backreferences or lookarounds."
+            }
+            Self::PcreBackref => {
+                "fancy-regex 0.20 (PCRE/JS style): supports \\1-\\9 backreferences & lookarounds (?=...) / (?!...)."
+            }
+            Self::Oniguruma => {
+                "fancy-regex 0.20 (Oniguruma mode): Ruby/TextMate syntax, backreferences, lookarounds, class intersections."
+            }
+        }
+    }
+}
+
+/// One independent Prefix/Suffix rule row.
+///
+/// Within a single rule row, an address matches when it starts with **any** prefix in `prefixes`
+/// (if non-empty) **AND** ends with **any** suffix in `suffixes` (if non-empty).
+/// Across multiple rule rows in [`VanitySpec::rules`], an address matches if **any** rule row
+/// matches (logical OR), enabling disjoint paired targets such as
+/// `(0xcccc...cccc) OR (0xaaaa...aaaa)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrefixSuffixRule {
+    /// Hexadecimal prefixes after `0x` (each entry may also contain comma-separated prefixes).
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    /// Hexadecimal suffixes at the end of the 40-nibble address (may also be comma-separated).
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+}
+
+impl PrefixSuffixRule {
+    /// Builds a rule row from raw comma-separated prefix and suffix strings.
+    #[must_use]
+    pub fn from_csv(prefix_csv: &str, suffix_csv: &str) -> Self {
+        Self {
+            prefixes: split_csv(prefix_csv),
+            suffixes: split_csv(suffix_csv),
+        }
+    }
+
+    /// Returns `true` when neither prefixes nor suffixes are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.iter().all(|s| s.trim().is_empty())
+            && self.suffixes.iter().all(|s| s.trim().is_empty())
+    }
 }
 
 /// Declarative vanity filter specification (case-insensitive hexadecimal without `0x` required).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VanitySpec {
-    /// Required hexadecimal prefix after `0x`.
+    /// Legacy / primary hexadecimal prefix field (supports comma-separated prefixes).
     pub prefix: String,
-    /// Required hexadecimal suffix at the end of the 40-nibble address.
+    /// Legacy / primary hexadecimal suffix field (supports comma-separated suffixes).
     pub suffix: String,
+    /// Additional independent `(prefixes, suffixes)` rule rows evaluated with logical OR across rows.
+    pub rules: Vec<PrefixSuffixRule>,
     /// Substrings to match anywhere within the 40-nibble address.
     pub contains: Vec<String>,
     /// Whether `contains` matches any substring or requires all substrings.
     pub contains_mode: ContainsMode,
-    /// Optional regular expression tested against the 40-char lowercase hex address (or `0x`-prefixed).
+    /// Legacy single regular expression pattern (combined with `regex_patterns`).
     pub regex_pattern: Option<String>,
+    /// Multiple regular expression patterns evaluated according to `regex_mode` and `regex_engine`.
+    pub regex_patterns: Vec<String>,
+    /// Whether multiple regex patterns match ANY single pattern (OR) or require ALL patterns (AND).
+    pub regex_mode: ContainsMode,
+    /// Regular expression engine/dialect (`RustDfa`, `PcreBackref`, or `Oniguruma`).
+    pub regex_engine: RegexEngine,
+    /// When `true`, regex patterns match case-sensitively against the EIP-55 checksummed address.
+    pub regex_case_sensitive: bool,
+}
+
+/// One concrete `(prefix, suffix)` nibble pair suitable for direct GPU evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GpuPairHint {
+    /// Required prefix nibbles (`0..16`, length `<= 40`).
+    pub prefix: Vec<u8>,
+    /// Required suffix nibbles (`0..16`, length `<= 40`).
+    pub suffix: Vec<u8>,
 }
 
 /// Compact nibble-level filter hints suitable for GPU kernel pre-filtering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuFilterHints {
-    /// Required prefix nibbles (values `0..16`, length `<= 40`).
+    /// Primary/common prefix nibbles (`0..16`, length `<= 40`) kept for single-rule callers.
     pub prefix: Vec<u8>,
-    /// Required suffix nibbles (values `0..16`, length `<= 40`).
+    /// Primary/common suffix nibbles (`0..16`, length `<= 40`) kept for single-rule callers.
     pub suffix: Vec<u8>,
+    /// Up to [`MAX_GPU_PAIR_RULES`] concrete `(prefix, suffix)` pairs checked with OR on GPU.
+    pub pairs: Vec<GpuPairHint>,
     /// Up to 8 `contains` nibble patterns (each length `<= 40`).
     pub contains: Vec<Vec<u8>>,
     /// Matching mode for `contains`.
     pub contains_mode: ContainsMode,
-    /// Whether the GPU hints capture the complete filter (false when a non-trivial regex is present).
+    /// Whether the GPU hints capture the complete filter (false when any regex or >32 pairs exist).
     pub exact: bool,
 }
 
@@ -50,8 +158,10 @@ pub struct GpuFilterHints {
 pub struct DifficultyEstimate {
     /// Expected number of random addresses required for one match (`>= 1.0`).
     pub expected_attempts: f64,
-    /// Number of fixed hexadecimal nibbles constrained by prefix/suffix.
+    /// Effective minimum fixed hexadecimal nibbles constrained by prefix/suffix pairs.
     pub fixed_nibbles: usize,
+    /// Total number of active expanded `(prefix, suffix)` rule pairs.
+    pub active_pairs: usize,
     /// Whether the estimate is a lower bound because a general regex or multi-contains rule is active.
     pub is_lower_bound: bool,
 }
@@ -67,16 +177,55 @@ impl DifficultyEstimate {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CompiledPairRule {
+    prefixes: Vec<Vec<u8>>,
+    suffixes: Vec<Vec<u8>>,
+}
+
+impl CompiledPairRule {
+    #[inline]
+    fn matches(&self, addr: &[u8; 20]) -> bool {
+        let p_ok =
+            self.prefixes.is_empty() || self.prefixes.iter().any(|p| matches_prefix(addr, p));
+        if !p_ok {
+            return false;
+        }
+        self.suffixes.is_empty() || self.suffixes.iter().any(|s| matches_suffix(addr, s))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledRegexImpl {
+    RustDfa(regex::Regex),
+    Fancy(Box<fancy_regex::Regex>),
+}
+
+impl CompiledRegexImpl {
+    fn is_match(&self, target: &str) -> bool {
+        match self {
+            Self::RustDfa(re) => re.is_match(target),
+            Self::Fancy(re) => re.is_match(target).unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRegexEntry {
+    matcher: CompiledRegexImpl,
+    expects_0x: bool,
+}
+
 /// Compiled high-speed vanity filter operating directly on raw 20-byte Ethereum addresses.
 #[derive(Debug, Clone)]
 pub struct CompiledFilter {
-    prefix_nibbles: Vec<u8>,
-    suffix_nibbles: Vec<u8>,
+    pair_rules: Vec<CompiledPairRule>,
     contains_ascii: Vec<Vec<u8>>,
     contains_nibbles: Vec<Vec<u8>>,
     contains_mode: ContainsMode,
-    regex: Option<Regex>,
-    regex_expects_0x: bool,
+    regexes: Vec<CompiledRegexEntry>,
+    regex_mode: ContainsMode,
+    regex_case_sensitive: bool,
     gpu_hints: GpuFilterHints,
     difficulty: DifficultyEstimate,
 }
@@ -84,79 +233,166 @@ pub struct CompiledFilter {
 impl CompiledFilter {
     /// Validates and compiles a [`VanitySpec`].
     pub fn compile(spec: &VanitySpec) -> Result<Self, CoreError> {
-        let prefix_nibbles = parse_hex_nibbles("prefix", &spec.prefix)?;
-        let suffix_nibbles = parse_hex_nibbles("suffix", &spec.suffix)?;
-
-        if prefix_nibbles.len() + suffix_nibbles.len() > 40 {
-            return Err(CoreError::InvalidHexFilter {
-                field: "prefix+suffix",
-                value: format!("{} + {}", spec.prefix, spec.suffix),
-            });
+        // 1. Collect and compile all Prefix/Suffix rule rows (legacy primary fields + extra rows).
+        let mut raw_rules = Vec::new();
+        let primary = PrefixSuffixRule::from_csv(&spec.prefix, &spec.suffix);
+        if !primary.is_empty() {
+            raw_rules.push(primary);
+        }
+        for rule in &spec.rules {
+            if !rule.is_empty() {
+                raw_rules.push(rule.clone());
+            }
         }
 
+        let mut pair_rules = Vec::with_capacity(raw_rules.len());
+        let mut expanded_pairs: Vec<GpuPairHint> = Vec::new();
+        let mut pair_expansion_overflow = false;
+
+        for raw in &raw_rules {
+            let prefixes = parse_hex_list("prefix", &raw.prefixes)?;
+            let suffixes = parse_hex_list("suffix", &raw.suffixes)?;
+            if prefixes.is_empty() && suffixes.is_empty() {
+                continue;
+            }
+
+            // Validate every prefix + suffix pair fits within the 40-nibble Ethereum address.
+            for p in &prefixes {
+                for s in &suffixes {
+                    if p.len() + s.len() > 40 {
+                        return Err(CoreError::InvalidHexFilter {
+                            field: "prefix+suffix",
+                            value: format!("{} + {}", nibbles_to_hex(p), nibbles_to_hex(s)),
+                        });
+                    }
+                }
+            }
+
+            // Expand Cartesian pairs for exact difficulty estimation and GPU offloading.
+            let p_iter: Vec<Vec<u8>> = if prefixes.is_empty() {
+                vec![Vec::new()]
+            } else {
+                prefixes.clone()
+            };
+            let s_iter: Vec<Vec<u8>> = if suffixes.is_empty() {
+                vec![Vec::new()]
+            } else {
+                suffixes.clone()
+            };
+            for p in &p_iter {
+                for s in &s_iter {
+                    let candidate = GpuPairHint {
+                        prefix: p.clone(),
+                        suffix: s.clone(),
+                    };
+                    if !expanded_pairs.contains(&candidate) {
+                        if expanded_pairs.len() < 1024 {
+                            expanded_pairs.push(candidate);
+                        } else {
+                            pair_expansion_overflow = true;
+                        }
+                    }
+                }
+            }
+
+            pair_rules.push(CompiledPairRule { prefixes, suffixes });
+        }
+
+        // 2. Compile `contains` substrings.
         let mut contains_ascii = Vec::new();
         let mut contains_nibbles = Vec::new();
         for item in &spec.contains {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
+            for part in item.split([',', ';']) {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let nibbles = parse_hex_nibbles("contains", trimmed)?;
+                if nibbles.is_empty() {
+                    continue;
+                }
+                if !contains_nibbles.contains(&nibbles) {
+                    let ascii: Vec<u8> = nibbles.iter().map(|&n| nibble_to_ascii(n)).collect();
+                    contains_nibbles.push(nibbles);
+                    contains_ascii.push(ascii);
+                }
             }
-            let nibbles = parse_hex_nibbles("contains", trimmed)?;
-            if nibbles.is_empty() {
-                continue;
-            }
-            let ascii: Vec<u8> = nibbles.iter().map(|&n| nibble_to_ascii(n)).collect();
-            contains_nibbles.push(nibbles);
-            contains_ascii.push(ascii);
         }
 
-        let (regex, regex_expects_0x, regex_prefix_hint, regex_suffix_hint) =
-            match spec.regex_pattern.as_deref().map(str::trim) {
-                Some(pat) if !pat.is_empty() => {
-                    let compiled = Regex::new(pat)?;
-                    let expects_0x = pat.contains("0x") || pat.contains("0X");
-                    let (p_hint, s_hint) = extract_regex_hex_hints(pat);
-                    (Some(compiled), expects_0x, p_hint, s_hint)
-                }
-                _ => (None, false, Vec::new(), Vec::new()),
-            };
+        // 3. Collect and compile all regex patterns using the chosen engine & case sensitivity.
+        let mut raw_regexes: Vec<&str> = Vec::new();
+        if let Some(pat) = spec.regex_pattern.as_deref().map(str::trim)
+            && !pat.is_empty()
+        {
+            raw_regexes.push(pat);
+        }
+        for pat in &spec.regex_patterns {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() {
+                raw_regexes.push(trimmed);
+            }
+        }
 
-        let gpu_prefix = if prefix_nibbles.len() >= regex_prefix_hint.len() {
-            prefix_nibbles.clone()
+        let mut regexes = Vec::with_capacity(raw_regexes.len());
+        let mut regex_hints: Vec<GpuPairHint> = Vec::new();
+        for pat in &raw_regexes {
+            let matcher = compile_regex(pat, spec.regex_engine, spec.regex_case_sensitive)?;
+            let expects_0x = pat.contains("0x") || pat.contains("0X");
+            let (p_hint, s_hint) = extract_regex_hex_hints(pat);
+            regex_hints.push(GpuPairHint {
+                prefix: p_hint,
+                suffix: s_hint,
+            });
+            regexes.push(CompiledRegexEntry {
+                matcher,
+                expects_0x,
+            });
+        }
+
+        // 4. Build sound GPU pre-filter hints (up to MAX_GPU_PAIR_RULES concrete pairs).
+        let (gpu_pairs, pairs_exact) = build_gpu_pair_hints(
+            &expanded_pairs,
+            pair_expansion_overflow,
+            &regex_hints,
+            spec.regex_mode,
+        );
+        let (legacy_prefix, legacy_suffix) = if gpu_pairs.len() == 1 {
+            (gpu_pairs[0].prefix.clone(), gpu_pairs[0].suffix.clone())
+        } else if gpu_pairs.len() > 1 {
+            (
+                longest_common_prefix(&gpu_pairs),
+                longest_common_suffix(&gpu_pairs),
+            )
         } else {
-            regex_prefix_hint
-        };
-        let gpu_suffix = if suffix_nibbles.len() >= regex_suffix_hint.len() {
-            suffix_nibbles.clone()
-        } else {
-            regex_suffix_hint
+            (Vec::new(), Vec::new())
         };
 
-        let exact = regex.is_none() && contains_nibbles.len() <= 8;
+        let exact = pairs_exact && regexes.is_empty() && contains_nibbles.len() <= 8;
         let gpu_hints = GpuFilterHints {
-            prefix: gpu_prefix,
-            suffix: gpu_suffix,
+            prefix: legacy_prefix,
+            suffix: legacy_suffix,
+            pairs: gpu_pairs,
             contains: contains_nibbles.iter().take(8).cloned().collect(),
             contains_mode: spec.contains_mode,
             exact,
         };
 
         let difficulty = compute_difficulty(
-            &prefix_nibbles,
-            &suffix_nibbles,
+            &expanded_pairs,
             &contains_nibbles,
             spec.contains_mode,
-            regex.is_some(),
+            !regexes.is_empty(),
+            pair_expansion_overflow,
         );
 
         Ok(Self {
-            prefix_nibbles,
-            suffix_nibbles,
+            pair_rules,
             contains_ascii,
             contains_nibbles,
             contains_mode: spec.contains_mode,
-            regex,
-            regex_expects_0x,
+            regexes,
+            regex_mode: spec.regex_mode,
+            regex_case_sensitive: spec.regex_case_sensitive,
             gpu_hints,
             difficulty,
         })
@@ -165,10 +401,7 @@ impl CompiledFilter {
     /// Returns `true` if no prefix, suffix, contains, or regex constraints are active.
     #[must_use]
     pub fn is_unconstrained(&self) -> bool {
-        self.prefix_nibbles.is_empty()
-            && self.suffix_nibbles.is_empty()
-            && self.contains_ascii.is_empty()
-            && self.regex.is_none()
+        self.pair_rules.is_empty() && self.contains_ascii.is_empty() && self.regexes.is_empty()
     }
 
     /// Returns compact nibble hints for GPU kernel pre-filtering.
@@ -183,17 +416,14 @@ impl CompiledFilter {
         self.difficulty
     }
 
-    /// Evaluates the filter directly against a raw 20-byte Ethereum address with zero heap allocation.
+    /// Evaluates the filter directly against a raw 20-byte Ethereum address.
     #[inline]
     #[must_use]
     pub fn matches_raw_bytes(&self, addr: &[u8; 20]) -> bool {
-        if !matches_prefix(addr, &self.prefix_nibbles) {
+        if !self.pair_rules.is_empty() && !self.pair_rules.iter().any(|rule| rule.matches(addr)) {
             return false;
         }
-        if !matches_suffix(addr, &self.suffix_nibbles) {
-            return false;
-        }
-        if self.contains_ascii.is_empty() && self.regex.is_none() {
+        if self.contains_ascii.is_empty() && self.regexes.is_empty() {
             return true;
         }
 
@@ -219,14 +449,35 @@ impl CompiledFilter {
             }
         }
 
-        if let Some(re) = &self.regex {
-            // `hex_buf` contains only ASCII digits and lowercase a-f, so UTF-8 conversion is infallible.
-            let target = if self.regex_expects_0x {
-                std::str::from_utf8(&hex_buf).unwrap_or("")
+        if !self.regexes.is_empty() {
+            let eip55_owned = if self.regex_case_sensitive {
+                Some(format_eip55_address(addr))
             } else {
-                std::str::from_utf8(body).unwrap_or("")
+                None
             };
-            if !re.is_match(target) {
+            let lower_full = std::str::from_utf8(&hex_buf).unwrap_or("");
+            let lower_body = std::str::from_utf8(body).unwrap_or("");
+
+            let check_one = |entry: &CompiledRegexEntry| -> bool {
+                let target = if let Some(ref eip55) = eip55_owned {
+                    if entry.expects_0x {
+                        eip55.as_str()
+                    } else {
+                        eip55.strip_prefix("0x").unwrap_or(eip55.as_str())
+                    }
+                } else if entry.expects_0x {
+                    lower_full
+                } else {
+                    lower_body
+                };
+                entry.matcher.is_match(target)
+            };
+
+            let regex_ok = match self.regex_mode {
+                ContainsMode::Any => self.regexes.iter().any(check_one),
+                ContainsMode::All => self.regexes.iter().all(check_one),
+            };
+            if !regex_ok {
                 return false;
             }
         }
@@ -254,6 +505,198 @@ impl CompiledFilter {
     pub fn contains_nibbles(&self) -> &[Vec<u8>] {
         &self.contains_nibbles
     }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn compile_regex(
+    pat: &str,
+    engine: RegexEngine,
+    case_sensitive: bool,
+) -> Result<CompiledRegexImpl, CoreError> {
+    match engine {
+        RegexEngine::RustDfa => {
+            let re = regex::RegexBuilder::new(pat)
+                .case_insensitive(!case_sensitive)
+                .build()?;
+            Ok(CompiledRegexImpl::RustDfa(re))
+        }
+        RegexEngine::PcreBackref => {
+            let re = fancy_regex::RegexBuilder::new(pat)
+                .case_insensitive(!case_sensitive)
+                .backtrack_limit(100_000)
+                .build()
+                .map_err(Box::new)?;
+            Ok(CompiledRegexImpl::Fancy(Box::new(re)))
+        }
+        RegexEngine::Oniguruma => {
+            let re = fancy_regex::RegexBuilder::new(pat)
+                .case_insensitive(!case_sensitive)
+                .oniguruma_mode(true)
+                .backtrack_limit(100_000)
+                .build()
+                .map_err(Box::new)?;
+            Ok(CompiledRegexImpl::Fancy(Box::new(re)))
+        }
+    }
+}
+
+fn build_gpu_pair_hints(
+    expanded_pairs: &[GpuPairHint],
+    pair_overflow: bool,
+    regex_hints: &[GpuPairHint],
+    regex_mode: ContainsMode,
+) -> (Vec<GpuPairHint>, bool) {
+    // 1. Explicit prefix/suffix rule pairs take precedence when present.
+    if !expanded_pairs.is_empty() {
+        if !pair_overflow && expanded_pairs.len() <= MAX_GPU_PAIR_RULES {
+            // If there is exactly 1 pair and a single regex (or ALL regexes) gives an even tighter
+            // prefix/suffix hint, refine that pair conservatively.
+            if expanded_pairs.len() == 1
+                && !regex_hints.is_empty()
+                && (regex_hints.len() == 1 || regex_mode == ContainsMode::All)
+            {
+                let mut refined = expanded_pairs[0].clone();
+                for rh in regex_hints {
+                    if rh.prefix.len() > refined.prefix.len() {
+                        refined.prefix = rh.prefix.clone();
+                    }
+                    if rh.suffix.len() > refined.suffix.len() {
+                        refined.suffix = rh.suffix.clone();
+                    }
+                }
+                if refined.prefix.len() + refined.suffix.len() <= 40 {
+                    return (vec![refined], true);
+                }
+            }
+            return (expanded_pairs.to_vec(), true);
+        }
+        // More than MAX_GPU_PAIR_RULES expanded pairs: keep longest common prefix/suffix on GPU
+        // and let CPU run exact verification over all rules.
+        let lcp = longest_common_prefix(expanded_pairs);
+        let lcs = longest_common_suffix(expanded_pairs);
+        if lcp.is_empty() && lcs.is_empty() {
+            return (Vec::new(), false);
+        }
+        return (
+            vec![GpuPairHint {
+                prefix: lcp,
+                suffix: lcs,
+            }],
+            false,
+        );
+    }
+
+    // 2. No explicit prefix/suffix rules: extract sound literal hints from regex patterns.
+    if regex_hints.is_empty() {
+        return (Vec::new(), true);
+    }
+
+    match regex_mode {
+        ContainsMode::All => {
+            let mut best_p = Vec::new();
+            let mut best_s = Vec::new();
+            for h in regex_hints {
+                if h.prefix.len() > best_p.len() {
+                    best_p = h.prefix.clone();
+                }
+                if h.suffix.len() > best_s.len() {
+                    best_s = h.suffix.clone();
+                }
+            }
+            if best_p.len() + best_s.len() > 40 {
+                best_s.clear();
+            }
+            if best_p.is_empty() && best_s.is_empty() {
+                (Vec::new(), false)
+            } else {
+                (
+                    vec![GpuPairHint {
+                        prefix: best_p,
+                        suffix: best_s,
+                    }],
+                    false,
+                )
+            }
+        }
+        ContainsMode::Any => {
+            // In OR mode, we can only filter on GPU if EVERY regex produced a non-empty literal
+            // prefix or suffix hint; otherwise an unconstrained regex could match anything.
+            if regex_hints.len() <= MAX_GPU_PAIR_RULES
+                && regex_hints
+                    .iter()
+                    .all(|h| !h.prefix.is_empty() || !h.suffix.is_empty())
+            {
+                (regex_hints.to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+    }
+}
+
+fn longest_common_prefix(pairs: &[GpuPairHint]) -> Vec<u8> {
+    let Some(first) = pairs.first() else {
+        return Vec::new();
+    };
+    let mut len = first.prefix.len();
+    for pair in &pairs[1..] {
+        len = len.min(pair.prefix.len());
+        let mut i = 0;
+        while i < len && first.prefix[i] == pair.prefix[i] {
+            i += 1;
+        }
+        len = i;
+        if len == 0 {
+            break;
+        }
+    }
+    first.prefix[..len].to_vec()
+}
+
+fn longest_common_suffix(pairs: &[GpuPairHint]) -> Vec<u8> {
+    let Some(first) = pairs.first() else {
+        return Vec::new();
+    };
+    let mut len = first.suffix.len();
+    for pair in &pairs[1..] {
+        len = len.min(pair.suffix.len());
+        let mut matched = 0;
+        while matched < len
+            && first.suffix[first.suffix.len() - 1 - matched]
+                == pair.suffix[pair.suffix.len() - 1 - matched]
+        {
+            matched += 1;
+        }
+        len = matched;
+        if len == 0 {
+            break;
+        }
+    }
+    first.suffix[first.suffix.len() - len..].to_vec()
+}
+
+fn parse_hex_list(field: &'static str, items: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
+    let mut out = Vec::new();
+    for item in items {
+        for part in item.split([',', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let nibbles = parse_hex_nibbles(field, trimmed)?;
+            if !nibbles.is_empty() && !out.contains(&nibbles) {
+                out.push(nibbles);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Parses an optional-`0x` hex string into nibbles `0..16`, validating length `<= 40`.
@@ -288,6 +731,13 @@ pub(crate) fn parse_hex_nibbles(field: &'static str, raw: &str) -> Result<Vec<u8
         out.push(nibble);
     }
     Ok(out)
+}
+
+fn nibbles_to_hex(nibbles: &[u8]) -> String {
+    nibbles
+        .iter()
+        .map(|&n| nibble_to_ascii(n) as char)
+        .collect()
 }
 
 #[inline]
@@ -351,9 +801,9 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Extracts literal anchored hex prefix/suffix hints from simple regular expressions
-/// (e.g. `^0xdead.*beef$`), skipping alternation patterns (`|`) to remain sound.
+/// (e.g. `^0xdead.*beef$`), skipping alternation (`|`) or lookaround patterns to remain sound.
 fn extract_regex_hex_hints(pattern: &str) -> (Vec<u8>, Vec<u8>) {
-    if pattern.contains('|') {
+    if pattern.contains('|') || pattern.contains("(?") {
         return (Vec::new(), Vec::new());
     }
 
@@ -370,7 +820,6 @@ fn extract_regex_hex_hints(pattern: &str) -> (Vec<u8>, Vec<u8>) {
         let mut i = 0;
         while i < bytes.len() && prefix.len() < 40 {
             if let Some(n) = ascii_hex_nibble(bytes[i]) {
-                // Skip if immediately followed by a quantifier that allows zero occurrences (`?` or `*`).
                 if matches!(bytes.get(i + 1), Some(b'?' | b'*' | b'{')) {
                     break;
                 }
@@ -421,14 +870,32 @@ fn ascii_hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn compute_difficulty(
-    prefix: &[u8],
-    suffix: &[u8],
+    pairs: &[GpuPairHint],
     contains: &[Vec<u8>],
     contains_mode: ContainsMode,
     has_regex: bool,
+    pair_overflow: bool,
 ) -> DifficultyEstimate {
-    let fixed_nibbles = prefix.len() + suffix.len();
-    let mut expected = 16.0_f64.powi(fixed_nibbles as i32);
+    let (mut expected, fixed_nibbles) = if pairs.is_empty() {
+        (1.0_f64, 0usize)
+    } else {
+        let mut min_fixed = usize::MAX;
+        let mut prob_sum = 0.0_f64;
+        for pair in pairs {
+            let nibs = pair.prefix.len() + pair.suffix.len();
+            min_fixed = min_fixed.min(nibs);
+            prob_sum += 16.0_f64.powi(-(nibs as i32));
+        }
+        let prob = prob_sum.clamp(1e-48, 1.0);
+        (
+            1.0 / prob,
+            if min_fixed == usize::MAX {
+                0
+            } else {
+                min_fixed
+            },
+        )
+    };
 
     let free_len = 40usize.saturating_sub(fixed_nibbles);
     if !contains.is_empty() && free_len > 0 {
@@ -466,7 +933,8 @@ fn compute_difficulty(
     DifficultyEstimate {
         expected_attempts: expected.max(1.0),
         fixed_nibbles,
-        is_lower_bound: has_regex || contains.len() > 1,
+        active_pairs: pairs.len(),
+        is_lower_bound: has_regex || contains.len() > 1 || pair_overflow,
     }
 }
 
@@ -507,6 +975,42 @@ mod tests {
     }
 
     #[test]
+    fn supports_comma_separated_cartesian_and_disjoint_multi_pair_rules() {
+        // 1. Comma-separated within a single box: any prefix pairs with any suffix.
+        let csv_filter = CompiledFilter::compile(&VanitySpec {
+            prefix: "0x000, 0xdead".to_owned(),
+            suffix: "beef, cafe".to_owned(),
+            ..Default::default()
+        })
+        .expect("csv filter");
+        assert_eq!(csv_filter.gpu_hints().pairs.len(), 4);
+        assert!(csv_filter.gpu_hints().exact);
+        assert!(csv_filter.matches_hex_str("0x00001234567890abcdef1234567890abcdefbeef"));
+        assert!(csv_filter.matches_hex_str("0x00001234567890abcdef1234567890abcdefcafe"));
+        assert!(csv_filter.matches_hex_str("0xdead1234567890abcdef1234567890abcdefbeef"));
+        assert!(csv_filter.matches_hex_str("0xdead1234567890abcdef1234567890abcdefcafe"));
+        assert!(!csv_filter.matches_hex_str("0xaaaa1234567890abcdef1234567890abcdefbeef"));
+
+        // 2. Disjoint pair rows: (0xcccc...cccc) OR (0xaaaa...aaaa), never cross-matched!
+        let multi_pair = CompiledFilter::compile(&VanitySpec {
+            rules: vec![
+                PrefixSuffixRule::from_csv("0xcccc", "cccc"),
+                PrefixSuffixRule::from_csv("0xaaaa", "aaaa"),
+            ],
+            ..Default::default()
+        })
+        .expect("disjoint multi-pair");
+        assert_eq!(multi_pair.gpu_hints().pairs.len(), 2);
+        assert!(multi_pair.gpu_hints().exact);
+        assert!(multi_pair.matches_hex_str("0xcccc1234567890abcdef1234567890abcdefcccc"));
+        assert!(multi_pair.matches_hex_str("0xaaaa1234567890abcdef1234567890abcdefaaaa"));
+        assert!(!multi_pair.matches_hex_str("0xcccc1234567890abcdef1234567890abcdefaaaa"));
+        assert!(!multi_pair.matches_hex_str("0xaaaa1234567890abcdef1234567890abcdefcccc"));
+        // Two independent 8-nibble targets halve expected attempts (~2.147B).
+        assert!((multi_pair.difficulty().expected_attempts - 2_147_483_648.0).abs() < 1.0);
+    }
+
+    #[test]
     fn supports_contains_any_and_all() {
         let addr = "0x0000cafe0000000000000000000000000000babe";
         let any_filter = CompiledFilter::compile(&VanitySpec {
@@ -532,6 +1036,64 @@ mod tests {
         })
         .expect("valid all filter");
         assert!(all_match.matches_hex_str(addr));
+    }
+
+    #[test]
+    fn supports_multi_regex_and_all_three_engines_plus_eip55_case_sensitivity() {
+        // 1. PCRE backreference: starts and ends with the exact same 4 hex chars (`\1`).
+        let backref = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec![r"^0x([0-9a-f]{4}).*\1$".to_owned()],
+            regex_engine: RegexEngine::PcreBackref,
+            ..Default::default()
+        })
+        .expect("pcre backref regex");
+        assert!(backref.matches_hex_str("0xbeef1234567890abcdef1234567890abcdefbeef"));
+        assert!(!backref.matches_hex_str("0xbeef1234567890abcdef1234567890abcdefcafe"));
+
+        // 2. Oniguruma lookahead requiring both `dead` and `beef` in any order.
+        let onig = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec![r"^(?=.*dead)(?=.*beef)".to_owned()],
+            regex_engine: RegexEngine::Oniguruma,
+            ..Default::default()
+        })
+        .expect("oniguruma lookahead");
+        assert!(onig.matches_hex_str("0x00beef0000000000000000000000000000dead00"));
+        assert!(!onig.matches_hex_str("0x00beef0000000000000000000000000000cafe00"));
+
+        // 3. Multiple regex patterns in ANY vs ALL mode.
+        let any_re = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec!["^0x0000".to_owned(), "cafe$".to_owned()],
+            regex_mode: ContainsMode::Any,
+            ..Default::default()
+        })
+        .expect("multi regex any");
+        assert!(any_re.matches_hex_str("0x11111234567890abcdef1234567890abcdefcafe"));
+
+        let all_re = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec!["^0x0000".to_owned(), "cafe$".to_owned()],
+            regex_mode: ContainsMode::All,
+            ..Default::default()
+        })
+        .expect("multi regex all");
+        assert!(!all_re.matches_hex_str("0x11111234567890abcdef1234567890abcdefcafe"));
+        assert!(all_re.matches_hex_str("0x00001234567890abcdef1234567890abcdefcafe"));
+
+        // 4. Case-sensitive EIP-55 checksum matching (`0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed`).
+        let eip55_re = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec!["^0x5aAeb.*BeAed$".to_owned()],
+            regex_case_sensitive: true,
+            ..Default::default()
+        })
+        .expect("eip55 regex");
+        assert!(eip55_re.matches_hex_str("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"));
+
+        let eip55_wrong_case = CompiledFilter::compile(&VanitySpec {
+            regex_patterns: vec!["^0x5AAEB".to_owned()],
+            regex_case_sensitive: true,
+            ..Default::default()
+        })
+        .expect("eip55 wrong case");
+        assert!(!eip55_wrong_case.matches_hex_str("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"));
     }
 
     #[test]

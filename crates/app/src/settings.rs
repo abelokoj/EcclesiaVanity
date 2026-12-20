@@ -7,7 +7,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{APP_ID, app_icon::AppIconStyle};
+use crate::{
+    APP_ID,
+    app_icon::AppIconStyle,
+    secret_split::{DEFAULT_SPLIT_PARTS, normalize_split_parts},
+    ui::search_anim::SearchAnimStyle,
+};
 
 const SETTINGS_FILE: &str = "settings.json";
 
@@ -27,6 +32,12 @@ pub struct AppSettings {
     pub dark_mode: bool,
     /// Selected desktop application icon family (follows Day/Night mode automatically).
     pub app_icon: AppIconStyle,
+    /// Global default section count for anti-clipboard-monitor split secret copying (`1`, `3`, `4`, `5`, or `6`).
+    pub split_copy_parts: u8,
+    /// Selected live search animation displayed while grinding is active.
+    pub search_anim: SearchAnimStyle,
+    /// Automatically rotate to the next search animation on each new search run.
+    pub auto_cycle_search_anim: bool,
 }
 
 impl Default for AppSettings {
@@ -38,6 +49,9 @@ impl Default for AppSettings {
             auto_mask_on_blur: true,
             dark_mode: true,
             app_icon: AppIconStyle::default(),
+            split_copy_parts: DEFAULT_SPLIT_PARTS,
+            search_anim: SearchAnimStyle::default(),
+            auto_cycle_search_anim: false,
         }
     }
 }
@@ -55,10 +69,12 @@ impl AppSettings {
     /// Loads saved preferences from `path`, falling back to secure defaults when missing or invalid.
     #[must_use]
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut settings: Self = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.split_copy_parts = normalize_split_parts(settings.split_copy_parts);
+        settings
     }
 
     /// Atomically writes preferences to `path` via a temporary sibling file and rename.
@@ -92,6 +108,9 @@ mod tests {
         assert!(defaults.auto_mask_on_blur);
         assert_eq!(defaults.clipboard_clear_secs, 30);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
+        assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
+        assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
+        assert!(!defaults.auto_cycle_search_anim);
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
@@ -103,6 +122,9 @@ mod tests {
             auto_mask_on_blur: false,
             dark_mode: false,
             app_icon: AppIconStyle::RubyShield,
+            split_copy_parts: 6,
+            search_anim: SearchAnimStyle::OrbitalPrism,
+            auto_cycle_search_anim: true,
         };
         custom.save_to(&path).expect("save settings");
         let loaded = AppSettings::load_from(&path);

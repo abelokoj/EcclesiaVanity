@@ -20,5 +20,8 @@ pub use hd::{
     build_secp256k1_gtable_bytes, derive_private_key, format_eip55_address, format_hex_address,
     keccak256_address, normalize_private_key_bytes, private_key_to_address,
 };
-pub use vanity::{CompiledFilter, ContainsMode, DifficultyEstimate, GpuFilterHints, VanitySpec};
+pub use vanity::{
+    CompiledFilter, ContainsMode, DifficultyEstimate, GpuFilterHints, GpuPairHint,
+    PrefixSuffixRule, RegexEngine, VanitySpec,
+};
 pub use wallet::{GenerationMode, RunMode, Wallet};

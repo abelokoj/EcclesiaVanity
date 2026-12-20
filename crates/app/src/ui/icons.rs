@@ -51,6 +51,12 @@ pub enum IconName {
     Check,
     /// Folder / file picker.
     Folder,
+    /// Plus sign for adding dynamic filter rows.
+    Plus,
+    /// Cross sign for removing dynamic filter rows.
+    X,
+    /// Downward chevron for dropdown triggers.
+    ChevronDown,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -218,6 +224,15 @@ impl IconName {
                     3.2, 5.5, 8.2, 5.5, 9.8, 7.3, 16.8, 7.3, 16.8, 15.5, 3.2, 15.5, 3.2, 5.5,
                 ],
             ),
+            Self::Plus => {
+                let c = stroke_poly(c, &[10.0, 4.5, 10.0, 15.5]);
+                stroke_poly(c, &[4.5, 10.0, 15.5, 10.0])
+            }
+            Self::X => {
+                let c = stroke_poly(c, &[5.5, 5.5, 14.5, 14.5]);
+                stroke_poly(c, &[14.5, 5.5, 5.5, 14.5])
+            }
+            Self::ChevronDown => stroke_poly(c, &[5.5, 8.0, 10.0, 12.8, 14.5, 8.0]),
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod controls;
 pub mod icons;
 mod parts;
+pub mod search_anim;
 pub(crate) mod theme;
 pub(crate) mod workbench;
 

@@ -14,7 +14,7 @@ use std::{
 use clap::{Parser, ValueEnum};
 use ecclesia_vanity_core::{
     CompiledFilter, ContainsMode, CpuSearchConfig, DerivationPath, EntropyBits, GenerationMode,
-    RunMode, SearchStats, VanitySpec, Wallet, run_cpu_search,
+    PrefixSuffixRule, RegexEngine, RunMode, SearchStats, VanitySpec, Wallet, run_cpu_search,
 };
 use ecclesia_vanity_gpu::{
     DeviceSelection, GpuSearchConfig, list_devices, resolve_device_indices, run_gpu_search,
@@ -28,6 +28,27 @@ enum CliMode {
     Mnemonic,
     /// Mode 2: Direct 256-bit secp256k1 private key without BIP-39 mnemonic.
     Privkey,
+}
+
+/// Regex engine dialect selector for the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliRegexEngine {
+    /// Rust `regex` linear-time RE2 finite automaton (fastest).
+    Re2,
+    /// `fancy-regex` PCRE/JS backtracking engine supporting `\1` backreferences and lookarounds.
+    Pcre,
+    /// `fancy-regex` Oniguruma syntax mode.
+    Oniguruma,
+}
+
+impl From<CliRegexEngine> for RegexEngine {
+    fn from(value: CliRegexEngine) -> Self {
+        match value {
+            CliRegexEngine::Re2 => Self::RustDfa,
+            CliRegexEngine::Pcre => Self::PcreBackref,
+            CliRegexEngine::Oniguruma => Self::Oniguruma,
+        }
+    }
 }
 
 /// Command-line arguments for `ecclesia-vanity-cli`.
@@ -58,13 +79,17 @@ struct CliArgs {
     #[arg(long, default_value = "m/44'/60'/0'/0/0")]
     hd_path: String,
 
-    /// Required hexadecimal address prefix (leading `0x` optional).
+    /// Required hexadecimal address prefix(es), comma-separated (leading `0x` optional).
     #[arg(long, default_value = "")]
     prefix: String,
 
-    /// Required hexadecimal address suffix.
+    /// Required hexadecimal address suffix(es), comma-separated.
     #[arg(long, default_value = "")]
     suffix: String,
+
+    /// Additional independent `PREFIX:SUFFIX` rule pairs (repeatable; each side may be comma-separated).
+    #[arg(long = "pair")]
+    pairs: Vec<String>,
 
     /// Hexadecimal substring(s) that must appear in the address; repeatable or comma-separated.
     #[arg(long)]
@@ -74,9 +99,21 @@ struct CliArgs {
     #[arg(long)]
     strict: bool,
 
-    /// Regular expression pattern matched against the lowercase Ethereum address.
+    /// Regular expression pattern(s) matched against the Ethereum address (repeatable).
     #[arg(long)]
-    regex: Option<String>,
+    regex: Vec<String>,
+
+    /// Require every `--regex` pattern to match (AND) instead of any single pattern (OR).
+    #[arg(long)]
+    regex_all: bool,
+
+    /// Regular expression engine dialect (`re2`, `pcre`, or `oniguruma`).
+    #[arg(long, value_enum, default_value_t = CliRegexEngine::Re2)]
+    regex_engine: CliRegexEngine,
+
+    /// Evaluate regex patterns case-sensitively against the EIP-55 checksummed address.
+    #[arg(long)]
+    regex_eip55: bool,
 
     /// Stop after finding N verified wallets (`0` = unlimited until duration or stop).
     #[arg(short = 'n', long, default_value_t = 1)]
@@ -175,16 +212,34 @@ fn run(args: CliArgs) -> Result<(), String> {
         .map(str::to_owned)
         .collect();
 
+    let rules: Vec<PrefixSuffixRule> = args
+        .pairs
+        .iter()
+        .map(|entry| match entry.split_once(':') {
+            Some((p, s)) => PrefixSuffixRule::from_csv(p, s),
+            None => PrefixSuffixRule::from_csv(entry, ""),
+        })
+        .collect();
+
     let spec = VanitySpec {
         prefix: args.prefix.clone(),
         suffix: args.suffix.clone(),
+        rules,
         contains,
         contains_mode: if args.strict {
             ContainsMode::All
         } else {
             ContainsMode::Any
         },
-        regex_pattern: args.regex.clone(),
+        regex_pattern: None,
+        regex_patterns: args.regex.clone(),
+        regex_mode: if args.regex_all {
+            ContainsMode::All
+        } else {
+            ContainsMode::Any
+        },
+        regex_engine: args.regex_engine.into(),
+        regex_case_sensitive: args.regex_eip55,
     };
     let filter = CompiledFilter::compile(&spec).map_err(|e| e.to_string())?;
 

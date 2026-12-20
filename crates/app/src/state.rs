@@ -1,20 +1,21 @@
 //! Application state, background GPU/CPU search orchestration, Privacy Shield coordination,
-//! clipboard auto-wipe timer, vault persistence, and file dialogs.
+//! clipboard auto-wipe timer, sectioned secret copy tracking, run grouping, and vault persistence.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ecclesia_vanity_core::{
     CompiledFilter, ContainsMode, CpuSearchConfig, DerivationPath, DifficultyEstimate, EntropyBits,
-    GenerationMode, RunMode, SearchStats, VanitySpec, Wallet, run_cpu_search,
+    GenerationMode, PrefixSuffixRule, RegexEngine, RunMode, SearchStats, VanitySpec, Wallet,
+    run_cpu_search,
 };
 use ecclesia_vanity_gpu::{
     DeviceSelection, GpuDeviceInfo, GpuSearchConfig, list_devices, run_gpu_search,
@@ -29,14 +30,22 @@ use nsh_core::{
 use crate::{
     APP_ID,
     app_icon::{self, AppIconStyle},
+    hd_presets::{CUSTOM_HD_PRESET_ID, find_preset, preset_id_for_path},
     privacy_shield,
+    secret_split::{SecretSection, next_split_parts, normalize_split_parts},
     settings::AppSettings,
+    ui::search_anim::SearchAnimStyle,
 };
+
+const MAX_PAIR_ROWS: usize = 16;
+const MAX_REGEX_ROWS: usize = 12;
+const MAX_RUN_HISTORY: usize = 40;
+const MAX_ENTRIES_PER_RUN: usize = 500;
 
 /// Active tab in the right-hand results workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultsTab {
-    /// Matches discovered during the current or latest run.
+    /// Matches discovered during the current or recent runs, grouped per run.
     #[default]
     LiveMatches,
     /// Persistent SQLite vault history.
@@ -67,8 +76,62 @@ impl GpuTargetChoice {
     }
 }
 
+/// Reactive state for one independent Prefix/Suffix filter pair row.
+#[derive(Clone, PartialEq)]
+pub struct PairRowState {
+    /// Stable row identifier for keyed reactive list rendering.
+    pub id: u64,
+    /// Comma-separated hexadecimal prefixes for this rule row.
+    pub prefix: Signal<String>,
+    /// Comma-separated hexadecimal suffixes for this rule row.
+    pub suffix: Signal<String>,
+}
+
+/// Reactive state for one regular expression pattern row.
+#[derive(Clone, PartialEq)]
+pub struct RegexRowState {
+    /// Stable row identifier for keyed reactive list rendering.
+    pub id: u64,
+    /// Regular expression pattern text.
+    pub pattern: Signal<String>,
+}
+
+/// One matched wallet indexed within its originating search run (`1..=N`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveMatchEntry {
+    /// One-based sequence number within the originating run (`1`, `2`, ..., `N`).
+    pub index_in_run: usize,
+    /// Verified matched Ethereum wallet.
+    pub wallet: Wallet,
+}
+
+/// A single search run's header metadata and discovered matches, kept visually separated from
+/// other runs in the Live Matches tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveRunGroup {
+    /// Monotonic one-based run number (`Run #1`, `Run #2`, ...).
+    pub run_id: u32,
+    /// UTC start timestamp (`HH:MM:SS UTC`).
+    pub started_at: String,
+    /// Mode description (e.g. `12w BIP-39 (m/44'/60'/0'/0/0)` or `Direct Key`).
+    pub mode_summary: String,
+    /// Concise summary of the vanity filter rules used for this run.
+    pub filter_summary: String,
+    /// Compute engine description used for this run.
+    pub engine_summary: String,
+    /// Optional target match limit for this run.
+    pub target_limit: Option<u64>,
+    /// Whether this run is currently executing.
+    pub is_running: bool,
+    /// Latest count of checked candidates for this run.
+    pub checked_count: u64,
+    /// Ordered matches discovered during this run (`index_in_run = 1..=N`).
+    pub entries: Vec<LiveMatchEntry>,
+}
+
 /// Shared synchronization handles for an active background search worker.
 struct ActiveRun {
+    run_id: u32,
     stop: Arc<AtomicBool>,
     stats: Arc<SearchStats>,
     pending_matches: Arc<Mutex<VecDeque<Wallet>>>,
@@ -83,6 +146,8 @@ pub struct AppController {
     pub mode_is_mnemonic: Signal<bool>,
     /// 256-bit / 24-word (`true`) vs 128-bit / 12-word (`false`).
     pub bits_256: Signal<bool>,
+    /// Selected HD path preset ID (or `"custom"` for user-entered paths).
+    pub hd_preset: Signal<String>,
     /// BIP-32/BIP-44 HD derivation path string.
     pub hd_path: Signal<String>,
     /// Inline passphrases (comma- or newline-separated).
@@ -92,16 +157,20 @@ pub struct AppController {
     /// Display name of the imported passphrase file, if any.
     pub file_passphrase_name: Signal<Option<String>>,
 
-    /// Hexadecimal prefix filter.
-    pub prefix: Signal<String>,
-    /// Hexadecimal suffix filter.
-    pub suffix: Signal<String>,
+    /// Independent Prefix/Suffix pair rows (OR across rows, comma-separated Cartesian within a row).
+    pub pair_rows: Signal<Vec<PairRowState>>,
     /// Comma-separated hexadecimal `contains` filter.
     pub contains: Signal<String>,
     /// Require ALL `contains` substrings (`true`) vs ANY (`false`).
     pub strict_contains: Signal<bool>,
-    /// Optional regular expression filter.
-    pub regex_pattern: Signal<String>,
+    /// Multiple optional regular expression pattern rows.
+    pub regex_rows: Signal<Vec<RegexRowState>>,
+    /// Require ALL non-empty regex patterns (`true`) vs ANY (`false`).
+    pub regex_all: Signal<bool>,
+    /// Selected regular expression engine/dialect (`RE2`, `PCRE`, or `Oniguruma`).
+    pub regex_engine: Signal<RegexEngine>,
+    /// Match regex case-sensitively against EIP-55 checksummed addresses (`true`) vs lowercase (`false`).
+    pub regex_case_sensitive: Signal<bool>,
     /// Target match limit (`"0"` or empty = unlimited).
     pub limit_text: Signal<String>,
     /// Benchmark dry-run flag (skip SQLite persistence).
@@ -133,10 +202,12 @@ pub struct AppController {
 
     /// Active tab in the results workspace.
     pub active_tab: Signal<ResultsTab>,
-    /// Reveal sensitive seeds/private keys (`false` = masked by default).
+    /// Global default reveal toggle for sensitive seeds/private keys (`false` = masked by default).
     pub reveal_secrets: Signal<bool>,
-    /// Live matches captured during the current session (newest first).
-    pub live_matches: Signal<Vec<Wallet>>,
+    /// Per-card reveal overrides keyed by stable item key (`live:<run>:<idx>` or `vault:<id>`).
+    pub item_reveal_overrides: Signal<HashMap<String, bool>>,
+    /// Session search runs (newest run first), keeping consecutive runs cleanly separated.
+    pub live_runs: Signal<Vec<LiveRunGroup>>,
     /// Persisted SQLite vault rows matching `vault_search`.
     pub vault_rows: Signal<Vec<StoredWallet>>,
     /// Total rows stored in the SQLite vault.
@@ -154,11 +225,26 @@ pub struct AppController {
     pub clipboard_countdown: Signal<Option<u64>>,
     /// Automatically mask revealed secrets when the window loses focus.
     pub auto_mask_on_blur: Signal<bool>,
+    /// Global default number of split copy sections (`1` = full, `3`..`6` = sectioned).
+    pub split_copy_parts: Signal<u8>,
+    /// Per-item split section count overrides keyed by item key.
+    pub item_split_overrides: Signal<HashMap<String, u8>>,
+    /// Per-item set of already-copied section indices for out-of-order copy feedback.
+    pub copied_parts: Signal<HashMap<String, HashSet<usize>>>,
 
     /// Dark appearance flag (`true` = dark graphite, `false` = crisp paper light).
     pub dark_mode: Signal<bool>,
     /// Selected desktop application icon family (follows Day/Night mode automatically).
     pub app_icon: Signal<AppIconStyle>,
+    /// Active live search animation style.
+    pub search_anim: Signal<SearchAnimStyle>,
+    /// Automatically cycle to the next search animation on each new search run.
+    pub auto_cycle_search_anim: Signal<bool>,
+    /// Continuous animation phase (`[0.0, 1000.0)`) driving 2D canvas search animations.
+    pub anim_phase: Signal<f32>,
+    /// Whether the user enabled live animation preview while idle in the Appearance card.
+    pub anim_previewing: Signal<bool>,
+
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
@@ -168,6 +254,12 @@ pub struct AppController {
     clipboard_clear_secs: u64,
     /// Monotonic counter invalidating earlier clipboard auto-clear timers on new copies.
     clipboard_gen: Arc<AtomicU64>,
+    /// Monotonic counter invalidating earlier animation loops.
+    anim_gen: Arc<AtomicU64>,
+    /// Monotonic row ID generator for dynamic pair/regex filter rows.
+    next_row_id: Arc<AtomicU64>,
+    /// Monotonic run counter (`1`, `2`, `3`, ...).
+    next_run_id: Arc<AtomicU64>,
     /// Path to the SQLite vault database.
     vault_path: PathBuf,
     /// Optional settings file path (`None` in ephemeral unit tests).
@@ -212,18 +304,32 @@ impl AppController {
             )
         };
 
+        let default_hd = "m/44'/60'/0'/0/0";
+        let initial_pairs = vec![PairRowState {
+            id: 1,
+            prefix: signal("0x000".to_owned()),
+            suffix: signal(String::new()),
+        }];
+        let initial_regexes = vec![RegexRowState {
+            id: 2,
+            pattern: signal(String::new()),
+        }];
+
         let ctrl = Self {
             mode_is_mnemonic: signal(true),
             bits_256: signal(false),
-            hd_path: signal("m/44'/60'/0'/0/0".to_owned()),
+            hd_preset: signal(preset_id_for_path(default_hd).to_owned()),
+            hd_path: signal(default_hd.to_owned()),
             passphrases_text: signal(String::new()),
             file_passphrases: signal(Vec::new()),
             file_passphrase_name: signal(None),
-            prefix: signal("0x000".to_owned()),
-            suffix: signal(String::new()),
+            pair_rows: signal(initial_pairs),
             contains: signal(String::new()),
             strict_contains: signal(false),
-            regex_pattern: signal(String::new()),
+            regex_rows: signal(initial_regexes),
+            regex_all: signal(false),
+            regex_engine: signal(RegexEngine::RustDfa),
+            regex_case_sensitive: signal(false),
             limit_text: signal("5".to_owned()),
             dry_run: signal(false),
             use_gpu: signal(has_gpu),
@@ -239,7 +345,8 @@ impl AppController {
             elapsed_ms: signal(0),
             active_tab: signal(ResultsTab::LiveMatches),
             reveal_secrets: signal(false),
-            live_matches: signal(Vec::new()),
+            item_reveal_overrides: signal(HashMap::new()),
+            live_runs: signal(Vec::new()),
             vault_rows: signal(Vec::new()),
             vault_total: signal(0),
             vault_search: signal(String::new()),
@@ -248,12 +355,22 @@ impl AppController {
             auto_clear_clipboard: signal(saved.auto_clear_clipboard),
             clipboard_countdown: signal(None),
             auto_mask_on_blur: signal(saved.auto_mask_on_blur),
+            split_copy_parts: signal(normalize_split_parts(saved.split_copy_parts)),
+            item_split_overrides: signal(HashMap::new()),
+            copied_parts: signal(HashMap::new()),
             dark_mode: signal(saved.dark_mode),
             app_icon: signal(saved.app_icon),
+            search_anim: signal(saved.search_anim),
+            auto_cycle_search_anim: signal(saved.auto_cycle_search_anim),
+            anim_phase: signal(0.22_f32),
+            anim_previewing: signal(false),
             status_message: signal(initial_status),
             error_message: signal(None),
             clipboard_clear_secs: saved.clipboard_clear_secs.max(5),
             clipboard_gen: Arc::new(AtomicU64::new(0)),
+            anim_gen: Arc::new(AtomicU64::new(0)),
+            next_row_id: Arc::new(AtomicU64::new(3)),
+            next_run_id: Arc::new(AtomicU64::new(1)),
             vault_path,
             settings_path,
             active_run: Arc::new(Mutex::new(None)),
@@ -262,16 +379,25 @@ impl AppController {
         ctrl
     }
 
-    /// Installs a reactive lifecycle watcher that hides revealed secrets when the app loses focus.
+    /// Installs a reactive lifecycle watcher that hides all globally or individually revealed
+    /// secrets when the application window loses foreground focus.
     pub fn install_lifecycle_privacy_guard(&self) {
         let auto_mask = self.auto_mask_on_blur;
         let reveal = self.reveal_secrets;
+        let overrides = self.item_reveal_overrides;
         let status = self.status_message;
         effect(move || {
             let state = lifecycle();
-            if state != Lifecycle::Active && auto_mask.get_untracked() && reveal.get_untracked() {
-                reveal.set(false);
-                status.set("Secrets automatically masked when window lost focus".to_owned());
+            if state != Lifecycle::Active && auto_mask.get_untracked() {
+                let any_individual = overrides.get_untracked().values().any(|&v| v);
+                if reveal.get_untracked() || any_individual {
+                    batch(|| {
+                        reveal.set(false);
+                        overrides.set(HashMap::new());
+                        status
+                            .set("Secrets automatically masked when window lost focus".to_owned());
+                    });
+                }
             }
         });
     }
@@ -288,9 +414,242 @@ impl AppController {
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
             dark_mode: self.dark_mode.get_untracked(),
             app_icon: self.app_icon.get_untracked(),
+            split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
+            search_anim: self.search_anim.get_untracked(),
+            auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
         };
         let _ = snapshot.save_to(path);
     }
+
+    // -------------------------------------------------------------------------
+    // HD Derivation Path Presets
+    // -------------------------------------------------------------------------
+
+    /// Selects an HD derivation path preset from the dropdown (or activates custom manual entry).
+    pub fn select_hd_preset(&self, preset_id: &str) {
+        batch(|| {
+            self.hd_preset.set(preset_id.to_owned());
+            if preset_id != CUSTOM_HD_PRESET_ID
+                && let Some(preset) = find_preset(preset_id)
+                && !preset.path.is_empty()
+            {
+                self.hd_path.set(preset.path.to_owned());
+            }
+        });
+    }
+
+    /// Updates the custom HD derivation path text and keeps preset selection aligned.
+    pub fn set_custom_hd_path(&self, path: String) {
+        self.hd_path.set(path);
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Prefix/Suffix Pair Rows & Multi-Regex Rows
+    // -------------------------------------------------------------------------
+
+    /// Appends a new independent Prefix/Suffix rule pair row (OR'd with existing rows).
+    pub fn add_pair_row(&self) {
+        if self.running.get_untracked() {
+            return;
+        }
+        let mut added = false;
+        self.pair_rows.update(|rows| {
+            if rows.len() < MAX_PAIR_ROWS {
+                let id = self.next_row_id.fetch_add(1, Ordering::Relaxed);
+                rows.push(PairRowState {
+                    id,
+                    prefix: signal(String::new()),
+                    suffix: signal(String::new()),
+                });
+                added = true;
+            }
+        });
+        if added {
+            self.status_message
+                .set("Added independent Prefix/Suffix filter pair (OR)".to_owned());
+        }
+    }
+
+    /// Removes a Prefix/Suffix pair row by ID (if it is the last row, clears its inputs instead).
+    pub fn remove_pair_row(&self, id: u64) {
+        if self.running.get_untracked() {
+            return;
+        }
+        self.pair_rows.update(|rows| {
+            if rows.len() <= 1 {
+                if let Some(first) = rows.first() {
+                    first.prefix.set(String::new());
+                    first.suffix.set(String::new());
+                }
+            } else {
+                rows.retain(|r| r.id != id);
+            }
+        });
+    }
+
+    /// Appends an additional regular expression input row.
+    pub fn add_regex_row(&self) {
+        if self.running.get_untracked() {
+            return;
+        }
+        let mut added = false;
+        self.regex_rows.update(|rows| {
+            if rows.len() < MAX_REGEX_ROWS {
+                let id = self.next_row_id.fetch_add(1, Ordering::Relaxed);
+                rows.push(RegexRowState {
+                    id,
+                    pattern: signal(String::new()),
+                });
+                added = true;
+            }
+        });
+        if added {
+            self.status_message
+                .set("Added additional regex pattern row".to_owned());
+        }
+    }
+
+    /// Removes a regular expression row by ID (or clears it when only one row exists).
+    pub fn remove_regex_row(&self, id: u64) {
+        if self.running.get_untracked() {
+            return;
+        }
+        self.regex_rows.update(|rows| {
+            if rows.len() <= 1 {
+                if let Some(first) = rows.first() {
+                    first.pattern.set(String::new());
+                }
+            } else {
+                rows.retain(|r| r.id != id);
+            }
+        });
+    }
+
+    /// Selects the active regular expression engine/dialect (`RustDfa`, `PcreBackref`, `Oniguruma`).
+    pub fn set_regex_engine(&self, engine: RegexEngine) {
+        self.regex_engine.set(engine);
+        self.status_message
+            .set(format!("Regex engine set to {}", engine.short_label()));
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Item Secret Visibility & Sectioned Split Copying
+    // -------------------------------------------------------------------------
+
+    /// Returns whether the wallet identified by `item_key` currently has its secret revealed.
+    #[must_use]
+    pub fn is_item_revealed(&self, item_key: &str) -> bool {
+        let global = self.reveal_secrets.get();
+        self.item_reveal_overrides
+            .get()
+            .get(item_key)
+            .copied()
+            .unwrap_or(global)
+    }
+
+    /// Toggles secret visibility for one individual wallet card without changing other cards.
+    pub fn toggle_item_reveal(&self, item_key: String) {
+        let current = untracked(|| self.is_item_revealed(&item_key));
+        self.item_reveal_overrides.update(|map| {
+            map.insert(item_key, !current);
+        });
+    }
+
+    /// Toggles global secret visibility and clears per-card overrides so all cards align.
+    pub fn toggle_global_reveal(&self) {
+        let next = !self.reveal_secrets.get_untracked();
+        batch(|| {
+            self.reveal_secrets.set(next);
+            self.item_reveal_overrides.set(HashMap::new());
+        });
+    }
+
+    /// Sets the global default split-copy section count (`1` = full, `3`..`6` = parts) and persists it.
+    pub fn set_global_split_parts(&self, parts: u8) {
+        let norm = normalize_split_parts(parts);
+        batch(|| {
+            self.split_copy_parts.set(norm);
+            self.copied_parts.set(HashMap::new());
+            self.status_message.set(if norm == 1 {
+                "Default secret copy set to Full (single clipboard copy)".to_owned()
+            } else {
+                format!(
+                    "Default secret copy set to {norm} sections (P1..P{norm}) for out-of-order copying"
+                )
+            });
+        });
+        self.persist_settings();
+    }
+
+    /// Returns the effective split section count for `item_key` (per-item override or global default).
+    #[must_use]
+    pub fn effective_split_parts(&self, item_key: &str) -> u8 {
+        let global = self.split_copy_parts.get();
+        self.item_split_overrides
+            .get()
+            .get(item_key)
+            .copied()
+            .map(normalize_split_parts)
+            .unwrap_or_else(|| normalize_split_parts(global))
+    }
+
+    /// Sets an explicit per-item split section count override (`1`, `3`, `4`, `5`, or `6`).
+    pub fn set_item_split_parts(&self, item_key: String, parts: u8) {
+        let norm = normalize_split_parts(parts);
+        batch(|| {
+            self.item_split_overrides.update(|map| {
+                map.insert(item_key.clone(), norm);
+            });
+            self.copied_parts.update(|map| {
+                map.remove(&item_key);
+            });
+        });
+    }
+
+    /// Cycles the per-item split section count (`Full -> 3 -> 4 -> 5 -> 6 -> Full`).
+    pub fn cycle_item_split_parts(&self, item_key: String) {
+        let cur = untracked(|| self.effective_split_parts(&item_key));
+        let next = next_split_parts(cur);
+        self.set_item_split_parts(item_key, next);
+        self.status_message.set(if next == 1 {
+            "Item copy mode overridden to Full secret".to_owned()
+        } else {
+            format!("Item copy mode overridden to {next} parts (P1..P{next})")
+        });
+    }
+
+    /// Returns whether section `part_idx` of `item_key` has already been copied in this session.
+    #[must_use]
+    pub fn is_part_copied(&self, item_key: &str, part_idx: usize) -> bool {
+        self.copied_parts
+            .get()
+            .get(item_key)
+            .is_some_and(|set| set.contains(&part_idx))
+    }
+
+    /// Copies one secret section to the clipboard (with auto-clear timer) and marks it copied so
+    /// users can track out-of-order copying (e.g. `P4 -> P3 -> P1 -> P2`).
+    pub fn copy_secret_part(&self, item_key: String, section: SecretSection, total_parts: usize) {
+        let mut copied_count = 0usize;
+        self.copied_parts.update(|map| {
+            let entry = map.entry(item_key).or_default();
+            entry.insert(section.index);
+            copied_count = entry.len();
+        });
+        let label = if total_parts <= 1 {
+            format!("full secret ({})", section.range_hint)
+        } else {
+            format!(
+                "{} ({}) [{copied_count}/{total_parts} copied]",
+                section.label, section.range_hint
+            )
+        };
+        self.copy_text(label, section.value, true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Privacy Shield & Clipboard Hygiene
+    // -------------------------------------------------------------------------
 
     /// Applies OS screen-capture protection instantaneously without restarting.
     pub fn set_privacy_shield(&self, enabled: bool) {
@@ -339,13 +698,16 @@ impl AppController {
         self.persist_settings();
     }
 
-    /// Immediately hides all revealed secrets, wipes the clipboard, and enforces Privacy Shield.
+    /// Immediately hides all revealed secrets (global and per-card), wipes the clipboard, clears
+    /// copied-part markers, and enforces Privacy Shield.
     pub fn lock_privacy(&self) {
-        self.reveal_secrets.set(false);
         self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
-        self.clipboard_countdown.set(None);
         let report = privacy_shield::apply_screen_capture_protection(true);
         batch(|| {
+            self.reveal_secrets.set(false);
+            self.item_reveal_overrides.set(HashMap::new());
+            self.copied_parts.set(HashMap::new());
+            self.clipboard_countdown.set(None);
             self.prevent_screen_capture.set(report.enabled);
             self.shield_mode_label.set(report.mode_label.to_owned());
         });
@@ -371,9 +733,87 @@ impl AppController {
         });
     }
 
-    /// Builds a [`VanitySpec`] from the current reactive filter signals.
+    // -------------------------------------------------------------------------
+    // Search Animations
+    // -------------------------------------------------------------------------
+
+    /// Selects a live search animation style and persists it.
+    pub fn set_search_anim(&self, style: SearchAnimStyle) {
+        self.search_anim.set(style);
+        self.status_message
+            .set(format!("Search animation set to {}", style.label()));
+        self.persist_settings();
+    }
+
+    /// Cycles to the next live search animation style.
+    pub fn cycle_search_anim(&self) {
+        let next = self.search_anim.get_untracked().next();
+        self.set_search_anim(next);
+    }
+
+    /// Toggles automatic rotation of the search animation between consecutive runs.
+    pub fn set_auto_cycle_search_anim(&self, enabled: bool) {
+        self.auto_cycle_search_anim.set(enabled);
+        self.status_message.set(if enabled {
+            "Auto-cycle search animation enabled (rotates each run)".to_owned()
+        } else {
+            "Auto-cycle search animation disabled".to_owned()
+        });
+        self.persist_settings();
+    }
+
+    /// Toggles live 30 fps animation preview while idle inside the Appearance card.
+    pub fn toggle_anim_preview(&self) {
+        let next = !self.anim_previewing.get_untracked();
+        self.anim_previewing.set(next);
+        if next {
+            self.ensure_anim_loop();
+        }
+    }
+
+    /// Starts (or refreshes) the 30 fps animation ticker while a search or preview is active.
+    fn ensure_anim_loop(&self) {
+        let my_gen = self.anim_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let anim_gen = Arc::clone(&self.anim_gen);
+        let running = self.running;
+        let previewing = self.anim_previewing;
+        let phase = self.anim_phase;
+
+        spawn(async move {
+            loop {
+                timer(Duration::from_millis(33)).await;
+                if anim_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                if !running.get_untracked() && !previewing.get_untracked() {
+                    break;
+                }
+                phase.update(|p| {
+                    *p += 0.018;
+                    if *p >= 1000.0 {
+                        *p -= 1000.0;
+                    }
+                });
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Vanity Filter Compilation & Summaries
+    // -------------------------------------------------------------------------
+
+    /// Builds a [`VanitySpec`] from the current reactive filter signals (all pair rows, contains,
+    /// multi-regex patterns, regex engine, and EIP-55 case sensitivity).
     #[must_use]
     pub fn current_vanity_spec(&self) -> VanitySpec {
+        let rules: Vec<PrefixSuffixRule> = self
+            .pair_rows
+            .get()
+            .into_iter()
+            .map(|row| PrefixSuffixRule::from_csv(&row.prefix.get(), &row.suffix.get()))
+            .filter(|rule| !rule.is_empty())
+            .collect();
+
         let contains: Vec<String> = self
             .contains
             .get()
@@ -382,22 +822,34 @@ impl AppController {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        let regex_raw = self.regex_pattern.get();
-        let regex_pattern = if regex_raw.trim().is_empty() {
-            None
-        } else {
-            Some(regex_raw)
-        };
+
+        let regex_patterns: Vec<String> = self
+            .regex_rows
+            .get()
+            .into_iter()
+            .map(|row| row.pattern.get())
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+
         VanitySpec {
-            prefix: self.prefix.get(),
-            suffix: self.suffix.get(),
+            prefix: String::new(),
+            suffix: String::new(),
+            rules,
             contains,
             contains_mode: if self.strict_contains.get() {
                 ContainsMode::All
             } else {
                 ContainsMode::Any
             },
-            regex_pattern,
+            regex_pattern: None,
+            regex_patterns,
+            regex_mode: if self.regex_all.get() {
+                ContainsMode::All
+            } else {
+                ContainsMode::Any
+            },
+            regex_engine: self.regex_engine.get(),
+            regex_case_sensitive: self.regex_case_sensitive.get(),
         }
     }
 
@@ -425,6 +877,12 @@ impl AppController {
             }
         }
         out
+    }
+
+    /// Returns total live matches across all displayed runs.
+    #[must_use]
+    pub fn live_match_count(&self) -> usize {
+        self.live_runs.get().iter().map(|r| r.entries.len()).sum()
     }
 
     /// Returns a concise summary of the currently selected compute engine.
@@ -554,16 +1012,28 @@ impl AppController {
         }
     }
 
-    /// Clears the in-memory live matches list.
+    /// Clears all live session run groups and their per-card reveal/copy state.
     pub fn clear_live_matches(&self) {
-        self.live_matches.set(Vec::new());
-        self.status_message
-            .set("Cleared live session matches".to_owned());
+        batch(|| {
+            self.live_runs.set(Vec::new());
+            self.item_reveal_overrides.update(|m| {
+                m.retain(|k, _| !k.starts_with("live:"));
+            });
+            self.item_split_overrides.update(|m| {
+                m.retain(|k, _| !k.starts_with("live:"));
+            });
+            self.copied_parts.update(|m| {
+                m.retain(|k, _| !k.starts_with("live:"));
+            });
+            self.status_message
+                .set("Cleared live session runs".to_owned());
+        });
     }
 
     /// Copies text to the OS clipboard; when `is_secret` and auto-clear are enabled, schedules
     /// an automatic clipboard wipe with a live countdown.
-    pub fn copy_text(&self, label: &'static str, value: String, is_secret: bool) {
+    pub fn copy_text(&self, label: impl Into<String>, value: String, is_secret: bool) {
+        let label = label.into();
         let status = self.status_message;
         let auto_clear = is_secret && self.auto_clear_clipboard.get_untracked();
         let clear_secs = self.clipboard_clear_secs;
@@ -704,7 +1174,8 @@ impl AppController {
         });
     }
 
-    /// Validates configuration and starts a background GPU or CPU vanity search.
+    /// Validates configuration and starts a background GPU or CPU vanity search as a distinct
+    /// numbered run (`Run #N`).
     pub fn start_search(&self) {
         if self.running.get_untracked() {
             return;
@@ -719,6 +1190,7 @@ impl AppController {
             }
         };
 
+        let mode_summary: String;
         let mode = if self.mode_is_mnemonic.get_untracked() {
             let hd_str = self.hd_path.get_untracked();
             let hd_path: DerivationPath = match hd_str.parse() {
@@ -737,12 +1209,19 @@ impl AppController {
             if passphrases.is_empty() {
                 passphrases.push(String::new());
             }
+            let word_tag = if bits == EntropyBits::Bits256 {
+                "24w BIP-39"
+            } else {
+                "12w BIP-39"
+            };
+            mode_summary = format!("{word_tag} ({})", hd_str.trim());
             GenerationMode::Mnemonic {
                 bits,
                 passphrases,
                 hd_path,
             }
         } else {
+            mode_summary = "Direct Private Key".to_owned();
             GenerationMode::PrivateKeyOnly
         };
 
@@ -792,12 +1271,24 @@ impl AppController {
         let gpu_selection = self.gpu_target.get_untracked().to_device_selection();
         let vault_path = self.vault_path.clone();
 
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) as u32;
+        let engine_label = untracked(|| self.engine_badge());
+        let filter_summary = summarize_vanity_spec(&spec);
+
+        // Rotate live search animation automatically when enabled (after the first run).
+        if self.auto_cycle_search_anim.get_untracked() && run_id > 1 {
+            let next_style = self.search_anim.get_untracked().next();
+            self.search_anim.set(next_style);
+            self.persist_settings();
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SearchStats::new());
         let pending_matches: Arc<Mutex<VecDeque<Wallet>>> = Arc::new(Mutex::new(VecDeque::new()));
         let finished: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
 
         let active = Arc::new(ActiveRun {
+            run_id,
             stop: Arc::clone(&stop),
             stats: Arc::clone(&stats),
             pending_matches: Arc::clone(&pending_matches),
@@ -808,7 +1299,18 @@ impl AppController {
             *guard = Some(Arc::clone(&active));
         }
 
-        let engine_label = untracked(|| self.engine_badge());
+        let new_group = LiveRunGroup {
+            run_id,
+            started_at: utc_hms_now(),
+            mode_summary,
+            filter_summary,
+            engine_summary: engine_label.clone(),
+            target_limit: limit,
+            is_running: true,
+            checked_count: 0,
+            entries: Vec::new(),
+        };
+
         batch(|| {
             self.error_message.set(None);
             self.running.set(true);
@@ -818,9 +1320,17 @@ impl AppController {
             self.rate_per_sec.set(0.0);
             self.elapsed_ms.set(0);
             self.active_tab.set(ResultsTab::LiveMatches);
+            self.live_runs.update(|runs| {
+                runs.insert(0, new_group);
+                if runs.len() > MAX_RUN_HISTORY {
+                    runs.truncate(MAX_RUN_HISTORY);
+                }
+            });
             self.status_message
-                .set(format!("Running on {engine_label}..."));
+                .set(format!("Run #{run_id} active on {engine_label}..."));
         });
+
+        self.ensure_anim_loop();
 
         thread::spawn(move || {
             let store_lock = if run_mode == RunMode::Live {
@@ -886,19 +1396,29 @@ impl AppController {
                 let done = active.finished.lock().ok().and_then(|mut g| g.take());
 
                 let has_new = !drained.is_empty();
+                let active_id = active.run_id;
                 batch(|| {
                     ctrl.checked.set(checked);
                     ctrl.matched.set(matched);
                     ctrl.rate_per_sec.set(rate);
                     ctrl.elapsed_ms.set(elapsed_ms);
 
-                    if has_new {
-                        ctrl.live_matches.update(|list| {
-                            for w in drained {
-                                list.insert(0, w);
-                            }
-                            if list.len() > 500 {
-                                list.truncate(500);
+                    if has_new || done.is_some() {
+                        ctrl.live_runs.update(|runs| {
+                            if let Some(group) = runs.iter_mut().find(|r| r.run_id == active_id) {
+                                group.checked_count = checked;
+                                for wallet in drained {
+                                    if group.entries.len() < MAX_ENTRIES_PER_RUN {
+                                        let next_idx = group.entries.len() + 1;
+                                        group.entries.push(LiveMatchEntry {
+                                            index_in_run: next_idx,
+                                            wallet,
+                                        });
+                                    }
+                                }
+                                if done.is_some() {
+                                    group.is_running = false;
+                                }
                             }
                         });
                     }
@@ -922,7 +1442,7 @@ impl AppController {
                                     "Stopped"
                                 };
                                 ctrl.status_message.set(format!(
-                                    "{suffix}: {matched} match(es) across {} checked ({})",
+                                    "Run #{active_id} {suffix}: {matched} match(es) across {} checked ({})",
                                     crate::format::format_count(checked),
                                     crate::format::format_rate(rate),
                                 ));
@@ -930,7 +1450,7 @@ impl AppController {
                             Err(err) => {
                                 ctrl.error_message.set(Some(err));
                                 ctrl.status_message
-                                    .set("Search aborted with error".to_owned());
+                                    .set(format!("Run #{active_id} aborted with error"));
                             }
                         }
                     });
@@ -956,6 +1476,80 @@ impl Default for AppController {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Formats a compact human-readable summary of a [`VanitySpec`] for per-run headers.
+fn summarize_vanity_spec(spec: &VanitySpec) -> String {
+    let mut parts = Vec::new();
+
+    if !spec.rules.is_empty() {
+        let rule_strs: Vec<String> = spec
+            .rules
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let p = if r.prefixes.is_empty() {
+                    "*".to_owned()
+                } else {
+                    r.prefixes.join(",")
+                };
+                let s = if r.suffixes.is_empty() {
+                    "*".to_owned()
+                } else {
+                    r.suffixes.join(",")
+                };
+                format!("{p}..{s}")
+            })
+            .collect();
+        if !rule_strs.is_empty() {
+            parts.push(rule_strs.join(" OR "));
+        }
+    }
+
+    if !spec.contains.is_empty() {
+        let mode = if spec.contains_mode == ContainsMode::All {
+            "all"
+        } else {
+            "any"
+        };
+        parts.push(format!("contains({mode}): {}", spec.contains.join(",")));
+    }
+
+    let regex_count = spec
+        .regex_patterns
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .count();
+    if regex_count > 0 {
+        let cs = if spec.regex_case_sensitive {
+            ", EIP-55"
+        } else {
+            ""
+        };
+        parts.push(format!(
+            "{regex_count} regex ({}{cs})",
+            spec.regex_engine.short_label()
+        ));
+    }
+
+    if parts.is_empty() {
+        "any address".to_owned()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// Formats current UTC time as `HH:MM:SS UTC` without external date crate dependencies.
+fn utc_hms_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86_400;
+    let hh = day_secs / 3_600;
+    let mm = (day_secs % 3_600) / 60;
+    let ss = day_secs % 60;
+    format!("{hh:02}:{mm:02}:{ss:02} UTC")
 }
 
 /// Resolves the SQLite vault database path inside NSH's platform application support directory.

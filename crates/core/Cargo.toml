@@ -12,6 +12,7 @@ description = "Core Ethereum vanity derivation, BIP-39/BIP-44 cryptography, filt
 workspace = true
 
 [dependencies]
+fancy-regex.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true

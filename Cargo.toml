@@ -38,6 +38,7 @@ hex = "0.4"
 
 # Concurrency, filtering, dynamic OpenCL loading, storage, and CLI
 regex = "1"
+fancy-regex = "0.20.2"
 libloading = "0.9"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 clap = { version = "4", features = ["derive"] }

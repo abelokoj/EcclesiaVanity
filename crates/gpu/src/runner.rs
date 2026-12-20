@@ -79,37 +79,58 @@ pub struct GpuSearchConfig {
     pub batch_size: Option<u32>,
 }
 
+/// Binary layout matching OpenCL `PairRule` in `kernels/vanity_match.cl`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClPairRule {
+    prefix: [u8; 40],
+    suffix: [u8; 40],
+    prefix_len: u32,
+    suffix_len: u32,
+}
+
+impl ClPairRule {
+    const ZERO: Self = Self {
+        prefix: [0u8; 40],
+        suffix: [0u8; 40],
+        prefix_len: 0,
+        suffix_len: 0,
+    };
+}
+
 /// Binary layout matching OpenCL `FilterConfig` in `kernels/vanity_match.cl`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ClFilterConfig {
-    prefix: [u8; 40],
-    suffix: [u8; 40],
+    pairs: [ClPairRule; 32],
     contains: [u8; 8 * 40],
     contains_lens: [u8; 8],
-    prefix_len: u32,
-    suffix_len: u32,
+    pair_count: u32,
     contains_count: u32,
     contains_all: u32,
+    _pad: u32,
 }
 
 impl ClFilterConfig {
     fn from_filter(filter: &CompiledFilter) -> Self {
         let hints = filter.gpu_hints();
         let mut cfg = Self {
-            prefix: [0u8; 40],
-            suffix: [0u8; 40],
+            pairs: [ClPairRule::ZERO; 32],
             contains: [0u8; 8 * 40],
             contains_lens: [0u8; 8],
-            prefix_len: hints.prefix.len().min(40) as u32,
-            suffix_len: hints.suffix.len().min(40) as u32,
+            pair_count: hints.pairs.len().min(32) as u32,
             contains_count: hints.contains.len().min(8) as u32,
             contains_all: u32::from(hints.contains_mode == ContainsMode::All),
+            _pad: 0,
         };
-        cfg.prefix[..cfg.prefix_len as usize]
-            .copy_from_slice(&hints.prefix[..cfg.prefix_len as usize]);
-        cfg.suffix[..cfg.suffix_len as usize]
-            .copy_from_slice(&hints.suffix[..cfg.suffix_len as usize]);
+        for (idx, pair) in hints.pairs.iter().take(32).enumerate() {
+            let p_len = pair.prefix.len().min(40);
+            let s_len = pair.suffix.len().min(40);
+            cfg.pairs[idx].prefix[..p_len].copy_from_slice(&pair.prefix[..p_len]);
+            cfg.pairs[idx].suffix[..s_len].copy_from_slice(&pair.suffix[..s_len]);
+            cfg.pairs[idx].prefix_len = p_len as u32;
+            cfg.pairs[idx].suffix_len = s_len as u32;
+        }
         for (idx, pat) in hints.contains.iter().take(8).enumerate() {
             let len = pat.len().min(40);
             cfg.contains_lens[idx] = len as u8;
@@ -119,7 +140,7 @@ impl ClFilterConfig {
     }
 
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `ClFilterConfig` is `#[repr(C)]` containing only integer/byte arrays with no padding.
+        // SAFETY: `ClFilterConfig` is `#[repr(C)]` containing only aligned integer/byte arrays.
         unsafe {
             std::slice::from_raw_parts(
                 (self as *const Self).cast::<u8>(),
@@ -1015,6 +1036,62 @@ mod tests {
         assert_eq!(found.len(), 4);
         for w in &found {
             assert!(w.address.starts_with("0x00"));
+        }
+    }
+
+    #[test]
+    fn cl_filter_config_binary_layout_matches_opencl_kernel() {
+        assert_eq!(std::mem::size_of::<ClPairRule>(), 88);
+        assert_eq!(std::mem::size_of::<ClFilterConfig>(), 3160);
+    }
+
+    #[test]
+    fn gpu_mode2_disjoint_multi_pair_rules_never_cross_match() {
+        let Ok(devices) = list_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let spec = VanitySpec {
+            rules: vec![
+                ecclesia_vanity_core::PrefixSuffixRule::from_csv("0x00", "0"),
+                ecclesia_vanity_core::PrefixSuffixRule::from_csv("0x11", "1"),
+            ],
+            ..Default::default()
+        };
+        let filter = CompiledFilter::compile(&spec).expect("valid disjoint multi-pair filter");
+        assert_eq!(filter.gpu_hints().pairs.len(), 2);
+
+        let config = GpuSearchConfig {
+            mode: GenerationMode::PrivateKeyOnly,
+            filter,
+            limit: Some(6),
+            run_mode: RunMode::Live,
+            devices: DeviceSelection::Single(0),
+            batch_size: Some(4096),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(SearchStats::new());
+        let hits: Mutex<Vec<Wallet>> = Mutex::new(Vec::new());
+
+        run_gpu_search(&config, stop, stats, |w| {
+            hits.lock().expect("hits lock").push(w);
+        })
+        .expect("gpu multi-pair search succeeds");
+
+        let found = hits.into_inner().expect("hits inner");
+        assert_eq!(found.len(), 6);
+        for w in &found {
+            let pair1 = w.address.starts_with("0x00") && w.address.ends_with('0');
+            let pair2 = w.address.starts_with("0x11") && w.address.ends_with('1');
+            assert!(
+                pair1 || pair2,
+                "disjoint pair filter produced cross-match or invalid address: {}",
+                w.address
+            );
         }
     }
 }

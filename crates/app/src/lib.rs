@@ -2,7 +2,9 @@
 
 pub mod app_icon;
 pub mod format;
+pub mod hd_presets;
 pub mod privacy_shield;
+pub mod secret_split;
 pub mod settings;
 pub mod state;
 pub mod ui;
@@ -91,8 +93,9 @@ mod tests {
     fn headless_workbench_renders_gallery_controls_and_privacy_shield() {
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
-        let mut app = Headless::start(EngineConfig::new(windowed_root::<App>()))
-            .expect("start headless NSH engine");
+        let mut cfg = EngineConfig::new(root());
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start headless NSH engine");
 
         app.wait_for("Ecclesia Vanity")
             .expect("renders brand title");
@@ -156,6 +159,216 @@ mod tests {
             .expect("re-enables Privacy Shield from header");
         app.wait_for("Shield ON")
             .expect("header updates back to Shield ON");
+
+        // Dynamic Prefix/Suffix pair rows & Multi-Regex engine toggle.
+        app.press("Add Pair")
+            .expect("adds second independent prefix/suffix pair");
+        app.wait_for("OR Pair #2")
+            .expect("renders second independent pair label");
+        app.press("Add Regex")
+            .expect("adds second regex pattern row");
+        app.wait_for("Match ALL regex patterns (AND)")
+            .expect("shows AND/OR regex toggle when multiple regex rows exist");
+        app.press("PCRE (\\1)")
+            .expect("switches regex engine to PCRE backtracking mode");
+        app.wait_for(ecclesia_vanity_core::RegexEngine::PcreBackref.detail())
+            .expect("displays active PCRE engine capability summary");
+
+        // Global split copy setting & search animation picker.
+        app.press("Radar Sweep")
+            .expect("selects Radar Sweep live search animation");
+        app.wait_for("Auto-cycle animation each run")
+            .expect("renders auto-cycle animation toggle");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn ControllerVerificationProbe() -> impl IntoElement {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_path = dir.path().join("test_vault.db");
+        let settings_path = dir.path().join("settings.json");
+
+        let ctrl = AppController::with_paths(
+            vault_path,
+            Some(settings_path.clone()),
+            AppSettings {
+                prevent_screen_capture: false,
+                ..AppSettings::default()
+            },
+        );
+
+        // Verify global default split parts = 4 and per-item override works independently.
+        assert_eq!(ctrl.effective_split_parts("live:1:1"), 4);
+        ctrl.set_global_split_parts(5);
+        assert_eq!(ctrl.effective_split_parts("live:1:1"), 5);
+        ctrl.set_item_split_parts("live:1:1".to_owned(), 3);
+        assert_eq!(ctrl.effective_split_parts("live:1:1"), 3);
+        assert_eq!(ctrl.effective_split_parts("live:1:2"), 5);
+
+        // Verify per-item Eye reveal toggle isolates individual cards and global toggle aligns all.
+        assert!(!ctrl.is_item_revealed("live:1:1"));
+        assert!(!ctrl.is_item_revealed("live:1:2"));
+        ctrl.toggle_item_reveal("live:1:1".to_owned());
+        assert!(ctrl.is_item_revealed("live:1:1"));
+        assert!(!ctrl.is_item_revealed("live:1:2"));
+        ctrl.toggle_global_reveal();
+        assert!(ctrl.is_item_revealed("live:1:1"));
+        assert!(ctrl.is_item_revealed("live:1:2"));
+        ctrl.toggle_item_reveal("live:1:2".to_owned());
+        assert!(ctrl.is_item_revealed("live:1:1"));
+        assert!(!ctrl.is_item_revealed("live:1:2"));
+
+        // Verify HD preset selection updates path and custom selection keeps manual editing open.
+        ctrl.select_hd_preset("m/44'/60'/0'/0");
+        assert_eq!(ctrl.hd_path.get_untracked(), "m/44'/60'/0'/0");
+        ctrl.select_hd_preset(hd_presets::CUSTOM_HD_PRESET_ID);
+        ctrl.set_custom_hd_path("m/44'/60'/7'/0/9".to_owned());
+        assert_eq!(ctrl.hd_path.get_untracked(), "m/44'/60'/7'/0/9");
+
+        // Verify multi-pair disjoint filter compilation via controller signals.
+        ctrl.pair_rows.get_untracked()[0]
+            .prefix
+            .set("0xcccc".to_owned());
+        ctrl.pair_rows.get_untracked()[0]
+            .suffix
+            .set("cccc".to_owned());
+        ctrl.add_pair_row();
+        ctrl.pair_rows.get_untracked()[1]
+            .prefix
+            .set("0xaaaa".to_owned());
+        ctrl.pair_rows.get_untracked()[1]
+            .suffix
+            .set("aaaa".to_owned());
+        let diff = ctrl
+            .compiled_difficulty()
+            .expect("multi-pair filter compiles");
+        assert_eq!(diff.active_pairs, 2);
+
+        // Verify persisted settings capture split_copy_parts and search_anim.
+        ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
+        ctrl.set_auto_cycle_search_anim(true);
+        let reloaded = AppSettings::load_from(&settings_path);
+        assert_eq!(reloaded.split_copy_parts, 5);
+        assert_eq!(
+            reloaded.search_anim,
+            ui::search_anim::SearchAnimStyle::OrbitalPrism
+        );
+        assert!(reloaded.auto_cycle_search_anim);
+
+        view().child(text("CONTROLLER_OK"))
+    }
+
+    #[test]
+    fn controller_handles_separate_runs_per_item_eye_and_out_of_order_split_copy() {
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+
+        let mut app = Headless::start(EngineConfig::new(windowed_root::<
+            ControllerVerificationProbe,
+        >()))
+        .expect("start controller verification probe");
+        app.wait_for("CONTROLLER_OK")
+            .expect("controller assertions succeed inside reactive runtime");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn IsolatedSearchHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            None,
+            AppSettings {
+                prevent_screen_capture: false,
+                ..AppSettings::default()
+            },
+        );
+        // Configure an instant CPU dry-run finding 2 matches per run so two consecutive runs
+        // finish deterministically in milliseconds without touching user settings or vault.
+        ctrl.use_gpu.set(false);
+        ctrl.mode_is_mnemonic.set(false);
+        ctrl.dry_run.set(true);
+        ctrl.limit_text.set("2".to_owned());
+        ctrl.pair_rows.get_untracked()[0]
+            .prefix
+            .set("0x0".to_owned());
+        ctrl.pair_rows.get_untracked()[0].suffix.set(String::new());
+
+        app_window()
+            .id("isolated-e2e")
+            .title("Ecclesia Vanity Test")
+            .default_size(size(px(1280.0), px(820.0)))
+            .content(move || ui::workbench(ctrl.clone()))
+    }
+
+    #[test]
+    fn headless_two_consecutive_runs_separate_index_eye_and_split_copy() {
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+
+        let tokens = tokens_of(Some(THEME_JSON)).unwrap_or_default();
+        let mut cfg = EngineConfig::new(Root::of::<IsolatedSearchHarness>().tokens(tokens));
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start isolated headless workbench");
+
+        app.wait_for("Start Search")
+            .expect("workbench mounts Start Search CTA");
+
+        // Run #1: start search and wait for Run #1 completion with 2 indexed matches (#1, #2).
+        app.press("Start Search").expect("start Run #1");
+        app.wait_for("Run #1").expect("renders Run #1 header");
+        app.wait_for("2 / 2 matches")
+            .expect("Run #1 reaches 2 matches");
+        app.wait_for("Completed")
+            .expect("Run #1 transitions to Completed");
+        app.wait_for("#1").expect("renders left-side index #1");
+        app.wait_for("#2").expect("renders left-side index #2");
+        app.wait_for("P4")
+            .expect("renders default 4-part split copy chips P1..P4");
+
+        // Per-item Eye toggle: reveal item #1 individually without toggling global Reveal Secrets.
+        app.press("Reveal secret #1")
+            .expect("clicks individual Eye icon on item #1");
+        app.wait_for("Hide secret #1")
+            .expect("item #1 Eye toggles to Hide state");
+        app.wait_for("Reveal Secrets")
+            .expect("global Reveal Secrets remains masked");
+
+        // Out-of-order sectioned copy: copy P4, then P3, then P1, then P2!
+        app.press("Copy P4 #1").expect("copies P4 first");
+        app.press("Copy P3 #1").expect("copies P3 second");
+        app.press("Copy P1 #1").expect("copies P1 third");
+        app.press("Copy P2 #1").expect("copies P2 last");
+        app.wait_for("Copied P2 (hex 17-32) [4/4 copied] to clipboard (auto-clearing in 30s)")
+            .expect("tracks all 4 out-of-order copied parts");
+
+        // Per-item split override: cycle item #1 from 4 Parts -> 5 Parts (P5 appears!).
+        app.press("Override split parts #1")
+            .expect("overrides split parts for item #1");
+        app.wait_for("Split: 5 Parts")
+            .expect("item #1 updates to 5 Parts");
+        app.wait_for("P5").expect("P5 chip appears on item #1");
+
+        // Run #2: start a second run and verify both Run #2 and Run #1 are shown separately,
+        // and that Run #2 starts fresh with default 4 Parts (no leakage from Run #1 override).
+        app.press("Start Search").expect("start Run #2");
+        app.wait_for("Run #2")
+            .expect("renders separate Run #2 header");
+        app.wait_for("Run #1")
+            .expect("retains separate Run #1 header below Run #2");
+        app.wait_for("Split: 4 Parts")
+            .expect("Run #2 items keep global 4 Parts default");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
