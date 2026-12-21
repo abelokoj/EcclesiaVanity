@@ -18,3 +18,4 @@ hex.workspace = true
 libloading.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true

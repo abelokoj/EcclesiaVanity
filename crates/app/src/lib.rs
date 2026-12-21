@@ -3,6 +3,7 @@
 pub mod app_icon;
 pub mod format;
 pub mod hd_presets;
+pub mod os_hardening;
 pub mod privacy_shield;
 pub mod secret_split;
 pub mod settings;
@@ -53,8 +54,10 @@ fn hidden_titlebar_attrs(style: theme::HeaderStyle) -> WindowAttributes {
 /// height switching (Designs A, B, C, and Slim-Caption D), and renders the tactile workbench.
 #[component]
 pub fn App() -> impl IntoElement {
+    let _ = os_hardening::harden_process_memory();
     let ctrl = AppController::new();
     ctrl.install_lifecycle_privacy_guard();
+    ctrl.install_global_shortcuts();
     let header_sig = ctrl.header_style;
 
     let content = move || {
@@ -149,9 +152,13 @@ mod tests {
         app.wait_for("Settings")
             .expect("renders dedicated Settings trigger in merged titlebar");
 
-        // Switch between Mnemonic and Private Key modes via spring Segmented control.
-        app.press("Private Key Only")
+        // Switch between Mnemonic, Private Key, and CREATE2 Salt modes via spring Segmented control.
+        app.press("Private Key")
             .expect("switches to direct private key mode");
+        app.press("CREATE2 Salt")
+            .expect("switches to EIP-1014 CREATE2 salt mode");
+        app.wait_for("Deployer / Factory Address (20-byte hex)")
+            .expect("shows CREATE2 deployer input");
         app.press("BIP-39 Mnemonic")
             .expect("switches back to mnemonic mode");
         app.wait_for("Seed Length")
@@ -546,8 +553,8 @@ mod tests {
         // Configure an instant CPU dry-run finding 2 matches per run so two consecutive runs
         // finish deterministically in milliseconds without touching user settings or vault.
         ctrl.use_gpu.set(false);
-        ctrl.mode_is_mnemonic.set(false);
-        ctrl.dry_run.set(true);
+        ctrl.set_wallet_mode(state::WalletModeKind::PrivateKey);
+        ctrl.set_run_storage_mode(state::RunStorageMode::DryRun);
         ctrl.limit_text.set("2".to_owned());
         let p0_id = ctrl.pair_rows.get_untracked()[0].id;
         ctrl.set_pair_prefix(p0_id, "0x0".to_owned());
@@ -666,8 +673,8 @@ mod tests {
         );
         // Very hard 8-nibble target so the CPU search runs continuously until we force-stop it!
         ctrl.use_gpu.set(false);
-        ctrl.mode_is_mnemonic.set(false);
-        ctrl.dry_run.set(true);
+        ctrl.set_wallet_mode(state::WalletModeKind::PrivateKey);
+        ctrl.set_run_storage_mode(state::RunStorageMode::DryRun);
         ctrl.limit_text.set("5".to_owned());
         let p0_id = ctrl.pair_rows.get_untracked()[0].id;
         ctrl.set_pair_prefix(p0_id, "0xdeadbeef".to_owned());
@@ -809,6 +816,155 @@ mod tests {
             .expect("deletes saved run preset");
         app.wait_for("Deleted saved run \"DeadBeef Cafe Run\"")
             .expect("confirms saved preset deleted");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn SecurityAndInspectorHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_sec_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            Some(dir.join("settings.json")),
+            AppSettings {
+                prevent_screen_capture: false,
+                ..AppSettings::default()
+            },
+        );
+        ctrl.use_gpu.set(false);
+        ctrl.set_wallet_mode(state::WalletModeKind::PrivateKey);
+        ctrl.set_run_storage_mode(state::RunStorageMode::SaveToVault);
+        ctrl.limit_text.set("2".to_owned());
+        let p0_id = ctrl.pair_rows.get_untracked()[0].id;
+        ctrl.set_pair_prefix(p0_id, "0x0".to_owned());
+        ctrl.set_pair_suffix(p0_id, String::new());
+        ctrl.create2_deployer
+            .set("0x00000000000000000000000000000000deadbeef".to_owned());
+        ctrl.create2_init_code_hash
+            .set("0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a".to_owned());
+
+        let header_sig = ctrl.header_style;
+        app_window()
+            .id("security-inspector-harness")
+            .title("Ecclesia Vanity Security Test")
+            .default_size(size(px(1280.0), px(820.0)))
+            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .content(move || ui::workbench(ctrl.clone()))
+    }
+
+    #[test]
+    fn headless_encrypted_vault_create2_memory_only_and_offline_inspector() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
+        theme::set_active_theme(theme::AppTheme::Graphite);
+
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<SecurityAndInspectorHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start security harness");
+
+        // 1. Enable Argon2id + AES-256-GCM encrypted vault from Settings -> Privacy.
+        app.wait_for("Settings").expect("mounts Settings");
+        app.press("Settings").expect("opens Settings");
+        app.press("Privacy").expect("switches to Privacy tab");
+        app.wait_for("Encrypted Vault at Rest (Argon2id + AES-256-GCM)")
+            .expect("shows encrypted vault panel");
+        app.type_text("New vault master password", "pq-vault-master-2026")
+            .expect("types new password");
+        app.type_text("Confirm vault master password", "pq-vault-master-2026")
+            .expect("types confirm password");
+        app.press("Encrypt Vault (AES-256-GCM)")
+            .expect("enables vault encryption");
+        app.wait_for("Lock Vault Now")
+            .expect("vault is now encrypted and unlocked");
+        app.press("Close settings").expect("closes Settings");
+
+        // 2. Run a live search persisting 2 matches into the encrypted vault.
+        app.press("Start Search")
+            .expect("starts encrypted live run");
+        app.wait_for("2 / 2 matches")
+            .expect("completes 2 verified encrypted matches");
+        app.wait_for("Start Search").expect("run finished");
+
+        // 3. Lock the vault and confirm Vault tab demands unlock + blocks Vault-mode writes,
+        //    while Memory-Only CREATE2 grinding succeeds cleanly without touching vault.db!
+        app.press("Settings").expect("reopens Settings");
+        app.press("Privacy").expect("switches to Privacy tab");
+        app.press("Lock Vault Now").expect("locks encrypted vault");
+        app.wait_for("Unlock Vault")
+            .expect("shows Unlock Vault button");
+        app.press("Close settings").expect("closes Settings");
+
+        app.press("SQLite Vault").expect("opens SQLite Vault tab");
+        app.wait_for("Encrypted SQLite Vault Locked")
+            .expect("shows locked vault prompt");
+
+        // Starting a Vault-mode run while locked must report an actionable guard error.
+        app.press("Start Search")
+            .expect("attempts start while vault locked");
+        app.wait_for(
+            "Encrypted vault is locked - unlock it in Settings -> Privacy or switch to Memory-Only mode",
+        )
+        .expect("blocks write to locked encrypted vault");
+
+        // Switch to CREATE2 Salt + Memory-Only and verify deterministic EIP-1014 grinding works!
+        app.press("CREATE2 Salt").expect("switches to CREATE2 mode");
+        app.press("Memory-Only")
+            .expect("switches to ephemeral Memory-Only mode");
+        app.press("Start Search")
+            .expect("starts CREATE2 Memory-Only run");
+        app.wait_for("CREATE2 Salt (PQ-Upgradable)")
+            .expect("renders CREATE2 run header");
+        app.wait_for("Start Search").expect("CREATE2 run finished");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("CREATE2 Salt: 0x")),
+            "renders verified CREATE2 salt result"
+        );
+
+        // 4. Unlock the encrypted vault inline in SQLite Vault tab and confirm 2 rows decrypt!
+        app.press("SQLite Vault")
+            .expect("switches back to SQLite Vault");
+        app.type_text("Vault unlock password", "pq-vault-master-2026")
+            .expect("types master password inline");
+        app.press("Unlock Vault").expect("unlocks vault inline");
+        app.wait_for("Keystore V3")
+            .expect("renders decrypted vault cards with Keystore V3 export");
+
+        // 5. Exercise Offline Wallet Inspector (valid 12w vector + invalid checksum detection).
+        app.press("Inspector").expect("opens Offline Inspector tab");
+        app.wait_for("Offline Wallet Inspector & Verifier")
+            .expect("renders Offline Inspector card");
+        app.type_text(
+            "Inspector mnemonic or private key",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("types canonical 12w mnemonic");
+        app.press("Verify Offline")
+            .expect("runs offline verification");
+        app.wait_for("0x9858EfFD232B4033E47d90003D41EC34EcaEda94")
+            .expect("verifies exact BIP-44 Ethereum index-0 address");
+        app.wait_for("m/44'/60'/0'/0/4")
+            .expect("derives 5 sequential accounts");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);

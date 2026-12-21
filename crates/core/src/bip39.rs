@@ -266,14 +266,14 @@ pub fn derive_wallet_from_mnemonic(
             )));
         }
     };
-    let seed = mnemonic_to_seed(mnemonic, passphrase);
-    let privkey = derive_private_key(&seed, hd_path)?;
+    let seed = zeroize::Zeroizing::new(mnemonic_to_seed(mnemonic, passphrase));
+    let privkey = zeroize::Zeroizing::new(derive_private_key(&seed, hd_path)?);
     let addr = private_key_to_address(&privkey)?;
 
     Ok(Wallet {
         address: format_hex_address(&addr),
         checksum_address: format_eip55_address(&addr),
-        private_key: hex::encode(privkey),
+        private_key: hex::encode(*privkey),
         mnemonic: Some(mnemonic.to_owned()),
         passphrase: if passphrase.is_empty() {
             None
@@ -283,6 +283,110 @@ pub fn derive_wallet_from_mnemonic(
         hd_path: Some(hd_path.to_string()),
         bits,
     })
+}
+
+/// Validates a 12-word or 24-word English BIP-39 mnemonic phrase including word membership and
+/// exact SHA-256 checksum verification.
+pub fn validate_mnemonic(mnemonic: &str) -> Result<EntropyBits, CoreError> {
+    let norm = normalize_nfkd(mnemonic);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    let bits = match words.len() {
+        12 => EntropyBits::Bits128,
+        24 => EntropyBits::Bits256,
+        n => {
+            return Err(CoreError::InvalidMnemonic(format!(
+                "expected 12 or 24 BIP-39 words, got {n}"
+            )));
+        }
+    };
+
+    let list = english_wordlist();
+    let mut indices = Vec::with_capacity(words.len());
+    for (pos, word) in words.iter().enumerate() {
+        let idx = list.binary_search(word).map_err(|_| {
+            CoreError::InvalidMnemonic(format!(
+                "word #{} `{word}` is not in BIP-39 English wordlist",
+                pos + 1
+            ))
+        })?;
+        indices.push(idx as u16);
+    }
+
+    // Reconstruct raw entropy bytes + checksum bits (128+4=132 bits or 256+8=264 bits).
+    let ent_len = bits.byte_len();
+    let cs_bits = ent_len / 4; // 4 bits for 128-bit, 8 bits for 256-bit
+    let mut raw = zeroize::Zeroizing::new(vec![0u8; ent_len + 1]);
+    let mut bit_pos = 0usize;
+    for idx in indices {
+        for shift in (0..11).rev() {
+            let bit = ((idx >> shift) & 1) as u8;
+            raw[bit_pos / 8] |= bit << (7 - (bit_pos % 8));
+            bit_pos += 1;
+        }
+    }
+
+    let hash = Sha256::digest(&raw[..ent_len]);
+    let expected_cs = hash[0] >> (8 - cs_bits);
+    let actual_cs = raw[ent_len] >> (8 - cs_bits);
+    if expected_cs != actual_cs {
+        return Err(CoreError::InvalidMnemonic(
+            "BIP-39 checksum mismatch (check word order or spelling)".to_owned(),
+        ));
+    }
+    Ok(bits)
+}
+
+/// Offline wallet inspector: validates a BIP-39 mnemonic (word list + SHA-256 checksum) and
+/// derives `count` (`1..=20`) sequential accounts starting from `base_path`.
+pub fn inspect_mnemonic_accounts(
+    mnemonic: &str,
+    passphrase: &str,
+    base_path: &DerivationPath,
+    count: usize,
+) -> Result<Vec<Wallet>, CoreError> {
+    let bits = validate_mnemonic(mnemonic)?;
+    let n = count.clamp(1, 20);
+    let seed = zeroize::Zeroizing::new(mnemonic_to_seed(mnemonic, passphrase));
+    let canonical = mnemonic.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let path = base_path.with_last_index_offset(i as u32);
+        let privkey = zeroize::Zeroizing::new(derive_private_key(&seed, &path)?);
+        let addr = private_key_to_address(&privkey)?;
+        out.push(Wallet {
+            address: format_hex_address(&addr),
+            checksum_address: format_eip55_address(&addr),
+            private_key: hex::encode(*privkey),
+            mnemonic: Some(canonical.clone()),
+            passphrase: if passphrase.is_empty() {
+                None
+            } else {
+                Some(passphrase.to_owned())
+            },
+            hd_path: Some(path.to_string()),
+            bits: match bits {
+                EntropyBits::Bits128 => 128,
+                EntropyBits::Bits256 => 256,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Offline private-key inspector: validates a 64-hex secp256k1 private key (optional `0x`) and
+/// returns its verified Ethereum wallet with EIP-55 checksummed address.
+pub fn inspect_private_key_hex(raw_hex: &str) -> Result<Wallet, CoreError> {
+    let trimmed = raw_hex.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.len() != 64 {
+        return Err(CoreError::InvalidPrivateKey);
+    }
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(stripped, key.as_mut()).map_err(|_| CoreError::InvalidPrivateKey)?;
+    derive_wallet_from_private_key(&key)
 }
 
 /// Derives a full verified [`Wallet`] from raw 16-byte or 32-byte BIP-39 entropy.
@@ -398,5 +502,42 @@ mod tests {
         assert!(!dbg.contains(&wallet.private_key));
         assert!(!dbg.contains("top-secret-passphrase"));
         assert!(!dbg.contains("abandon"));
+    }
+
+    #[test]
+    fn offline_inspector_validates_mnemonics_derives_sequential_accounts_and_verifies_privkeys() {
+        let valid_12 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        assert_eq!(
+            validate_mnemonic(valid_12).expect("valid 12w"),
+            EntropyBits::Bits128
+        );
+
+        // Wrong checksum (last word changed to another valid BIP-39 word) must fail.
+        let bad_checksum = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
+        assert!(validate_mnemonic(bad_checksum).is_err());
+
+        // Non-wordlist word must fail.
+        let bad_word = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon notaword";
+        assert!(validate_mnemonic(bad_word).is_err());
+
+        // Derive 5 sequential accounts from m/44'/60'/0'/0/0 .. m/44'/60'/0'/0/4.
+        let accounts =
+            inspect_mnemonic_accounts(valid_12, "", &DerivationPath::ethereum_default(), 5)
+                .expect("inspect 5 accounts");
+        assert_eq!(accounts.len(), 5);
+        assert_eq!(
+            accounts[0].checksum_address,
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+        assert_eq!(accounts[0].hd_path.as_deref(), Some("m/44'/60'/0'/0/0"));
+        assert_eq!(accounts[4].hd_path.as_deref(), Some("m/44'/60'/0'/0/4"));
+        assert_ne!(accounts[0].address, accounts[1].address);
+
+        // Private key inspector matches index 0 exactly (with and without 0x prefix).
+        let pk_wallet = inspect_private_key_hex(&format!("0x{}", accounts[0].private_key))
+            .expect("valid 0x privkey");
+        assert_eq!(pk_wallet.checksum_address, accounts[0].checksum_address);
+        assert!(inspect_private_key_hex("0x1234").is_err());
+        assert!(inspect_private_key_hex(&"0".repeat(64)).is_err());
     }
 }

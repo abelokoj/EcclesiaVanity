@@ -14,7 +14,8 @@ use std::{
 use clap::{Parser, ValueEnum};
 use ecclesia_vanity_core::{
     CompiledFilter, ContainsMode, CpuSearchConfig, DerivationPath, EntropyBits, GenerationMode,
-    PrefixSuffixRule, RegexEngine, RunMode, SearchStats, VanitySpec, Wallet, run_cpu_search,
+    PrefixSuffixRule, RegexEngine, RunMode, SearchStats, VanitySpec, Wallet, parse_hex_20,
+    parse_hex_32, run_cpu_search,
 };
 use ecclesia_vanity_gpu::{
     DeviceSelection, GpuSearchConfig, list_devices, resolve_device_indices, run_gpu_search,
@@ -28,6 +29,8 @@ enum CliMode {
     Mnemonic,
     /// Mode 2: Direct 256-bit secp256k1 private key without BIP-39 mnemonic.
     Privkey,
+    /// Mode 3: EIP-1014 CREATE2 smart-contract / PQ-upgradable smart-account salt grinding.
+    Create2,
 }
 
 /// Regex engine dialect selector for the CLI.
@@ -79,6 +82,18 @@ struct CliArgs {
     #[arg(long, default_value = "m/44'/60'/0'/0/0")]
     hd_path: String,
 
+    /// Deployer/factory address (`0x` + 40 hex chars, required in `--mode create2`).
+    #[arg(long, default_value = "")]
+    deployer: String,
+
+    /// Contract `keccak256(init_code)` (`0x` + 64 hex chars, required in `--mode create2`).
+    #[arg(long, default_value = "")]
+    init_code_hash: String,
+
+    /// Optional extra user entropy (dice rolls, hex, or passphrase) mixed with OS CSPRNG via HKDF-SHA512.
+    #[arg(long)]
+    extra_entropy: Option<String>,
+
     /// Required hexadecimal address prefix(es), comma-separated (leading `0x` optional).
     #[arg(long, default_value = "")]
     prefix: String,
@@ -110,6 +125,10 @@ struct CliArgs {
     /// Regular expression engine dialect (`re2`, `pcre`, or `oniguruma`).
     #[arg(long, value_enum, default_value_t = CliRegexEngine::Re2)]
     regex_engine: CliRegexEngine,
+
+    /// Evaluate prefix, suffix, and contains rules case-sensitively against EIP-55 checksum casing.
+    #[arg(long)]
+    case_sensitive_hex: bool,
 
     /// Evaluate regex patterns case-sensitively against the EIP-55 checksummed address.
     #[arg(long)]
@@ -143,6 +162,10 @@ struct CliArgs {
     #[arg(long)]
     gpu_batch: Option<u32>,
 
+    /// GPU thermal duty cycle percentage (`25..=100`; `100` = full speed, `75` = cool, `50` = quiet).
+    #[arg(long, default_value_t = 100)]
+    gpu_duty: u8,
+
     /// Number of CPU worker threads when running on CPU (`0` = all logical cores).
     #[arg(long, default_value_t = 0)]
     threads: usize,
@@ -150,6 +173,10 @@ struct CliArgs {
     /// Path to the SQLite vault database.
     #[arg(long, default_value = "ecclesia_vanity.db")]
     db: PathBuf,
+
+    /// Run in ephemeral memory-only mode: output verified wallets without writing to SQLite.
+    #[arg(long)]
+    memory_only: bool,
 
     /// Run in dry-run benchmark mode without persisting wallets to SQLite.
     #[arg(long)]
@@ -240,11 +267,21 @@ fn run(args: CliArgs) -> Result<(), String> {
         },
         regex_engine: args.regex_engine.into(),
         regex_case_sensitive: args.regex_eip55,
+        case_sensitive_hex: args.case_sensitive_hex,
     };
     let filter = CompiledFilter::compile(&spec).map_err(|e| e.to_string())?;
 
     let mode = match args.mode {
         CliMode::Privkey => GenerationMode::PrivateKeyOnly,
+        CliMode::Create2 => {
+            let deployer = parse_hex_20("deployer", &args.deployer).map_err(|e| e.to_string())?;
+            let init_code_hash =
+                parse_hex_32("init_code_hash", &args.init_code_hash).map_err(|e| e.to_string())?;
+            GenerationMode::Create2 {
+                deployer,
+                init_code_hash,
+            }
+        }
         CliMode::Mnemonic => {
             let bits = EntropyBits::from_bits(args.bits).ok_or_else(|| {
                 format!("unsupported `--bits {}`: expected 128 or 256", args.bits)
@@ -266,6 +303,8 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let run_mode = if args.dry_run {
         RunMode::DryRun
+    } else if args.memory_only {
+        RunMode::MemoryOnly
     } else {
         RunMode::Live
     };
@@ -365,6 +404,12 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
     };
 
+    let extra_entropy = args
+        .extra_entropy
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| zeroize::Zeroizing::new(s.as_bytes().to_vec()));
+
     let result = if use_gpu {
         let gpu_cfg = GpuSearchConfig {
             mode,
@@ -373,6 +418,8 @@ fn run(args: CliArgs) -> Result<(), String> {
             run_mode,
             devices: device_selection,
             batch_size: args.gpu_batch,
+            duty_percent: args.gpu_duty.clamp(25, 100),
+            extra_entropy,
         };
         run_gpu_search(&gpu_cfg, Arc::clone(&stop), Arc::clone(&stats), on_match)
             .map_err(|e| e.to_string())
@@ -383,6 +430,7 @@ fn run(args: CliArgs) -> Result<(), String> {
             limit,
             run_mode,
             threads: args.threads,
+            extra_entropy,
         };
         run_cpu_search(&cpu_cfg, Arc::clone(&stop), Arc::clone(&stats), on_match)
             .map_err(|e| e.to_string())
@@ -422,6 +470,15 @@ fn run(args: CliArgs) -> Result<(), String> {
 }
 
 fn print_wallet_line(w: &Wallet) {
+    if w.is_create2() {
+        println!(
+            "MATCH | {} | CREATE2 salt=0x{} | deployer={}",
+            w.checksum_address,
+            w.private_key,
+            w.hd_path.as_deref().unwrap_or("-")
+        );
+        return;
+    }
     let pass = w.passphrase.as_deref().unwrap_or("-");
     match &w.mnemonic {
         Some(seed) => println!(

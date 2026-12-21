@@ -15,6 +15,7 @@ workspace = true
 fancy-regex.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+hkdf.workspace = true
 hmac.workspace = true
 k256.workspace = true
 regex.workspace = true

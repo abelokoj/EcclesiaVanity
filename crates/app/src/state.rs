@@ -15,24 +15,27 @@ use std::{
 use ecclesia_vanity_core::{
     CompiledFilter, ContainsMode, CpuSearchConfig, DerivationPath, DifficultyEstimate, EntropyBits,
     GenerationMode, PrefixSuffixRule, RegexEngine, RunMode, SearchStats, VanitySpec, Wallet,
-    run_cpu_search,
+    inspect_mnemonic_accounts, inspect_private_key_hex, parse_hex_20, parse_hex_32, run_cpu_search,
 };
 use ecclesia_vanity_gpu::{
     DeviceSelection, GpuDeviceInfo, GpuSearchConfig, list_devices, run_gpu_search,
 };
-use ecclesia_vanity_store::{StoredWallet, VaultStore, load_passphrases_from_file};
+use ecclesia_vanity_store::{
+    KdfParams, StoredWallet, VaultCipher, VaultStore, load_passphrases_from_file,
+};
 use nsh_core::{
-    element::Owner,
+    element::{Owner, on_key},
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
     platform::Lifecycle,
     prelude::*,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     APP_ID,
     app_icon::{self, AppIconStyle},
     hd_presets::{CUSTOM_HD_PRESET_ID, find_preset, preset_id_for_path},
-    privacy_shield,
+    os_hardening, privacy_shield,
     secret_split::{SecretSection, next_split_parts, normalize_split_parts},
     settings::{
         AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS,
@@ -45,10 +48,84 @@ use crate::{
     },
 };
 
+const ACTIVE_KDF_PARAMS: KdfParams = if cfg!(test) {
+    KdfParams::FAST_TEST
+} else {
+    KdfParams::PRODUCTION
+};
+
 const MAX_PAIR_ROWS: usize = 16;
 const MAX_REGEX_ROWS: usize = 12;
 const MAX_RUN_HISTORY: usize = 40;
 const MAX_ENTRIES_PER_RUN: usize = 500;
+
+/// Wallet generation mode selected in the desktop UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalletModeKind {
+    /// Mode 1: BIP-39 recovery phrase + optional passphrases + HD derivation path.
+    #[default]
+    Mnemonic,
+    /// Mode 2: Direct 256-bit secp256k1 private key without mnemonic.
+    PrivateKey,
+    /// Mode 3: EIP-1014 `CREATE2` deterministic contract / PQ-upgradable smart-account salt.
+    Create2,
+}
+
+impl WalletModeKind {
+    /// Converts to persisted numeric code (`0` = Mnemonic, `1` = PrivateKey, `2` = Create2).
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Mnemonic => 0,
+            Self::PrivateKey => 1,
+            Self::Create2 => 2,
+        }
+    }
+
+    /// Restores from persisted numeric code.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PrivateKey,
+            2 => Self::Create2,
+            _ => Self::Mnemonic,
+        }
+    }
+}
+
+/// Storage persistence behavior for matched wallets during a search run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunStorageMode {
+    /// Save verified matches to the local SQLite WAL vault (encrypted when vault encryption is ON).
+    #[default]
+    SaveToVault,
+    /// Ephemeral RAM-only mode: display verified matches in Live Matches without writing to disk.
+    MemoryOnly,
+    /// Benchmark dry-run: measure raw speed without retaining or persisting matches.
+    DryRun,
+}
+
+impl RunStorageMode {
+    /// Converts to persisted numeric code (`0` = SaveToVault, `1` = MemoryOnly, `2` = DryRun).
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::SaveToVault => 0,
+            Self::MemoryOnly => 1,
+            Self::DryRun => 2,
+        }
+    }
+
+    /// Restores from persisted numeric code.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::MemoryOnly,
+            2 => Self::DryRun,
+            _ => Self::SaveToVault,
+        }
+    }
+}
 
 /// Active tab in the right-hand results workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +135,8 @@ pub enum ResultsTab {
     LiveMatches,
     /// Persistent SQLite vault history.
     Vault,
+    /// Offline mnemonic / passphrase / HD-path & private-key verifier.
+    Inspector,
 }
 
 /// Active section inside the dedicated Settings drawer.
@@ -92,10 +171,12 @@ pub enum ScrollSlot {
     LiveMatches,
     /// Main workspace: `SQLite Vault` scroll container.
     Vault,
+    /// Main workspace: `Offline Inspector` scroll container.
+    Inspector,
 }
 
 impl ScrollSlot {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 
     const fn index(self) -> usize {
         match self {
@@ -106,6 +187,7 @@ impl ScrollSlot {
             Self::SettingsHardware => 4,
             Self::LiveMatches => 5,
             Self::Vault => 6,
+            Self::Inspector => 7,
         }
     }
 
@@ -234,8 +316,14 @@ struct ActiveRun {
 /// Central reactive controller for Ecclesia Vanity.
 #[derive(Clone)]
 pub struct AppController {
-    /// Mode 1 (`true`) vs Mode 2 Direct Private Key (`false`).
+    /// Mode 1 (`true`) vs non-mnemonic mode (`false`); kept synchronized with `wallet_mode`.
     pub mode_is_mnemonic: Signal<bool>,
+    /// Active 3-way wallet generation mode (`Mnemonic`, `PrivateKey`, or `Create2`).
+    pub wallet_mode: Signal<WalletModeKind>,
+    /// Mode 3 (`CREATE2`) deployer/factory address (`0x` + 40 hex chars).
+    pub create2_deployer: Signal<String>,
+    /// Mode 3 (`CREATE2`) contract `keccak256(init_code)` (`0x` + 64 hex chars).
+    pub create2_init_code_hash: Signal<String>,
     /// 256-bit / 24-word (`true`) vs 128-bit / 12-word (`false`).
     pub bits_256: Signal<bool>,
     /// Selected HD path preset ID (or `"custom"` for user-entered paths).
@@ -255,6 +343,8 @@ pub struct AppController {
     pub contains: Signal<String>,
     /// Require ALL `contains` substrings (`true`) vs ANY (`false`).
     pub strict_contains: Signal<bool>,
+    /// Require exact EIP-55 checksum casing on prefix, suffix, and contains hex rules.
+    pub case_sensitive_hex: Signal<bool>,
     /// Multiple optional regular expression pattern rows.
     pub regex_rows: Signal<Vec<RegexRowState>>,
     /// Require ALL non-empty regex patterns (`true`) vs ANY (`false`).
@@ -265,8 +355,10 @@ pub struct AppController {
     pub regex_case_sensitive: Signal<bool>,
     /// Target match limit (`"0"` or empty = unlimited).
     pub limit_text: Signal<String>,
-    /// Benchmark dry-run flag (skip SQLite persistence).
+    /// Benchmark dry-run flag (kept synchronized with `run_storage_mode`).
     pub dry_run: Signal<bool>,
+    /// 3-way run storage mode (`SaveToVault`, `MemoryOnly`, or `DryRun`).
+    pub run_storage_mode: Signal<RunStorageMode>,
 
     /// Use OpenCL GPU (`true`) vs multi-threaded CPU (`false`).
     pub use_gpu: Signal<bool>,
@@ -276,6 +368,8 @@ pub struct AppController {
     pub gpu_target: Signal<GpuTargetChoice>,
     /// Optional GPU batch size override.
     pub gpu_batch_text: Signal<String>,
+    /// GPU thermal duty cycle percentage (`100` = Full, `75` = Cool, `50` = Quiet).
+    pub gpu_duty_percent: Signal<u8>,
     /// CPU thread count (`"0"` = auto).
     pub cpu_threads_text: Signal<String>,
 
@@ -374,10 +468,42 @@ pub struct AppController {
     /// Opt-in toggle controlling whether BIP-39 passphrases are saved inside a named preset.
     pub save_run_include_passphrases: Signal<bool>,
 
+    /// RAM-only extra user entropy mixed into OS CSPRNG via HKDF-SHA512 (never persisted to disk).
+    pub extra_entropy_text: Signal<String>,
+
+    /// Whether the local SQLite vault has Argon2id + AES-256-GCM encryption enabled at rest.
+    pub vault_encrypted: Signal<bool>,
+    /// Whether an encrypted vault is currently unlocked in RAM.
+    pub vault_unlocked: Signal<bool>,
+    /// RAM-only password input for enabling encryption or unlocking the encrypted vault.
+    pub vault_pass_input: Signal<String>,
+    /// RAM-only password confirmation input when enabling vault encryption.
+    pub vault_pass_confirm: Signal<String>,
+    /// RAM-only password input for encrypted `.evault.json` backups and Web3 Keystore V3 exports.
+    pub export_pass_input: Signal<String>,
+    /// Two-step destructive confirmation flag for shredding all rows in the SQLite vault.
+    pub confirm_clear_vault: Signal<bool>,
+
+    /// Offline Inspector: mnemonic phrase or 64-hex private key input (RAM-only).
+    pub inspector_input: Signal<String>,
+    /// Offline Inspector: optional BIP-39 passphrase (RAM-only).
+    pub inspector_passphrase: Signal<String>,
+    /// Offline Inspector: base BIP-32/BIP-44 derivation path.
+    pub inspector_hd_path: Signal<String>,
+    /// Offline Inspector: verified derived wallet accounts (`1..=5`).
+    pub inspector_results: Signal<Vec<Wallet>>,
+    /// Offline Inspector: validation error message, if any.
+    pub inspector_error: Signal<Option<String>>,
+    /// Offline Inspector: verification summary note, if valid.
+    pub inspector_note: Signal<Option<String>>,
+
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
     pub error_message: Signal<Option<String>>,
+
+    /// Active zeroized 256-bit vault cipher while an encrypted vault is unlocked in RAM.
+    vault_cipher: Arc<Mutex<Option<VaultCipher>>>,
 
     /// Root reactive owner of the controller so all spawned tasks (search polling, 30 fps
     /// animation loop, clipboard countdown, file dialogs) survive theme and header-layout rebuilds.
@@ -469,6 +595,9 @@ impl AppController {
 
         let ctrl = Self {
             mode_is_mnemonic: signal(true),
+            wallet_mode: signal(WalletModeKind::Mnemonic),
+            create2_deployer: signal(String::new()),
+            create2_init_code_hash: signal(String::new()),
             bits_256: signal(false),
             hd_preset: signal(preset_id_for_path(default_hd).to_owned()),
             hd_path: signal(default_hd.to_owned()),
@@ -478,16 +607,19 @@ impl AppController {
             pair_rows: signal(initial_pairs),
             contains: signal(String::new()),
             strict_contains: signal(false),
+            case_sensitive_hex: signal(false),
             regex_rows: signal(initial_regexes),
             regex_all: signal(false),
             regex_engine: signal(RegexEngine::RustDfa),
             regex_case_sensitive: signal(false),
             limit_text: signal("5".to_owned()),
             dry_run: signal(false),
+            run_storage_mode: signal(RunStorageMode::SaveToVault),
             use_gpu: signal(has_gpu),
             gpu_devices: signal(devices),
             gpu_target: signal(GpuTargetChoice::Auto),
             gpu_batch_text: signal(String::new()),
+            gpu_duty_percent: signal(saved.gpu_duty_percent.clamp(25, 100)),
             cpu_threads_text: signal("0".to_owned()),
             running: signal(false),
             checked: signal(0),
@@ -542,8 +674,22 @@ impl AppController {
             saved_runs: signal(saved.saved_runs),
             save_run_name: signal(String::new()),
             save_run_include_passphrases: signal(false),
+            extra_entropy_text: signal(String::new()),
+            vault_encrypted: signal(false),
+            vault_unlocked: signal(false),
+            vault_pass_input: signal(String::new()),
+            vault_pass_confirm: signal(String::new()),
+            export_pass_input: signal(String::new()),
+            confirm_clear_vault: signal(false),
+            inspector_input: signal(String::new()),
+            inspector_passphrase: signal(String::new()),
+            inspector_hd_path: signal(default_hd.to_owned()),
+            inspector_results: signal(Vec::new()),
+            inspector_error: signal(None),
+            inspector_note: signal(None),
             status_message: signal(initial_status),
             error_message: signal(None),
+            vault_cipher: Arc::new(Mutex::new(None)),
             owner: root_owner,
             search_gen: Arc::new(AtomicU64::new(0)),
             clipboard_gen: Arc::new(AtomicU64::new(0)),
@@ -598,6 +744,79 @@ impl AppController {
         });
     }
 
+    /// Installs cross-platform global keyboard shortcuts owned by the root controller:
+    /// - `Ctrl/Cmd+Enter`: Start or Force-Stop search
+    /// - `Ctrl/Cmd+L`: Privacy Lock (mask secrets, wipe clipboard, lock encrypted vault, shield ON)
+    /// - `Ctrl/Cmd+,`: Toggle dedicated Settings drawer
+    /// - `Escape`: Close Settings drawer or cancel destructive clear-vault confirmation
+    pub fn install_global_shortcuts(&self) {
+        let c_start = self.clone();
+        let c_lock = self.clone();
+        let c_settings = self.clone();
+        let c_esc = self.clone();
+        self.owner.run(move || {
+            on_key("mod+enter", move |_| {
+                if c_start.running.get_untracked() {
+                    c_start.stop_search();
+                } else {
+                    c_start.start_search();
+                }
+            });
+            on_key("mod+l", move |_| {
+                c_lock.lock_privacy();
+            });
+            on_key("mod+,", move |_| {
+                c_settings.toggle_settings();
+            });
+            on_key("escape", move |_| {
+                if c_esc.settings_open.get_untracked() {
+                    c_esc.close_settings();
+                } else if c_esc.confirm_clear_vault.get_untracked() {
+                    c_esc.cancel_clear_vault();
+                }
+            });
+        });
+    }
+
+    /// Selects the active wallet generation mode (`Mnemonic`, `PrivateKey`, or `Create2`).
+    pub fn set_wallet_mode(&self, mode: WalletModeKind) {
+        batch(|| {
+            self.wallet_mode.set(mode);
+            self.mode_is_mnemonic.set(mode == WalletModeKind::Mnemonic);
+        });
+    }
+
+    /// Selects the run storage mode (`SaveToVault`, `MemoryOnly`, or `DryRun`).
+    pub fn set_run_storage_mode(&self, mode: RunStorageMode) {
+        batch(|| {
+            self.run_storage_mode.set(mode);
+            self.dry_run.set(mode == RunStorageMode::DryRun);
+        });
+    }
+
+    /// Updates the GPU thermal duty cycle percentage (`25..=100`) and persists it.
+    pub fn set_gpu_duty_percent(&self, percent: u8) {
+        let clamped = percent.clamp(25, 100);
+        self.gpu_duty_percent.set(clamped);
+        let label = match clamped {
+            100 => "100% Full Speed",
+            75 => "75% Cool",
+            50 => "50% Quiet",
+            _ => "Custom",
+        };
+        self.status_message.set(format!(
+            "GPU thermal duty limit set to {clamped}% ({label})"
+        ));
+        self.persist_settings();
+    }
+
+    /// Clears the RAM-only extra user entropy input.
+    pub fn clear_extra_entropy(&self) {
+        self.extra_entropy_text.set(String::new());
+        self.status_message
+            .set("Cleared RAM-only extra user entropy".to_owned());
+    }
+
     /// Persists current privacy and appearance settings atomically when a settings file is active.
     fn persist_settings(&self) {
         let Some(path) = &self.settings_path else {
@@ -620,6 +839,7 @@ impl AppController {
             auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
             sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
             sidebar_width: clamp_sidebar_width(self.sidebar_width.get_untracked()),
+            gpu_duty_percent: self.gpu_duty_percent.get_untracked().clamp(25, 100),
             last_run: self
                 .last_run_config
                 .get_untracked()
@@ -1026,11 +1246,16 @@ impl AppController {
         self.persist_settings();
     }
 
-    /// Immediately hides all revealed secrets (global and per-card), wipes the clipboard, clears
-    /// copied-part markers, and enforces Privacy Shield.
+    /// Immediately hides all revealed secrets (global and per-card), locks any unlocked encrypted
+    /// vault, wipes RAM-only inputs (passwords, extra entropy, inspector text), clears clipboard,
+    /// clears copied-part markers, and enforces Privacy Shield.
     pub fn lock_privacy(&self) {
         self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.vault_cipher.lock() {
+            *guard = None;
+        }
         let report = privacy_shield::apply_screen_capture_protection(true);
+        let was_encrypted = self.vault_encrypted.get_untracked();
         batch(|| {
             self.reveal_secrets.set(false);
             self.item_reveal_overrides.set(HashMap::new());
@@ -1038,15 +1263,32 @@ impl AppController {
             self.clipboard_countdown.set(None);
             self.prevent_screen_capture.set(report.enabled);
             self.shield_mode_label.set(report.mode_label.to_owned());
+            self.vault_unlocked.set(false);
+            self.vault_pass_input.set(String::new());
+            self.vault_pass_confirm.set(String::new());
+            self.export_pass_input.set(String::new());
+            self.extra_entropy_text.set(String::new());
+            self.inspector_input.set(String::new());
+            self.inspector_passphrase.set(String::new());
+            self.inspector_results.set(Vec::new());
+            self.inspector_error.set(None);
+            self.inspector_note.set(None);
+            self.confirm_clear_vault.set(false);
+            if was_encrypted {
+                self.vault_rows.set(Vec::new());
+            }
         });
         self.persist_settings();
 
         let status = self.status_message;
         self.spawn_owned(async move {
             let _ = set_clipboard_text(String::new()).await;
-            status.set(
-                "Privacy Lock applied: secrets masked, clipboard cleared, shield ON".to_owned(),
-            );
+            status.set(if was_encrypted {
+                "Privacy Lock applied: secrets masked, vault locked, clipboard cleared, shield ON"
+                    .to_owned()
+            } else {
+                "Privacy Lock applied: secrets masked, clipboard cleared, shield ON".to_owned()
+            });
         });
     }
 
@@ -1238,6 +1480,7 @@ impl AppController {
             },
             regex_engine: self.regex_engine.get(),
             regex_case_sensitive: self.regex_case_sensitive.get(),
+            case_sensitive_hex: self.case_sensitive_hex.get(),
         }
     }
 
@@ -1421,23 +1664,285 @@ impl AppController {
         self.persist_settings();
     }
 
-    /// Reloads persisted wallets from the SQLite vault using the current search query.
+    fn active_vault_cipher(&self) -> Option<VaultCipher> {
+        self.vault_cipher.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Reloads persisted wallets from the SQLite vault using the current search query and
+    /// active encryption cipher (if vault encryption is enabled).
     pub fn refresh_vault(&self) {
         let query = self.vault_search.get_untracked();
+        let cipher = self.active_vault_cipher();
         match VaultStore::open(&self.vault_path) {
             Ok(store) => {
+                let encrypted = store.is_encrypted().unwrap_or(false);
                 let total = store.count().unwrap_or(0);
-                let rows = store.list_recent(Some(&query), 200).unwrap_or_default();
-                batch(|| {
-                    self.vault_total.set(total);
-                    self.vault_rows.set(rows);
-                });
+                if encrypted && cipher.is_none() {
+                    batch(|| {
+                        self.vault_encrypted.set(true);
+                        self.vault_unlocked.set(false);
+                        self.vault_total.set(total);
+                        self.vault_rows.set(Vec::new());
+                    });
+                    return;
+                }
+                match store.list_recent_with_cipher(Some(&query), 200, cipher.as_ref()) {
+                    Ok(rows) => {
+                        batch(|| {
+                            self.vault_encrypted.set(encrypted);
+                            self.vault_unlocked.set(encrypted && cipher.is_some());
+                            self.vault_total.set(total);
+                            self.vault_rows.set(rows);
+                        });
+                    }
+                    Err(err) => {
+                        self.error_message
+                            .set(Some(format!("Vault read failed: {err}")));
+                    }
+                }
             }
             Err(err) => {
                 self.error_message
                     .set(Some(format!("Vault open failed: {err}")));
             }
         }
+    }
+
+    /// Encrypts the local SQLite vault at rest using Argon2id (64 MiB, t=3, p=4) + AES-256-GCM,
+    /// migrating any existing plaintext rows and scrubbing freed SQLite pages/WAL.
+    pub fn enable_vault_encryption(&self) {
+        let pass = self.vault_pass_input.get_untracked();
+        let confirm = self.vault_pass_confirm.get_untracked();
+        if pass.len() < 8 {
+            self.error_message.set(Some(
+                "Vault master password must be at least 8 characters".to_owned(),
+            ));
+            return;
+        }
+        if pass != confirm {
+            self.error_message.set(Some(
+                "Vault password and confirmation do not match".to_owned(),
+            ));
+            return;
+        }
+        match VaultStore::open(&self.vault_path) {
+            Ok(mut store) => match store.enable_encryption_with_params(&pass, ACTIVE_KDF_PARAMS) {
+                Ok(cipher) => {
+                    if let Ok(mut guard) = self.vault_cipher.lock() {
+                        *guard = Some(cipher);
+                    }
+                    batch(|| {
+                        self.vault_pass_input.set(String::new());
+                        self.vault_pass_confirm.set(String::new());
+                        self.vault_encrypted.set(true);
+                        self.vault_unlocked.set(true);
+                        self.error_message.set(None);
+                        self.status_message.set(
+                            "Vault encrypted with Argon2id + AES-256-GCM and freed pages scrubbed"
+                                .to_owned(),
+                        );
+                    });
+                    self.refresh_vault();
+                }
+                Err(err) => {
+                    self.error_message
+                        .set(Some(format!("Vault encryption failed: {err}")));
+                }
+            },
+            Err(err) => {
+                self.error_message
+                    .set(Some(format!("Vault open failed: {err}")));
+            }
+        }
+    }
+
+    /// Unlocks an encrypted SQLite vault using the password in `vault_pass_input`.
+    pub fn unlock_vault(&self) {
+        let pass = self.vault_pass_input.get_untracked();
+        if pass.is_empty() {
+            self.error_message.set(Some(
+                "Enter your vault master password to unlock".to_owned(),
+            ));
+            return;
+        }
+        match VaultStore::open(&self.vault_path) {
+            Ok(store) => match store.unlock(&pass) {
+                Ok(cipher) => {
+                    if let Ok(mut guard) = self.vault_cipher.lock() {
+                        *guard = Some(cipher);
+                    }
+                    batch(|| {
+                        self.vault_pass_input.set(String::new());
+                        self.vault_encrypted.set(true);
+                        self.vault_unlocked.set(true);
+                        self.error_message.set(None);
+                        self.status_message.set(
+                            "Encrypted vault unlocked (AES-256-GCM key active in RAM)".to_owned(),
+                        );
+                    });
+                    self.refresh_vault();
+                }
+                Err(err) => {
+                    self.error_message
+                        .set(Some(format!("Vault unlock failed: {err}")));
+                }
+            },
+            Err(err) => {
+                self.error_message
+                    .set(Some(format!("Vault open failed: {err}")));
+            }
+        }
+    }
+
+    /// Locks the encrypted vault immediately, zeroizing the in-memory 256-bit key and clearing
+    /// decrypted vault rows from UI memory.
+    pub fn lock_vault(&self) {
+        if let Ok(mut guard) = self.vault_cipher.lock() {
+            *guard = None;
+        }
+        batch(|| {
+            self.vault_unlocked.set(false);
+            self.vault_rows.set(Vec::new());
+            self.vault_pass_input.set(String::new());
+            self.status_message
+                .set("Encrypted vault locked (AES-256-GCM key zeroized from RAM)".to_owned());
+        });
+    }
+
+    /// Arms two-step destructive confirmation before shredding all rows in the SQLite vault.
+    pub fn request_clear_vault(&self) {
+        self.confirm_clear_vault.set(true);
+        self.status_message.set(
+            "Click Confirm Shred Vault to permanently erase and VACUUM all vault rows (Esc cancels)"
+                .to_owned(),
+        );
+    }
+
+    /// Cancels an armed clear-vault confirmation.
+    pub fn cancel_clear_vault(&self) {
+        self.confirm_clear_vault.set(false);
+    }
+
+    /// Permanently deletes all rows from the SQLite vault and scrubs freed pages/WAL frames.
+    pub fn confirm_clear_vault_now(&self) {
+        self.confirm_clear_vault.set(false);
+        match VaultStore::open(&self.vault_path) {
+            Ok(store) => match store.clear_all() {
+                Ok(removed) => {
+                    batch(|| {
+                        self.error_message.set(None);
+                        self.status_message.set(format!(
+                            "Shredded {removed} wallet(s) from vault and scrubbed SQLite pages"
+                        ));
+                    });
+                    self.refresh_vault();
+                }
+                Err(err) => {
+                    self.error_message
+                        .set(Some(format!("Vault shred failed: {err}")));
+                }
+            },
+            Err(err) => {
+                self.error_message
+                    .set(Some(format!("Vault open failed: {err}")));
+            }
+        }
+    }
+
+    /// Runs the Offline Wallet Inspector on `inspector_input` (auto-detects 12/24-word BIP-39
+    /// mnemonic with full checksum validation + 5 sequential accounts, or 64-hex private key).
+    pub fn run_offline_inspector(&self) {
+        let raw = self.inspector_input.get_untracked();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            batch(|| {
+                self.inspector_results.set(Vec::new());
+                self.inspector_note.set(None);
+                self.inspector_error.set(Some(
+                    "Paste a 12/24-word BIP-39 recovery phrase or a 64-hex secp256k1 private key"
+                        .to_owned(),
+                ));
+            });
+            return;
+        }
+
+        if trimmed.contains(char::is_whitespace) {
+            let path_str = self.inspector_hd_path.get_untracked();
+            let base_path: DerivationPath = match path_str.parse() {
+                Ok(p) => p,
+                Err(err) => {
+                    batch(|| {
+                        self.inspector_results.set(Vec::new());
+                        self.inspector_note.set(None);
+                        self.inspector_error.set(Some(err.to_string()));
+                    });
+                    return;
+                }
+            };
+            let pass = self.inspector_passphrase.get_untracked();
+            match inspect_mnemonic_accounts(trimmed, &pass, &base_path, 5) {
+                Ok(accounts) => {
+                    let bits = accounts.first().map(|w| w.bits).unwrap_or(128);
+                    let words = if bits == 256 { 24 } else { 12 };
+                    let pass_note = if pass.is_empty() {
+                        "empty passphrase"
+                    } else {
+                        "custom NFKD passphrase applied"
+                    };
+                    batch(|| {
+                        self.inspector_error.set(None);
+                        self.inspector_note.set(Some(format!(
+                            "Valid {words}-word BIP-39 phrase (SHA-256 checksum verified, {pass_note}) - derived 5 sequential accounts"
+                        )));
+                        self.inspector_results.set(accounts);
+                        self.status_message
+                            .set("Offline Inspector verified BIP-39 mnemonic checksum".to_owned());
+                    });
+                }
+                Err(err) => {
+                    batch(|| {
+                        self.inspector_results.set(Vec::new());
+                        self.inspector_note.set(None);
+                        self.inspector_error.set(Some(err.to_string()));
+                    });
+                }
+            }
+        } else {
+            match inspect_private_key_hex(trimmed) {
+                Ok(wallet) => {
+                    batch(|| {
+                        self.inspector_error.set(None);
+                        self.inspector_note.set(Some(
+                            "Valid 256-bit secp256k1 private key - verified EIP-55 Ethereum address"
+                                .to_owned(),
+                        ));
+                        self.inspector_results.set(vec![wallet]);
+                        self.status_message
+                            .set("Offline Inspector verified secp256k1 private key".to_owned());
+                    });
+                }
+                Err(err) => {
+                    batch(|| {
+                        self.inspector_results.set(Vec::new());
+                        self.inspector_note.set(None);
+                        self.inspector_error.set(Some(err.to_string()));
+                    });
+                }
+            }
+        }
+    }
+
+    /// Clears all Offline Wallet Inspector inputs and verified output rows from RAM.
+    pub fn clear_inspector(&self) {
+        batch(|| {
+            self.inspector_input.set(String::new());
+            self.inspector_passphrase.set(String::new());
+            self.inspector_results.set(Vec::new());
+            self.inspector_error.set(None);
+            self.inspector_note.set(None);
+            self.status_message
+                .set("Cleared Offline Wallet Inspector".to_owned());
+        });
     }
 
     /// Deletes a stored wallet from the SQLite vault and refreshes the list.
@@ -1491,14 +1996,22 @@ impl AppController {
         let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
 
         self.spawn_owned(async move {
-            let _ = set_clipboard_text(value).await;
+            let wrote_hardened = is_secret && os_hardening::set_sensitive_clipboard_text(&value);
+            if !wrote_hardened {
+                let _ = set_clipboard_text(value).await;
+            }
+            let shield_tag = if wrote_hardened {
+                " [history/cloud excluded]"
+            } else {
+                ""
+            };
             if !auto_clear {
                 countdown.set(None);
-                status.set(format!("Copied {label} to clipboard"));
+                status.set(format!("Copied {label} to clipboard{shield_tag}"));
                 return;
             }
             status.set(format!(
-                "Copied {label} to clipboard (auto-clearing in {clear_secs}s)"
+                "Copied {label} to clipboard{shield_tag} (auto-clearing in {clear_secs}s)"
             ));
             for remaining in (1..=clear_secs).rev() {
                 if gen_counter.load(Ordering::Acquire) != my_gen {
@@ -1567,7 +2080,14 @@ impl AppController {
 
     /// Exports the SQLite vault to CSV or JSON using a native OS save file dialog.
     pub fn export_vault(&self, as_json: bool) {
+        if self.vault_encrypted.get_untracked() && !self.vault_unlocked.get_untracked() {
+            self.error_message.set(Some(
+                "Vault is locked - unlock it in Settings -> Privacy before exporting".to_owned(),
+            ));
+            return;
+        }
         let vault_path = self.vault_path.clone();
+        let cipher = self.active_vault_cipher();
         let status = self.status_message;
         let error = self.error_message;
 
@@ -1598,9 +2118,9 @@ impl AppController {
                 match VaultStore::open(&vault_path) {
                     Ok(store) => {
                         let res = if as_json {
-                            store.export_json(&dest)
+                            store.export_json_with_cipher(&dest, cipher.as_ref())
                         } else {
-                            store.export_csv(&dest)
+                            store.export_csv_with_cipher(&dest, cipher.as_ref())
                         };
                         match res {
                             Ok(count) => {
@@ -1617,6 +2137,128 @@ impl AppController {
                     }
                     Err(err) => {
                         error.set(Some(format!("Vault open failed: {err}")));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Exports the full SQLite vault into a post-quantum-aligned Argon2id + AES-256-GCM encrypted
+    /// backup (`*.evault.json`) sealed with `export_pass_input`.
+    pub fn export_encrypted_backup(&self) {
+        if self.vault_encrypted.get_untracked() && !self.vault_unlocked.get_untracked() {
+            self.error_message.set(Some(
+                "Vault is locked - unlock it in Settings -> Privacy before exporting".to_owned(),
+            ));
+            return;
+        }
+        let pass = self.export_pass_input.get_untracked();
+        if pass.len() < 8 {
+            self.error_message.set(Some(
+                "Enter an Export Password (>= 8 chars) in Settings -> Privacy or the Vault bar before creating an encrypted backup"
+                    .to_owned(),
+            ));
+            return;
+        }
+        let vault_path = self.vault_path.clone();
+        let cipher = self.active_vault_cipher();
+        let pass_sig = self.export_pass_input;
+        let status = self.status_message;
+        let error = self.error_message;
+
+        self.spawn_owned(async move {
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .title("Export Encrypted Vault Backup (Argon2id + AES-256-GCM)")
+                    .file_name("ecclesia_vanity_backup.evault.json")
+                    .filter(FileFilter::new("Ecclesia Encrypted Vault", ["json"])),
+            )
+            .await;
+
+            if let Ok(Some(dest)) = picked {
+                match VaultStore::open(&vault_path) {
+                    Ok(store) => {
+                        match store.export_encrypted_backup_with_params(
+                            &dest,
+                            &pass,
+                            cipher.as_ref(),
+                            ACTIVE_KDF_PARAMS,
+                        ) {
+                            Ok(count) => {
+                                batch(|| {
+                                    pass_sig.set(String::new());
+                                    error.set(None);
+                                    status.set(format!(
+                                        "Exported {count} wallet(s) to AES-256-GCM backup {}",
+                                        dest.display()
+                                    ));
+                                });
+                            }
+                            Err(err) => {
+                                error.set(Some(format!("Encrypted backup failed: {err}")));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        error.set(Some(format!("Vault open failed: {err}")));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Exports a single EOA wallet private key to a standard Ethereum Web3 Secret Storage V3
+    /// JSON keystore (`keystore-*.json`, `aes-128-ctr` + `pbkdf2-hmac-sha256`) for MetaMask /
+    /// Geth / Foundry `cast`.
+    pub fn export_wallet_keystore_v3(&self, wallet: Wallet) {
+        if wallet.is_create2() {
+            self.error_message.set(Some(
+                "CREATE2 deployment salts cannot be exported as Web3 Keystore V3".to_owned(),
+            ));
+            return;
+        }
+        let pass = self.export_pass_input.get_untracked();
+        if pass.len() < 8 {
+            self.error_message.set(Some(
+                "Set an Export Password (>= 8 chars) in the toolbar or Settings -> Privacy before exporting a Web3 Keystore V3 file"
+                    .to_owned(),
+            ));
+            return;
+        }
+        let short_addr: String = wallet
+            .address
+            .trim_start_matches("0x")
+            .chars()
+            .take(10)
+            .collect();
+        let default_name = format!("keystore-{short_addr}.json");
+        let pass_sig = self.export_pass_input;
+        let status = self.status_message;
+        let error = self.error_message;
+
+        self.spawn_owned(async move {
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .title("Export Ethereum Web3 Keystore V3 (MetaMask / Geth / Foundry)")
+                    .file_name(&default_name)
+                    .filter(FileFilter::new("Web3 Keystore V3 JSON", ["json"])),
+            )
+            .await;
+
+            if let Ok(Some(dest)) = picked {
+                match VaultStore::export_wallet_web3_v3(&wallet, &dest, &pass) {
+                    Ok(()) => {
+                        batch(|| {
+                            pass_sig.set(String::new());
+                            error.set(None);
+                            status.set(format!(
+                                "Exported Web3 Keystore V3 (legacy AES-128-CTR) to {}",
+                                dest.display()
+                            ));
+                        });
+                    }
+                    Err(err) => {
+                        error.set(Some(format!("Keystore V3 export failed: {err}")));
                     }
                 }
             }
@@ -1664,8 +2306,25 @@ impl AppController {
             String::new()
         };
 
+        let raw_wmode = self.wallet_mode.get_untracked();
+        let wmode =
+            if raw_wmode == WalletModeKind::Mnemonic && !self.mode_is_mnemonic.get_untracked() {
+                WalletModeKind::PrivateKey
+            } else {
+                raw_wmode
+            };
+        let raw_smode = self.run_storage_mode.get_untracked();
+        let smode = if raw_smode == RunStorageMode::SaveToVault && self.dry_run.get_untracked() {
+            RunStorageMode::DryRun
+        } else {
+            raw_smode
+        };
+
         RunPresetConfig {
-            mode_is_mnemonic: self.mode_is_mnemonic.get_untracked(),
+            mode_is_mnemonic: wmode == WalletModeKind::Mnemonic,
+            wallet_mode: Some(wmode.to_u8()),
+            create2_deployer: self.create2_deployer.get_untracked(),
+            create2_init_code_hash: self.create2_init_code_hash.get_untracked(),
             bits_256: self.bits_256.get_untracked(),
             hd_preset: self.hd_preset.get_untracked(),
             hd_path: self.hd_path.get_untracked(),
@@ -1673,12 +2332,14 @@ impl AppController {
             pairs,
             contains: self.contains.get_untracked(),
             strict_contains: self.strict_contains.get_untracked(),
+            case_sensitive_hex: self.case_sensitive_hex.get_untracked(),
             regex_patterns,
             regex_all: self.regex_all.get_untracked(),
             regex_engine: self.regex_engine.get_untracked(),
             regex_case_sensitive: self.regex_case_sensitive.get_untracked(),
             limit_text: self.limit_text.get_untracked(),
-            dry_run: self.dry_run.get_untracked(),
+            dry_run: smode == RunStorageMode::DryRun,
+            run_storage_mode: Some(smode.to_u8()),
             use_gpu: self.use_gpu.get_untracked(),
             gpu_target: self.gpu_target.get_untracked().to_saved(),
             gpu_batch_text: self.gpu_batch_text.get_untracked(),
@@ -1741,8 +2402,16 @@ impl AppController {
         let gpu_target = GpuTargetChoice::from_saved(cfg.gpu_target);
         let parsed_limit = cfg.limit_text.trim().parse::<u64>().ok().filter(|&v| v > 0);
 
+        let resolved_wmode = WalletModeKind::from_u8(cfg.resolved_wallet_mode());
+        let resolved_smode = RunStorageMode::from_u8(cfg.resolved_storage_mode());
+
         batch(|| {
-            self.mode_is_mnemonic.set(cfg.mode_is_mnemonic);
+            self.wallet_mode.set(resolved_wmode);
+            self.mode_is_mnemonic
+                .set(resolved_wmode == WalletModeKind::Mnemonic);
+            self.create2_deployer.set(cfg.create2_deployer.clone());
+            self.create2_init_code_hash
+                .set(cfg.create2_init_code_hash.clone());
             self.bits_256.set(cfg.bits_256);
             self.hd_preset.set(resolved_preset);
             self.hd_path.set(cfg.hd_path.clone());
@@ -1752,13 +2421,15 @@ impl AppController {
             self.pair_rows.set(pairs);
             self.contains.set(cfg.contains.clone());
             self.strict_contains.set(cfg.strict_contains);
+            self.case_sensitive_hex.set(cfg.case_sensitive_hex);
             self.regex_rows.set(regex_rows);
             self.regex_all.set(cfg.regex_all);
             self.regex_engine.set(cfg.regex_engine);
             self.regex_case_sensitive.set(cfg.regex_case_sensitive);
             self.limit_text.set(cfg.limit_text.clone());
             self.active_limit.set(parsed_limit);
-            self.dry_run.set(cfg.dry_run);
+            self.run_storage_mode.set(resolved_smode);
+            self.dry_run.set(resolved_smode == RunStorageMode::DryRun);
             self.use_gpu.set(use_gpu);
             self.gpu_target.set(gpu_target);
             self.gpu_batch_text.set(cfg.gpu_batch_text.clone());
@@ -1901,38 +2572,71 @@ impl AppController {
         };
 
         let mode_summary: String;
-        let mode = if self.mode_is_mnemonic.get_untracked() {
-            let hd_str = self.hd_path.get_untracked();
-            let hd_path: DerivationPath = match hd_str.parse() {
-                Ok(p) => p,
-                Err(err) => {
-                    self.error_message.set(Some(err.to_string()));
-                    return;
-                }
-            };
-            let bits = if self.bits_256.get_untracked() {
-                EntropyBits::Bits256
-            } else {
-                EntropyBits::Bits128
-            };
-            let mut passphrases = untracked(|| self.effective_passphrases());
-            if passphrases.is_empty() {
-                passphrases.push(String::new());
-            }
-            let word_tag = if bits == EntropyBits::Bits256 {
-                "24w BIP-39"
-            } else {
-                "12w BIP-39"
-            };
-            mode_summary = format!("{word_tag} ({})", hd_str.trim());
-            GenerationMode::Mnemonic {
-                bits,
-                passphrases,
-                hd_path,
-            }
+        let effective_wmode = if self.wallet_mode.get_untracked() == WalletModeKind::Mnemonic
+            && !self.mode_is_mnemonic.get_untracked()
+        {
+            WalletModeKind::PrivateKey
         } else {
-            mode_summary = "Direct Private Key".to_owned();
-            GenerationMode::PrivateKeyOnly
+            self.wallet_mode.get_untracked()
+        };
+        let mode = match effective_wmode {
+            WalletModeKind::Mnemonic => {
+                let hd_str = self.hd_path.get_untracked();
+                let hd_path: DerivationPath = match hd_str.parse() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.error_message.set(Some(err.to_string()));
+                        return;
+                    }
+                };
+                let bits = if self.bits_256.get_untracked() {
+                    EntropyBits::Bits256
+                } else {
+                    EntropyBits::Bits128
+                };
+                let mut passphrases = untracked(|| self.effective_passphrases());
+                if passphrases.is_empty() {
+                    passphrases.push(String::new());
+                }
+                let word_tag = if bits == EntropyBits::Bits256 {
+                    "24w BIP-39"
+                } else {
+                    "12w BIP-39"
+                };
+                mode_summary = format!("{word_tag} ({})", hd_str.trim());
+                GenerationMode::Mnemonic {
+                    bits,
+                    passphrases,
+                    hd_path,
+                }
+            }
+            WalletModeKind::PrivateKey => {
+                mode_summary = "Direct Private Key".to_owned();
+                GenerationMode::PrivateKeyOnly
+            }
+            WalletModeKind::Create2 => {
+                let dep_raw = self.create2_deployer.get_untracked();
+                let init_raw = self.create2_init_code_hash.get_untracked();
+                let deployer = match parse_hex_20("deployer", &dep_raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.error_message.set(Some(err.to_string()));
+                        return;
+                    }
+                };
+                let init_code_hash = match parse_hex_32("init_code_hash", &init_raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.error_message.set(Some(err.to_string()));
+                        return;
+                    }
+                };
+                mode_summary = "CREATE2 Salt (PQ-Upgradable)".to_owned();
+                GenerationMode::Create2 {
+                    deployer,
+                    init_code_hash,
+                }
+            }
         };
 
         let limit_raw = self.limit_text.get_untracked();
@@ -1972,18 +2676,60 @@ impl AppController {
             },
         };
 
-        let run_mode = if self.dry_run.get_untracked() {
-            RunMode::DryRun
+        let storage_mode = if self.dry_run.get_untracked()
+            && self.run_storage_mode.get_untracked() == RunStorageMode::SaveToVault
+        {
+            RunStorageMode::DryRun
         } else {
-            RunMode::Live
+            self.run_storage_mode.get_untracked()
         };
+        let run_mode = match storage_mode {
+            RunStorageMode::SaveToVault => RunMode::Live,
+            RunStorageMode::MemoryOnly => RunMode::MemoryOnly,
+            RunStorageMode::DryRun => RunMode::DryRun,
+        };
+
+        let active_cipher = self.active_vault_cipher();
+        if run_mode == RunMode::Live
+            && self.vault_encrypted.get_untracked()
+            && active_cipher.is_none()
+        {
+            let msg =
+                "Encrypted vault is locked - unlock it in Settings -> Privacy or switch to Memory-Only mode"
+                    .to_owned();
+            batch(|| {
+                self.error_message.set(Some(msg.clone()));
+                self.status_message.set(msg);
+            });
+            return;
+        }
+
         let use_gpu = self.use_gpu.get_untracked();
         let gpu_selection = self.gpu_target.get_untracked().to_device_selection();
+        let gpu_duty = self.gpu_duty_percent.get_untracked().clamp(25, 100);
+        let extra_entropy_raw = self.extra_entropy_text.get_untracked();
+        let extra_entropy = if extra_entropy_raw.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(extra_entropy_raw.into_bytes()))
+        };
         let vault_path = self.vault_path.clone();
 
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) as u32;
-        let engine_label = untracked(|| self.engine_badge());
-        let filter_summary = summarize_vanity_spec(&spec);
+        let engine_label = if matches!(mode, GenerationMode::Create2 { .. }) {
+            let cores = thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1);
+            format!("CPU Keccak ({cores} threads)")
+        } else {
+            untracked(|| self.engine_badge())
+        };
+        let storage_suffix = match run_mode {
+            RunMode::Live => "",
+            RunMode::MemoryOnly => " [Memory-Only]",
+            RunMode::DryRun => " [Dry-Run]",
+        };
+        let filter_summary = format!("{}{storage_suffix}", summarize_vanity_spec(&spec));
 
         // Rotate live search animation automatically when enabled (after the first run).
         if self.auto_cycle_search_anim.get_untracked() && run_id > 1 {
@@ -2059,6 +2805,7 @@ impl AppController {
 
             let pending_cb = Arc::clone(&pending_matches);
             let force_cb = Arc::clone(&force_stopped);
+            let cipher_cb = active_cipher;
             let on_match = move |wallet: Wallet| {
                 // Never record late matches after an explicit force-stop (natural limit hits still
                 // complete `on_match` cleanly because `claim_match_slot` sets `stop`, not `force_stopped`).
@@ -2068,7 +2815,7 @@ impl AppController {
                 if let Some(store) = &store_lock
                     && let Ok(guard) = store.lock()
                 {
-                    let _ = guard.insert_wallet(&wallet);
+                    let _ = guard.insert_wallet_with_cipher(&wallet, cipher_cb.as_ref());
                 }
                 if let Ok(mut q) = pending_cb.lock() {
                     q.push_back(wallet);
@@ -2083,6 +2830,8 @@ impl AppController {
                     run_mode,
                     devices: gpu_selection,
                     batch_size: batch_override,
+                    duty_percent: gpu_duty,
+                    extra_entropy,
                 };
                 run_gpu_search(&cfg, stop, stats, on_match).map_err(|e| e.to_string())
             } else {
@@ -2092,6 +2841,7 @@ impl AppController {
                     limit,
                     run_mode,
                     threads: cpu_threads,
+                    extra_entropy,
                 };
                 run_cpu_search(&cfg, stop, stats, on_match).map_err(|e| e.to_string())
             };
@@ -2315,6 +3065,10 @@ fn summarize_vanity_spec(spec: &VanitySpec) -> String {
             "{regex_count} regex ({}{cs})",
             spec.regex_engine.short_label()
         ));
+    }
+
+    if spec.case_sensitive_hex {
+        parts.push("EIP-55 hex".to_owned());
     }
 
     if parts.is_empty() {

@@ -21,6 +21,14 @@ pub enum GenerationMode {
     },
     /// Mode 2: Direct random 256-bit secp256k1 private key without BIP-39 mnemonic derivation.
     PrivateKeyOnly,
+    /// Mode 3: Deterministic EIP-1014 `CREATE2` salt grinding for smart contracts and
+    /// post-quantum-upgradable smart accounts (ERC-4337 / Safe).
+    Create2 {
+        /// 20-byte deployer / factory address.
+        deployer: [u8; 20],
+        /// 32-byte `keccak256(init_code)` bytecode hash.
+        init_code_hash: [u8; 32],
+    },
 }
 
 impl GenerationMode {
@@ -38,10 +46,13 @@ impl GenerationMode {
 /// Execution mode determining whether matching wallets are persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RunMode {
-    /// Persist matched wallets to the vault and emit results.
+    /// Persist matched wallets to the local SQLite vault and emit results.
     #[default]
     Live,
-    /// Benchmark / dry-run mode: verify matches without writing to disk.
+    /// Ephemeral RAM-only session: display verified matches and secrets in memory without writing
+    /// a single byte to disk (`vault.db` is untouched).
+    MemoryOnly,
+    /// Benchmark / dry-run mode: verify throughput without writing to disk.
     DryRun,
 }
 
@@ -63,8 +74,16 @@ pub struct Wallet {
     pub passphrase: Option<String>,
     /// HD derivation path string when generated in Mode 1 (e.g. `m/44'/60'/0'/0/0`).
     pub hd_path: Option<String>,
-    /// Entropy bit width (`128`, `256`, or `0` for direct private key mode).
+    /// Entropy bit width (`128`, `256`, `0` for direct key, or `2` for `CREATE2` salt).
     pub bits: u16,
+}
+
+impl Wallet {
+    /// Returns `true` when this result is a deterministic EIP-1014 `CREATE2` salt match.
+    #[must_use]
+    pub const fn is_create2(&self) -> bool {
+        self.bits == crate::create2::CREATE2_WALLET_BITS
+    }
 }
 
 impl Drop for Wallet {

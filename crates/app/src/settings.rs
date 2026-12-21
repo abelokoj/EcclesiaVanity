@@ -67,8 +67,14 @@ pub enum SavedGpuTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunPresetConfig {
-    /// Mode 1 (`true` = BIP-39 mnemonic) vs Mode 2 (`false` = direct private key).
+    /// Mode 1 (`true` = BIP-39 mnemonic) vs Mode 2 (`false` = direct private key). Kept for backwards compatibility.
     pub mode_is_mnemonic: bool,
+    /// Explicit wallet mode (`0` = BIP-39 Mnemonic, `1` = Direct Private Key, `2` = EIP-1014 CREATE2 Salt).
+    pub wallet_mode: Option<u8>,
+    /// Deployer/factory address (`0x` + 40 hex chars) used in Mode 3 (`CREATE2`).
+    pub create2_deployer: String,
+    /// Contract `keccak256(init_code)` (`0x` + 64 hex chars) used in Mode 3 (`CREATE2`).
+    pub create2_init_code_hash: String,
     /// 24-word 256-bit (`true`) vs 12-word 128-bit (`false`) seed length.
     pub bits_256: bool,
     /// Selected HD derivation path preset identifier (or `"custom"`).
@@ -83,6 +89,8 @@ pub struct RunPresetConfig {
     pub contains: String,
     /// Require ALL `contains` substrings (`true`) vs ANY (`false`).
     pub strict_contains: bool,
+    /// Require exact EIP-55 checksum casing on prefix, suffix, and contains hex rules.
+    pub case_sensitive_hex: bool,
     /// Optional regular expression pattern rows.
     pub regex_patterns: Vec<String>,
     /// Require ALL non-empty regex patterns (`true`) vs ANY (`false`).
@@ -93,8 +101,10 @@ pub struct RunPresetConfig {
     pub regex_case_sensitive: bool,
     /// Target match limit (`"0"` or empty = unlimited).
     pub limit_text: String,
-    /// Benchmark dry-run flag (skip SQLite vault persistence).
+    /// Benchmark dry-run flag (kept for backwards compatibility with older presets).
     pub dry_run: bool,
+    /// Run storage policy (`0` = Save to Vault, `1` = Memory-Only RAM, `2` = Dry-Run Benchmark).
+    pub run_storage_mode: Option<u8>,
     /// Use OpenCL GPU (`true`) vs multi-core CPU (`false`).
     pub use_gpu: bool,
     /// Selected GPU target mode.
@@ -109,6 +119,9 @@ impl Default for RunPresetConfig {
     fn default() -> Self {
         Self {
             mode_is_mnemonic: true,
+            wallet_mode: Some(0),
+            create2_deployer: String::new(),
+            create2_init_code_hash: String::new(),
             bits_256: false,
             hd_preset: "m/44'/60'/0'/0/0".to_owned(),
             hd_path: "m/44'/60'/0'/0/0".to_owned(),
@@ -119,12 +132,14 @@ impl Default for RunPresetConfig {
             }],
             contains: String::new(),
             strict_contains: false,
+            case_sensitive_hex: false,
             regex_patterns: vec![String::new()],
             regex_all: false,
             regex_engine: RegexEngine::RustDfa,
             regex_case_sensitive: false,
             limit_text: "5".to_owned(),
             dry_run: false,
+            run_storage_mode: Some(0),
             use_gpu: true,
             gpu_target: SavedGpuTarget::Auto,
             gpu_batch_text: String::new(),
@@ -143,13 +158,49 @@ impl RunPresetConfig {
         copy
     }
 
+    /// Resolves the effective wallet mode (`0` = Mnemonic, `1` = Direct Key, `2` = CREATE2).
+    #[must_use]
+    pub const fn resolved_wallet_mode(&self) -> u8 {
+        match self.wallet_mode {
+            Some(m) if m <= 2 => m,
+            _ => {
+                if self.mode_is_mnemonic {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Resolves the effective storage mode (`0` = Save to Vault, `1` = Memory-Only, `2` = Dry-Run).
+    #[must_use]
+    pub const fn resolved_storage_mode(&self) -> u8 {
+        match self.run_storage_mode {
+            Some(m) if m <= 2 => m,
+            _ => {
+                if self.dry_run {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     /// Concise single-line human summary for preset cards (never echoes plaintext passphrases).
     #[must_use]
     pub fn summary(&self) -> String {
-        let mode = if self.mode_is_mnemonic {
-            if self.bits_256 { "24w" } else { "12w" }
-        } else {
-            "Direct"
+        let mode = match self.resolved_wallet_mode() {
+            0 => {
+                if self.bits_256 {
+                    "24w"
+                } else {
+                    "12w"
+                }
+            }
+            1 => "Direct",
+            _ => "CREATE2",
         };
 
         let mut filter_parts = Vec::new();
@@ -278,6 +329,8 @@ pub struct AppSettings {
     pub sidebar_collapsed: bool,
     /// Expanded width of the left configuration sidebar in points (`280..=560`).
     pub sidebar_width: u16,
+    /// GPU thermal duty cycle percentage (`100` = Full, `75` = Cool, `50` = Quiet).
+    pub gpu_duty_percent: u8,
     /// Most recently started run configuration (saved without passphrases) for quick saving/reuse.
     pub last_run: Option<RunPresetConfig>,
     /// User-named saved run presets for one-click reuse across sessions.
@@ -301,6 +354,7 @@ impl Default for AppSettings {
             auto_cycle_search_anim: false,
             sidebar_collapsed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            gpu_duty_percent: 100,
             last_run: None,
             saved_runs: Vec::new(),
         }
@@ -341,6 +395,7 @@ impl AppSettings {
         settings.split_copy_parts = normalize_split_parts(settings.split_copy_parts);
         settings.clipboard_clear_secs = clamp_clipboard_clear_secs(settings.clipboard_clear_secs);
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
+        settings.gpu_duty_percent = settings.gpu_duty_percent.clamp(25, 100);
         settings.search_anim_colors = settings.search_anim_colors.normalized();
         settings
     }
@@ -391,6 +446,9 @@ mod tests {
 
         let sample_cfg = RunPresetConfig {
             mode_is_mnemonic: true,
+            wallet_mode: Some(0),
+            create2_deployer: String::new(),
+            create2_init_code_hash: String::new(),
             bits_256: true,
             hd_preset: "m/44'/60'/0'/0/0".to_owned(),
             hd_path: "m/44'/60'/0'/0/0".to_owned(),
@@ -401,12 +459,14 @@ mod tests {
             }],
             contains: "c0de".to_owned(),
             strict_contains: true,
+            case_sensitive_hex: true,
             regex_patterns: vec!["^0xdead.*cafe$".to_owned()],
             regex_all: true,
             regex_engine: RegexEngine::PcreBackref,
             regex_case_sensitive: true,
             limit_text: "10".to_owned(),
             dry_run: true,
+            run_storage_mode: Some(2),
             use_gpu: false,
             gpu_target: SavedGpuTarget::Single(1),
             gpu_batch_text: "65536".to_owned(),
@@ -435,6 +495,7 @@ mod tests {
             auto_cycle_search_anim: true,
             sidebar_collapsed: true,
             sidebar_width: 340,
+            gpu_duty_percent: 75,
             last_run: Some(sample_cfg.without_passphrases()),
             saved_runs: vec![SavedRunPreset {
                 id: 1,

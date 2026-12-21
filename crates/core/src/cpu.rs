@@ -16,12 +16,16 @@ use std::{
 };
 
 use k256::{AffinePoint, ProjectivePoint, Scalar, elliptic_curve::group::Curve};
+use tiny_keccak::{Hasher, Keccak};
+use zeroize::Zeroizing;
 
 use crate::{
     bip39::{
         EntropyBits, PreparedHmacSha512, PreparedPassphrase, derive_wallet_from_entropy,
         derive_wallet_from_private_key, entropy_to_mnemonic_buf,
     },
+    create2::derive_create2_wallet,
+    entropy::fill_csprng_mixed,
     error::CoreError,
     hd::{
         DerivationPath, affine_point_to_address, derive_private_key, private_key_to_address,
@@ -133,16 +137,18 @@ impl Default for SearchStats {
 /// Configuration for a CPU vanity generation run.
 #[derive(Debug, Clone)]
 pub struct CpuSearchConfig {
-    /// Generation mode (BIP-39 Mnemonic + Passphrase vs direct Private Key).
+    /// Generation mode (BIP-39 Mnemonic + Passphrase, Direct Private Key, or `CREATE2` Salt).
     pub mode: GenerationMode,
     /// Compiled vanity address filter.
     pub filter: CompiledFilter,
     /// Optional cap on the number of matches to find (`None` = run until stopped).
     pub limit: Option<u64>,
-    /// Live or DryRun execution mode.
+    /// Live, MemoryOnly, or DryRun execution mode.
     pub run_mode: RunMode,
     /// Number of CPU worker threads (`0` = use available logical CPU count).
     pub threads: usize,
+    /// Optional additional user entropy mixed with OS CSPRNG via HKDF-SHA512.
+    pub extra_entropy: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Runs multi-threaded CPU vanity search until `limit` is reached or `stop` is signaled.
@@ -170,6 +176,7 @@ where
     let filter_ref = &config.filter;
     let mode_ref = &config.mode;
     let run_mode = config.run_mode;
+    let extra_entropy_ref = config.extra_entropy.as_deref().map(Vec::as_slice);
 
     // Pre-normalize passphrases once before spawning threads.
     let prepared_passphrases: Vec<PreparedPassphrase> = match mode_ref {
@@ -183,7 +190,7 @@ where
                     .collect()
             }
         }
-        GenerationMode::PrivateKeyOnly => Vec::new(),
+        GenerationMode::PrivateKeyOnly | GenerationMode::Create2 { .. } => Vec::new(),
     };
     let pass_ref = &prepared_passphrases;
 
@@ -200,6 +207,7 @@ where
                         filter_ref,
                         matched_cap,
                         run_mode,
+                        extra_entropy_ref,
                         &stop_clone,
                         &stats_clone,
                         on_match_ref,
@@ -212,6 +220,21 @@ where
                         filter_ref,
                         matched_cap,
                         run_mode,
+                        extra_entropy_ref,
+                        &stop_clone,
+                        &stats_clone,
+                        on_match_ref,
+                    ),
+                    GenerationMode::Create2 {
+                        deployer,
+                        init_code_hash,
+                    } => run_create2_worker(
+                        deployer,
+                        init_code_hash,
+                        filter_ref,
+                        matched_cap,
+                        run_mode,
+                        extra_entropy_ref,
                         &stop_clone,
                         &stats_clone,
                         on_match_ref,
@@ -245,14 +268,11 @@ fn claim_match_slot(limit: Option<u64>, stats: &SearchStats, stop: &AtomicBool) 
     claimed
 }
 
-fn fill_csprng(buf: &mut [u8]) -> Result<(), CoreError> {
-    getrandom::fill(buf).map_err(|e| CoreError::EntropySource(e.to_string()))
-}
-
 fn run_mode2_worker<F>(
     filter: &CompiledFilter,
     limit: Option<u64>,
     run_mode: RunMode,
+    extra_entropy: Option<&[u8]>,
     stop: &AtomicBool,
     stats: &SearchStats,
     on_match: &F,
@@ -260,8 +280,8 @@ fn run_mode2_worker<F>(
 where
     F: Fn(Wallet) + Send + Sync,
 {
-    let mut seed_bytes = [0u8; 32];
-    let mut base_scalar = draw_random_scalar(&mut seed_bytes)?;
+    let mut seed_bytes = Zeroizing::new([0u8; 32]);
+    let mut base_scalar = draw_random_scalar(&mut seed_bytes, extra_entropy)?;
     let mut current_point = ProjectivePoint::GENERATOR * base_scalar;
     let mut offset_from_base = 0u64;
 
@@ -270,7 +290,7 @@ where
 
     while !stop.load(Ordering::Relaxed) {
         if offset_from_base >= MODE2_RESEED_INTERVAL {
-            base_scalar = draw_random_scalar(&mut seed_bytes)?;
+            base_scalar = draw_random_scalar(&mut seed_bytes, extra_entropy)?;
             current_point = ProjectivePoint::GENERATOR * base_scalar;
             offset_from_base = 0;
         }
@@ -292,10 +312,10 @@ where
                     stats.add_checked((idx + 1) as u64);
                     return Ok(());
                 }
-                if run_mode == RunMode::Live || filter.is_unconstrained() || limit.is_some() {
+                if run_mode != RunMode::DryRun || filter.is_unconstrained() || limit.is_some() {
                     let step = batch_start_offset + (idx as u64);
                     let priv_scalar = base_scalar + Scalar::from(step);
-                    let mut priv_bytes = [0u8; 32];
+                    let mut priv_bytes = Zeroizing::new([0u8; 32]);
                     let scalar_bytes = priv_scalar.to_bytes();
                     priv_bytes.copy_from_slice(scalar_bytes.as_ref());
                     if let Ok(wallet) = derive_wallet_from_private_key(&priv_bytes) {
@@ -316,9 +336,76 @@ where
     Ok(())
 }
 
-fn draw_random_scalar(buf: &mut [u8; 32]) -> Result<Scalar, CoreError> {
-    fill_csprng(buf)?;
+fn draw_random_scalar(
+    buf: &mut [u8; 32],
+    extra_entropy: Option<&[u8]>,
+) -> Result<Scalar, CoreError> {
+    fill_csprng_mixed(buf, extra_entropy)?;
     Ok(reduce_bytes_to_scalar(buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_create2_worker<F>(
+    deployer: &[u8; 20],
+    init_code_hash: &[u8; 32],
+    filter: &CompiledFilter,
+    limit: Option<u64>,
+    run_mode: RunMode,
+    extra_entropy: Option<&[u8]>,
+    stop: &AtomicBool,
+    stats: &SearchStats,
+    on_match: &F,
+) -> Result<(), CoreError>
+where
+    F: Fn(Wallet) + Send + Sync,
+{
+    let mut preimage = [0u8; 85];
+    preimage[0] = 0xff;
+    preimage[1..21].copy_from_slice(deployer);
+    preimage[53..85].copy_from_slice(init_code_hash);
+    fill_csprng_mixed(&mut preimage[21..53], extra_entropy)?;
+
+    let mut counter = u64::from_le_bytes(preimage[45..53].try_into().unwrap_or([0u8; 8]));
+    let mut local_checked = 0u64;
+    let mut digest = [0u8; 32];
+    let mut addr = [0u8; 20];
+
+    while !stop.load(Ordering::Relaxed) {
+        counter = counter.wrapping_add(1);
+        preimage[45..53].copy_from_slice(&counter.to_le_bytes());
+
+        let mut hasher = Keccak::v256();
+        hasher.update(&preimage);
+        hasher.finalize(&mut digest);
+        addr.copy_from_slice(&digest[12..32]);
+
+        if filter.matches_raw_bytes(&addr) {
+            if !claim_match_slot(limit, stats, stop) {
+                stats.add_checked(local_checked + 1);
+                return Ok(());
+            }
+            if run_mode != RunMode::DryRun || limit.is_some() {
+                let mut salt = [0u8; 32];
+                salt.copy_from_slice(&preimage[21..53]);
+                on_match(derive_create2_wallet(deployer, &salt, init_code_hash));
+            }
+            if stop.load(Ordering::Relaxed) {
+                stats.add_checked(local_checked + 1);
+                return Ok(());
+            }
+        }
+
+        local_checked += 1;
+        if local_checked >= 4096 {
+            stats.add_checked(local_checked);
+            local_checked = 0;
+        }
+    }
+
+    if local_checked > 0 {
+        stats.add_checked(local_checked);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,6 +417,7 @@ fn run_mode1_worker<F>(
     filter: &CompiledFilter,
     limit: Option<u64>,
     run_mode: RunMode,
+    extra_entropy: Option<&[u8]>,
     stop: &AtomicBool,
     stats: &SearchStats,
     on_match: &F,
@@ -339,15 +427,15 @@ where
 {
     let ent_len = bits.byte_len();
     // Draw OS CSPRNG entropy in 2048-byte chunks (64 or 128 independent wallets per syscall).
-    let mut rng_pool = [0u8; 2048];
+    let mut rng_pool = Zeroizing::new([0u8; 2048]);
     let mut pool_pos = rng_pool.len();
-    let mut mnemonic_buf = [0u8; 256];
+    let mut mnemonic_buf = Zeroizing::new([0u8; 256]);
     let mut pass_idx = worker_idx % passphrases.len();
     let mut local_checked = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
         if pool_pos + ent_len > rng_pool.len() {
-            fill_csprng(&mut rng_pool)?;
+            fill_csprng_mixed(rng_pool.as_mut(), extra_entropy)?;
             pool_pos = 0;
         }
         let entropy = &rng_pool[pool_pos..pool_pos + ent_len];
@@ -362,7 +450,7 @@ where
             pass_idx = 0;
         }
 
-        let seed = prepared_hmac.derive_pbkdf2_seed(&pass.salt);
+        let seed = Zeroizing::new(prepared_hmac.derive_pbkdf2_seed(&pass.salt));
         if let Ok(privkey) = derive_private_key(&seed, hd_path)
             && let Ok(addr) = private_key_to_address(&privkey)
             && filter.matches_raw_bytes(&addr)
@@ -371,7 +459,7 @@ where
                 stats.add_checked(local_checked + 1);
                 return Ok(());
             }
-            if (run_mode == RunMode::Live || limit.is_some())
+            if (run_mode != RunMode::DryRun || limit.is_some())
                 && let Ok(wallet) = derive_wallet_from_entropy(entropy, &pass.display, hd_path)
             {
                 on_match(wallet);
@@ -418,6 +506,7 @@ mod tests {
             limit: Some(3),
             run_mode: RunMode::Live,
             threads: 2,
+            extra_entropy: Some(Zeroizing::new(b"test-user-dice".to_vec())),
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -460,6 +549,7 @@ mod tests {
             limit: Some(2),
             run_mode: RunMode::Live,
             threads: 2,
+            extra_entropy: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -486,6 +576,49 @@ mod tests {
             .expect("re-derive wallet");
             assert_eq!(verified.address, w.address);
             assert_eq!(verified.private_key, w.private_key);
+        }
+    }
+
+    #[test]
+    fn cpu_create2_finds_verified_deterministic_salts() {
+        let deployer = [0x11u8; 20];
+        let init_code_hash = [0x22u8; 32];
+        let filter = CompiledFilter::compile(&VanitySpec {
+            prefix: "0x00".to_owned(),
+            ..Default::default()
+        })
+        .expect("valid filter");
+
+        let config = CpuSearchConfig {
+            mode: GenerationMode::Create2 {
+                deployer,
+                init_code_hash,
+            },
+            filter,
+            limit: Some(2),
+            run_mode: RunMode::MemoryOnly,
+            threads: 2,
+            extra_entropy: Some(Zeroizing::new(b"create2-user-seed".to_vec())),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(SearchStats::new());
+        let hits: Mutex<Vec<Wallet>> = Mutex::new(Vec::new());
+
+        run_cpu_search(&config, stop, stats, |w| {
+            hits.lock().expect("hits lock").push(w);
+        })
+        .expect("cpu create2 succeeds");
+
+        let found = hits.into_inner().expect("hits inner");
+        assert_eq!(found.len(), 2);
+        for w in &found {
+            assert!(w.is_create2());
+            assert!(w.address.starts_with("0x00"));
+            let mut salt = [0u8; 32];
+            hex::decode_to_slice(&w.private_key, &mut salt).expect("salt hex");
+            let verified = derive_create2_wallet(&deployer, &salt, &init_code_hash);
+            assert_eq!(verified.checksum_address, w.checksum_address);
         }
     }
 }

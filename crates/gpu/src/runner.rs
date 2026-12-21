@@ -6,19 +6,47 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use ecclesia_vanity_core::{
-    CompiledFilter, ContainsMode, CoreError, DerivationPath, EntropyBits, GenerationMode,
+    CompiledFilter, ContainsMode, CpuSearchConfig, DerivationPath, EntropyBits, GenerationMode,
     PreparedPassphrase, RunMode, SearchStats, Wallet, add_u64_to_private_key,
     build_secp256k1_gtable_bytes, derive_wallet_from_entropy, derive_wallet_from_private_key,
-    english_wordlist, normalize_private_key_bytes,
+    english_wordlist, fill_csprng_mixed, normalize_private_key_bytes, run_cpu_search,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     error::GpuError,
-    opencl::{CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_MEM_WRITE_ONLY, DeviceSession, list_devices},
+    opencl::{
+        Buffer, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_MEM_WRITE_ONLY, DeviceSession, list_devices,
+    },
 };
+
+/// Serializes GPU run lifecycles so rapid Force-Stop -> immediate Start never causes overlapping
+/// OpenCL context/VRAM contention while a previous device teardown is still flushing.
+static GPU_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+struct VramZeroizeGuard<'a> {
+    session: &'a DeviceSession,
+    buffers: Vec<&'a Buffer>,
+}
+
+impl<'a> VramZeroizeGuard<'a> {
+    fn new(session: &'a DeviceSession, buffers: Vec<&'a Buffer>) -> Self {
+        Self { session, buffers }
+    }
+}
+
+impl Drop for VramZeroizeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.session.finish();
+        for buf in &self.buffers {
+            self.session.zeroize_buffer(buf);
+        }
+    }
+}
 
 const SECP256K1_CL: &str = include_str!("kernels/secp256k1.cl");
 const KECCAK256_CL: &str = include_str!("kernels/keccak256.cl");
@@ -65,18 +93,22 @@ pub enum DeviceSelection {
 /// Configuration for a GPU vanity search run.
 #[derive(Debug, Clone)]
 pub struct GpuSearchConfig {
-    /// Wallet generation mode (Mode 1 Mnemonic + Passphrase or Mode 2 PrivateKeyOnly).
+    /// Wallet generation mode (Mode 1 Mnemonic + Passphrase, Mode 2 PrivateKeyOnly, or Mode 3 CREATE2).
     pub mode: GenerationMode,
     /// Compiled vanity filter (GPU uses nibble hints; CPU performs exact final verification).
     pub filter: CompiledFilter,
     /// Optional match count limit (`None` = run until stopped).
     pub limit: Option<u64>,
-    /// Live or DryRun execution mode.
+    /// Live, MemoryOnly, or DryRun execution mode.
     pub run_mode: RunMode,
     /// Target GPU selection (Auto, Single, explicit Indices, or All GPUs).
     pub devices: DeviceSelection,
     /// Optional work-item batch size override per GPU launch (`None` = auto-tuned per device).
     pub batch_size: Option<u32>,
+    /// Thermal duty cycle percentage (`25..=100`; `100` = full throttle, `75` = cool, `50` = quiet).
+    pub duty_percent: u8,
+    /// Optional extra user entropy mixed into OS CSPRNG via HKDF-SHA512 (never weakens OS RNG).
+    pub extra_entropy: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Binary layout matching OpenCL `PairRule` in `kernels/vanity_match.cl`.
@@ -240,12 +272,42 @@ pub fn run_gpu_search<F>(
 where
     F: Fn(Wallet) + Send + Sync,
 {
+    // Mode 3 (CREATE2) is pure 85-byte Keccak-256 with no secp256k1 point arithmetic; the
+    // multi-core stack-allocated CPU engine runs at tens of millions of salts/s across all OSes.
+    if matches!(config.mode, GenerationMode::Create2 { .. }) {
+        let cpu_cfg = CpuSearchConfig {
+            mode: config.mode.clone(),
+            filter: config.filter.clone(),
+            limit: config.limit,
+            run_mode: config.run_mode,
+            threads: 0,
+            extra_entropy: config.extra_entropy.clone(),
+        };
+        return run_cpu_search(&cpu_cfg, stop, stats, on_match).map_err(GpuError::Core);
+    }
+
+    // Acquire process-wide GPU lifecycle guard without blocking Force-Stop responsiveness.
+    let _gpu_guard = loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match GPU_SESSION_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+
     let target_indices = resolve_device_indices(&config.devices)?;
     let filter_ref = &config.filter;
     let mode_ref = &config.mode;
     let limit = config.limit;
     let run_mode = config.run_mode;
     let batch_override = config.batch_size;
+    let duty_percent = config.duty_percent.clamp(25, 100);
+    let extra_entropy_ref = config.extra_entropy.as_deref().map(Vec::as_slice);
     let on_match_ref = &on_match;
 
     // Validate mode-specific limits before spawning device threads.
@@ -274,7 +336,7 @@ where
             }
             list
         }
-        GenerationMode::PrivateKeyOnly => Vec::new(),
+        GenerationMode::PrivateKeyOnly | GenerationMode::Create2 { .. } => Vec::new(),
     };
     let salts_ref = &prepared_salts;
 
@@ -293,6 +355,8 @@ where
                         limit,
                         run_mode,
                         batch_override,
+                        duty_percent,
+                        extra_entropy_ref,
                         &stop_clone,
                         &stats_clone,
                         on_match_ref,
@@ -307,10 +371,13 @@ where
                         limit,
                         run_mode,
                         batch_override,
+                        duty_percent,
+                        extra_entropy_ref,
                         &stop_clone,
                         &stats_clone,
                         on_match_ref,
                     ),
+                    GenerationMode::Create2 { .. } => Ok(()),
                 };
                 if let Err(err) = res {
                     stop_clone.store(true, Ordering::Release);
@@ -349,8 +416,23 @@ fn align_up_u32(val: u32, align: u32) -> u32 {
     if rem == 0 { val } else { val + (align - rem) }
 }
 
-fn fill_csprng(buf: &mut [u8]) -> Result<(), GpuError> {
-    getrandom::fill(buf).map_err(|e| GpuError::Core(CoreError::EntropySource(e.to_string())))
+fn fill_csprng(buf: &mut [u8], extra_entropy: Option<&[u8]>) -> Result<(), GpuError> {
+    fill_csprng_mixed(buf, extra_entropy).map_err(GpuError::Core)
+}
+
+/// Inserts a responsive thermal cool-down pause after each GPU batch when `duty_percent < 100`.
+fn throttle_gpu_batch(batch_elapsed: Duration, duty_percent: u8, stop: &AtomicBool) {
+    if duty_percent >= 100 || stop.load(Ordering::Acquire) {
+        return;
+    }
+    let duty = f64::from(duty_percent.clamp(25, 99));
+    let idle_ratio = (100.0 - duty) / duty;
+    let sleep_secs = (batch_elapsed.as_secs_f64() * idle_ratio).clamp(0.002, 0.400);
+    let deadline = Instant::now() + Duration::from_secs_f64(sleep_secs);
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
 }
 
 fn claim_match_slot(limit: Option<u64>, stats: &SearchStats, stop: &AtomicBool) -> bool {
@@ -368,6 +450,8 @@ fn run_mode2_on_device<F>(
     limit: Option<u64>,
     run_mode: RunMode,
     batch_override: Option<u32>,
+    duty_percent: u8,
+    extra_entropy: Option<&[u8]>,
     stop: &AtomicBool,
     stats: &SearchStats,
     on_match: &F,
@@ -396,9 +480,9 @@ where
     let filter_cfg = ClFilterConfig::from_filter(filter);
     let filter_buf = session.create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg.as_bytes())?;
 
-    // Draw independent 256-bit OS CSPRNG base private keys for every work-item.
-    let mut base_keys_raw = vec![0u8; (num_items as usize) * 32];
-    fill_csprng(&mut base_keys_raw)?;
+    // Draw independent 256-bit OS CSPRNG (+ optional HKDF-SHA512 user entropy) base private keys.
+    let mut base_keys_raw = Zeroizing::new(vec![0u8; (num_items as usize) * 32]);
+    fill_csprng(&mut base_keys_raw, extra_entropy)?;
     for chunk in base_keys_raw.as_chunks_mut::<32>().0 {
         *chunk = normalize_private_key_bytes(chunk);
     }
@@ -407,6 +491,7 @@ where
     let points_buf = session.create_buffer(CL_MEM_READ_WRITE, (num_items as usize) * 64)?;
     let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, MAX_HITS_PER_LAUNCH * 8)?;
     let hit_count_buf = session.create_buffer(CL_MEM_READ_WRITE, 4)?;
+    let _vram_guard = VramZeroizeGuard::new(&session, vec![&base_keys_buf, &points_buf]);
 
     // Initialize P_0 = k_0 * G on GPU once; subsequent rounds advance P -> P + 64*G in VRAM.
     init_kernel.set_arg_buffer(0, &base_keys_buf)?;
@@ -436,6 +521,7 @@ where
     let mut round: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
+        let batch_start = Instant::now();
         if dry_run_flag == 0 {
             session.write_buffer(&hit_count_buf, &zero_u32)?;
         }
@@ -449,6 +535,7 @@ where
             }
             stats.add_checked(u64::from(num_items) * u64::from(MODE2_STEPS_PER_ROUND));
             round += 1;
+            throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
             continue;
         }
 
@@ -485,10 +572,10 @@ where
                 if work_item >= num_items as usize {
                     continue;
                 }
-                let mut base_key = [0u8; 32];
+                let mut base_key = Zeroizing::new([0u8; 32]);
                 base_key.copy_from_slice(&base_keys_raw[work_item * 32..(work_item + 1) * 32]);
                 let total_offset = round_base_offset + u64::from(step_in_round);
-                let privkey = add_u64_to_private_key(&base_key, total_offset);
+                let privkey = Zeroizing::new(add_u64_to_private_key(&base_key, total_offset));
 
                 // Independent CPU verification before accepting any hit.
                 if let Ok(wallet) = derive_wallet_from_private_key(&privkey)
@@ -507,6 +594,7 @@ where
 
         stats.add_checked(u64::from(num_items) * u64::from(MODE2_STEPS_PER_ROUND));
         round += 1;
+        throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
     }
 
     Ok(())
@@ -523,6 +611,8 @@ fn run_mode1_on_device<F>(
     limit: Option<u64>,
     run_mode: RunMode,
     batch_override: Option<u32>,
+    duty_percent: u8,
+    extra_entropy: Option<&[u8]>,
     stop: &AtomicBool,
     stats: &SearchStats,
     on_match: &F,
@@ -559,7 +649,7 @@ where
     let path_buf = session.create_buffer_from_bytes(CL_MEM_READ_ONLY, path_cfg.as_bytes())?;
 
     let num_salts = salts.len() as u32;
-    let mut salt_data = vec![0u8; salts.len() * GPU_SALT_STRIDE];
+    let mut salt_data = Zeroizing::new(vec![0u8; salts.len() * GPU_SALT_STRIDE]);
     let mut salt_lens_bytes = Vec::with_capacity(salts.len() * 4);
     for (idx, item) in salts.iter().enumerate() {
         let len = item.salt.len();
@@ -574,6 +664,7 @@ where
     let entropies_buf = session.create_buffer(CL_MEM_READ_ONLY, batch_ent_len)?;
     let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, MAX_HITS_PER_LAUNCH * 4)?;
     let hit_count_buf = session.create_buffer(CL_MEM_READ_WRITE, 4)?;
+    let _vram_guard = VramZeroizeGuard::new(&session, vec![&entropies_buf, &salt_data_buf]);
 
     let dry_run_flag = u32::from(run_mode == RunMode::DryRun);
     kernel.set_arg_buffer(0, &entropies_buf)?;
@@ -593,9 +684,9 @@ where
     kernel.set_arg_u32(15, dry_run_flag)?;
 
     // Double-buffered host CSPRNG: fill next entropy buffer while GPU executes the current batch.
-    let mut cur_ent = vec![0u8; batch_ent_len];
-    let mut next_ent = vec![0u8; batch_ent_len];
-    fill_csprng(&mut cur_ent)?;
+    let mut cur_ent = Zeroizing::new(vec![0u8; batch_ent_len]);
+    let mut next_ent = Zeroizing::new(vec![0u8; batch_ent_len]);
+    fill_csprng(&mut cur_ent, extra_entropy)?;
 
     let zero_u32 = 0u32.to_le_bytes();
     let mut count_bytes = [0u8; 4];
@@ -603,6 +694,7 @@ where
     let mut salt_offset: u32 = (worker_ordinal as u32) % num_salts;
 
     while !stop.load(Ordering::Acquire) {
+        let batch_start = Instant::now();
         session.write_buffer(&entropies_buf, &cur_ent)?;
         if dry_run_flag == 0 {
             session.write_buffer(&hit_count_buf, &zero_u32)?;
@@ -615,7 +707,7 @@ where
             break;
         }
         // Overlap next batch's OS CSPRNG fill with GPU execution!
-        fill_csprng(&mut next_ent)?;
+        fill_csprng(&mut next_ent, extra_entropy)?;
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -628,6 +720,7 @@ where
             stats.add_checked(u64::from(num_items));
             salt_offset = salt_offset.wrapping_add(num_items) % num_salts;
             std::mem::swap(&mut cur_ent, &mut next_ent);
+            throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
             continue;
         }
 
@@ -682,6 +775,7 @@ where
         stats.add_checked(u64::from(num_items));
         salt_offset = salt_offset.wrapping_add(num_items) % num_salts;
         std::mem::swap(&mut cur_ent, &mut next_ent);
+        throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
     }
 
     Ok(())
@@ -958,6 +1052,8 @@ mod tests {
             run_mode: RunMode::Live,
             devices: DeviceSelection::Single(0),
             batch_size: Some(4096),
+            duty_percent: 100,
+            extra_entropy: Some(Zeroizing::new(b"gpu-diceware-test".to_vec())),
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1011,6 +1107,8 @@ mod tests {
             run_mode: RunMode::Live,
             devices: DeviceSelection::Single(0),
             batch_size: Some(2048),
+            duty_percent: 75,
+            extra_entropy: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1060,6 +1158,8 @@ mod tests {
             run_mode: RunMode::Live,
             devices: DeviceSelection::All,
             batch_size: Some(2048),
+            duty_percent: 100,
+            extra_entropy: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1110,6 +1210,8 @@ mod tests {
             run_mode: RunMode::Live,
             devices: DeviceSelection::Single(0),
             batch_size: Some(4096),
+            duty_percent: 100,
+            extra_entropy: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));

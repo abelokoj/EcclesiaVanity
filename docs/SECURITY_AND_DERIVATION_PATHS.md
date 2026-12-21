@@ -1,16 +1,60 @@
-# Security & HD Derivation Path Guide
+# Security, Quantum Resistance & HD Derivation Path Guide
 
-This guide explains the cryptographic and operational security trade-offs between the BIP-32 / BIP-44 HD derivation paths available in **Ecclesia Vanity**, along with best practices for passphrases, regex filtering, and local privacy protections.
+This guide explains the cryptographic architecture, post-quantum threat model, Profanity-immunity guarantee, BIP-32/BIP-44 HD derivation path trade-offs, and cross-platform privacy protections built into **Ecclesia Vanity**.
+
+---
 
 ## Quick Recommendation
 
-| Use Case | Recommended Path | Recommended Extras |
+| Use Case | Recommended Mode & Path | Recommended Extras |
 | :--- | :--- | :--- |
-| **Everyday & Hardware Wallets (Best Overall)** | `m/44'/60'/0'/0/0` (**Standard BIP-44 ETH**) | 24-word (or 12-word) seed + strong **BIP-39 passphrase** |
+| **Long-Term Post-Quantum-Ready Vanity Vault** | **Mode 3 (`CREATE2` Salt)** smart account or **24-word BIP-39** (`m/44'/60'/0'/0/0`) | Encrypted SQLite Vault (Argon2id + AES-256-GCM) + strong BIP-39 passphrase + Extra Entropy |
+| **Everyday & Hardware Wallets (Best Overall EOA)** | `m/44'/60'/0'/0/0` (**Standard BIP-44 ETH**) | 24-word (256-bit) seed + strong **BIP-39 passphrase** |
 | **Multiple Isolated Accounts on One Seed** | `m/44'/60'/0'/0/0`, `m/44'/60'/1'/0/0`, ... (**Ledger Live** pattern) | Increment the hardened account index (`0'`, `1'`, `2'`) |
-| **Air-Gapped Custom Signer / Paranoid Vault** | `m/44'/60'/0'/0'/0'` (**All-Hardened Vault**) | Strong **BIP-39 passphrase** + **explicitly back up the exact path** |
+| **Air-Gapped Custom Signer / Paranoid Vault** | `m/44'/60'/0'/0'/0'` (**All-Hardened Vault**) | Strong **BIP-39 passphrase** + **explicitly back up the exact path** + **Memory-Only** mode |
 
-> **Important:** Every derivation path produces a 256-bit `secp256k1` private key with identical brute-force cryptographic strength. The differences between paths are about **extended-key leak isolation**, **cross-network separation**, and **future wallet recoverability**.
+> **Important:** Every HD derivation path produces a 256-bit `secp256k1` private key with identical brute-force cryptographic strength. Path differences govern **extended-key leak isolation**, **cross-network separation**, and **future wallet recoverability**.
+
+---
+
+## Quantum Resistance & Post-Quantum Threat Model
+
+Ecclesia Vanity's cryptographic choices are explicitly evaluated against both major quantum algorithms:
+
+- **Grover's Algorithm** (quadratic speedup on unstructured search / symmetric keys & hashes: reduces $n$-bit key strength to roughly $n/2$ bits).
+- **Shor's Algorithm** (polynomial-time break of discrete-logarithm / elliptic-curve cryptography such as `secp256k1` once a public key is exposed).
+
+### Layer-by-Layer Post-Quantum Breakdown
+
+| Layer in Ecclesia Vanity | Algorithm / Construction | Classical Security | Post-Quantum (Grover / Shor) | Notes & Guidance |
+| :--- | :--- | :--- | :--- | :--- |
+| **At-Rest SQLite Vault & `.evault.json` Backups** | **Argon2id** (`64 MiB, t=3, p=4`) + **AES-256-GCM** (per-field AAD, 96-bit CSPRNG nonces) | 256-bit | **~128-bit PQ (CNSA 2.0 aligned)** | Primary storage and backup format. Memory-hard Argon2id adds heavy quantum circuit overhead on top of AES-256. |
+| **Extra User Entropy Mixing** | OS CSPRNG + **HKDF-SHA512** (RFC 5869) | 512-bit hash | **~256-bit PQ preimage** | Domain-separated SHA-512 mixing; output entropy is strictly `>= H(OS CSPRNG)` even for low-entropy user text. |
+| **BIP-39 Seed Phrase Length** | **24 words (256-bit)** vs 12 words (128-bit) | 256-bit / 128-bit | **~128-bit PQ (24w)** / ~64-bit PQ (12w) | Prefer **24 words (256-bit)** plus a strong BIP-39 passphrase for long-horizon cold storage. |
+| **Web3 Keystore V3 Export (`keystore-*.json`)** | `aes-128-ctr` + `pbkdf2-hmac-sha256` (`c=262,144`) + Keccak-256 MAC | 128-bit | **~64-bit PQ (legacy spec)** | Provided **strictly for interoperability** with MetaMask, Geth, and Foundry `cast`. See section below. |
+| **EOA Signing Key (`secp256k1`)** | ECDSA over `secp256k1` + Keccak-256 address | 128-bit | **Vulnerable to Shor once pubkey is on-chain** | Unspent EOAs expose only `keccak256(pubkey)[12..32]` (~80-bit Grover preimage). Once an EOA sends an outgoing tx, its public key is public on-chain. |
+| **Mode 3: `CREATE2` Smart Account Vanity** | [EIP-1014](https://eips.ethereum.org/EIPS/eip-1014) `keccak256(0xff \|\| deployer \|\| salt \|\| init_code_hash)[12..32]` | 160-bit address | **Post-Quantum Upgradable** | **No elliptic-curve public key is bound to the address.** Upgradable smart accounts (ERC-4337 / EIP-7702) can migrate signers in-place to NIST [FIPS 204 (ML-DSA)](https://csrc.nist.gov/pubs/fips/204/final) or [FIPS 205 (SLH-DSA)](https://csrc.nist.gov/pubs/fips/205/final) while keeping the exact vanity address forever. |
+
+### Why Web3 Keystore V3 Uses `aes-128-ctr` Instead of `aes-256`
+
+The official [Ethereum Web3 Secret Storage V3 specification](https://ethereum.org/developers/docs/data-structures-and-encoding/web3-secret-storage/) defines `"cipher": "aes-128-ctr"` as its standard cipher. Mainstream Ethereum wallets and CLI tools (MetaMask, Geth, Foundry `cast wallet import`) validate the cipher string strictly and **reject** non-standard `"aes-256-ctr"` V3 files.
+
+To balance ecosystem compatibility with post-quantum security:
+1. **Primary Storage & Backups (`vault.db` and `*.evault.json`)** always use **Argon2id (`64 MiB, t=3, p=4`) + AES-256-GCM** with authenticated per-row/field AAD (`~128`-bit PQ security, aligned with [NSA CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071834/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS_.PDF)).
+2. **Per-Wallet Web3 Keystore V3 (`keystore-*.json`)** is offered as an optional, explicitly labeled interoperability export (`aes-128-ctr`, `pbkdf2-hmac-sha256` at `262,144` iterations, constant-time Keccak-256 MAC verification via `subtle::ConstantTimeEq`).
+
+---
+
+## Why Mode 2 Is Provably Immune to the 2022 Profanity Vulnerability
+
+In September 2022, security researchers at 1inch disclosed a critical vulnerability in the legacy GPU vanity generator **Profanity** ([1inch disclosure](https://blog.1inch.io/a-vulnerability-disclosed-in-profanity-an-ethereum-vanity-address-tool/)) that led to over \$160M in drained wallets:
+
+- **How Profanity failed:** Profanity seeded a single `mt19937_64` Mersenne Twister PRNG using a **32-bit** seed (`std::random_device` 32-bit output), collapsing the entire starting keyspace to only $2^{32} \approx 4.29 \times 10^9$ initial private keys. Because Profanity then stepped public keys linearly from that single low-entropy seed, anyone seeing a Profanity public key on-chain could invert the group addition and recover the private key in seconds on consumer GPUs.
+- **Why Ecclesia Vanity Mode 2 is provably immune:**
+  1. **Independent 256-bit OS CSPRNG per lane:** Every single OpenCL GPU work-item (`16,384` to `262,144` independent lanes) and every CPU worker thread draws its **own independent 256-bit base scalar directly from the OS CSPRNG** (`getrandom`: `BCryptGenRandom` on Windows, `getrandom(2)` on Linux/Android, `SecRandomCopyBytes`/`arc4random_buf` on macOS/iOS).
+  2. **Optional HKDF-SHA512 Extra User Entropy:** When the user supplies extra entropy (dice rolls, hardware noise, hex), every CSPRNG draw is extracted and expanded through **HKDF-SHA512** with a fresh 256-bit OS salt, strictly preserving full 256-bit unpredictability.
+  3. **Uniform distribution preserved under small additive offset:** Advancing a uniform 256-bit scalar $k_0 \in [1, n-1]$ by a small counter $t \ll 2^{64}$ produces $k = k_0 + t \pmod n$, which remains computationally indistinguishable from a fresh uniform sample over the full ~256-bit `secp256k1` scalar group. Knowing a public key reveals zero information about $k_0$, because $k_0$ was drawn from a $2^{256}$ space rather than a $2^{32}$ space.
+  4. **Independent CPU verification:** Every GPU candidate hit is re-derived independently on the CPU via `ecclesia-vanity-core` (`k256` + `tiny-keccak`) before being shown or persisted.
 
 ---
 
@@ -27,44 +71,17 @@ This guide explains the cryptographic and operational security trade-offs betwee
 | **Testnet (SLIP-44 Coin 1)** | `m/44'/1'/0'/0/0` | First 3 (`44'/1'/0'`) | Foundry / Cast, Hardhat, Anvil, Trezor Testnet | Uses SLIP-0044 coin type `1` to keep test keys separate from mainnet funds. Do not use for mainnet production vaults. |
 | **Custom HD Path** | User-defined | User-defined | Custom signers / institutional policies | Use only to match an explicit signer policy, and always archive the exact path alongside your seed. |
 
----
+### Why Hardened (`'`) vs. Non-Hardened Derivation Matters
 
-## Why Hardened (`'`) vs. Non-Hardened Derivation Matters
+Under [BIP-32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki), if an attacker obtains **both** a parent extended public key (`xpub`) at a non-hardened branch and any single non-hardened child private key beneath it, they can algebraically recover the parent extended private key (`xprv`) and derive every sibling key. Hardening (`'`) mixes the parent private key into HMAC-SHA512, closing this vector completely.
 
-Under [BIP-32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki), each segment in a derivation path is either:
-
-- **Hardened** (marked with `'`, e.g., `44'`, `60'`, `0'`): child key derivation mixes the parent **private key** directly into HMAC-SHA512.
-- **Non-hardened** (no `'`, e.g., `/0/0`, `/0/1`): child key derivation mixes the parent **public key**, which allows watch-only wallets to derive addresses from an extended public key (`xpub`).
-
-### The Non-Hardened Escalation Property
-
-If an attacker obtains **both**:
-1. A parent extended public key (`xpub`) at a non-hardened branch (for example, `m/44'/60'/0'`), **and**
-2. Any single non-hardened child private key derived under that `xpub` (for example, `m/44'/60'/0'/0/1`),
-
-then the attacker can algebraically recover the parent extended private key (`xprv`) and derive every sibling private key under that same parent (`.../0/0`, `.../0/2`, etc.).
-
-### Practical Impact for Ethereum Vanity Wallets
-
-- **All-Hardened (`m/44'/60'/0'/0'/0'`)** eliminates the `xpub + child private key -> parent xprv` vector completely, because every derivation step crosses a hardened boundary.
-- **Standard BIP-44 (`m/44'/60'/0'/0/0`)** is equally secure in practice when you follow standard Ethereum habits (one primary address per vanity seed, never exporting or sharing an `xpub`). Its major advantage is **recovery safety**: decades later, any BIP-39 / BIP-44 wallet will find your address immediately from the seed phrase (+ optional passphrase) without needing special custom-path tooling.
-- **Multi-Account Isolation**: If you derive multiple Ethereum accounts from a single seed, prefer incrementing the hardened account level (`m/44'/60'/0'/0/0`, `m/44'/60'/1'/0/0`, `m/44'/60'/2'/0/0`) rather than non-hardened address indices (`.../0/0`, `.../0/1`).
+- **Use a BIP-39 Passphrase Instead of "Secret Paths":** Do not rely on an obscure `Custom HD Path` as a password. A [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) passphrase (NFKD normalized, mixed through 2,048 rounds of PBKDF2-HMAC-SHA512) provides genuine cryptographic root-seed protection and remains recoverable on standard `m/44'/60'/0'/0/0` hardware wallets.
 
 ---
 
-## Use a BIP-39 Passphrase Instead of "Secret Paths"
+## Regex Engines & Case-Sensitive EIP-55 Hex Matching
 
-Do not rely on an obscure `Custom HD Path` as a password ("security through obscurity"):
-
-- A **BIP-39 passphrase** (sometimes called a "25th word") is mixed directly into `PBKDF2-HMAC-SHA512` (2,048 rounds, UTF-8 NFKD normalized per [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)) to produce a completely different root seed.
-- Passphrases provide true cryptographic protection if your written 12-word or 24-word mnemonic is ever photographed or stolen, and they work seamlessly with standard `m/44'/60'/0'/0/0` in hardware wallets such as Ledger and Trezor.
-- Never forget that **losing your passphrase permanently locks access to the derived wallet**; store it securely and separately from the mnemonic words.
-
----
-
-## Regex Filter Engines & EIP-55 Checksum Matching
-
-Ecclesia Vanity supports multiple regex patterns (matched with ANY or ALL logic) across three engine modes:
+Ecclesia Vanity supports comma-separated multi-pair Prefix/Suffix rules, `contains` rules, optional **Case-sensitive EIP-55 prefix / suffix / contains** (requiring exact EIP-55 uppercase/lowercase letters, multiplying expected difficulty by $2^{\text{alpha\_hex}}$), and multi-regex patterns across three engines:
 
 | Engine Mode | Crate / Backend | Capabilities | Performance |
 | :--- | :--- | :--- | :--- |
@@ -72,19 +89,44 @@ Ecclesia Vanity supports multiple regex patterns (matched with ANY or ALL logic)
 | **PCRE (`\1`)** | `fancy-regex` | Supports backreferences (e.g., `^0x([0-9a-f]{4}).*\1$`), lookahead (`(?=...)`), and lookbehind (`(?<=...)`). | Fast for typical patterns; evaluated on CPU after GPU pre-filtering. |
 | **Oniguruma** | `fancy-regex` (Oniguruma-compatible extensions) | Supports backreferences, lookarounds, possessive quantifiers, and atomic groups (`(?>...)`). | Evaluated on CPU after GPU pre-filtering. |
 
-- **Case-Sensitive EIP-55 Toggle**: By default, regex matching runs on lowercase addresses (`0x...`). Enabling **Case-sensitive EIP-55 checksum regex** evaluates your patterns against the mixed-case [EIP-55](https://eips.ethereum.org/EIPS/eip-55) checksummed address (for example, matching exact uppercase letters like `^0xDEAD.*BEEF$`).
+---
+
+## Cross-Platform Defense-in-Depth Hardening Matrix
+
+Ecclesia Vanity is engineered as a cross-platform Rust + Native Shell (`nsh`) application with platform-native security primitives and clean fallbacks everywhere:
+
+| Defense Layer | Windows | macOS | Linux | Android / iOS |
+| :--- | :--- | :--- | :--- | :--- |
+| **Encrypted Vault at Rest** | Argon2id + AES-256-GCM (`vault.db` + `.evault.json`) | Identical | Identical | Identical |
+| **Forensic SQLite Scrubbing** | `PRAGMA secure_delete = ON` + `wal_checkpoint(TRUNCATE); VACUUM;` on delete/clear/migrate | Identical | Identical | Identical |
+| **File Permissions / Index Exclusion** | `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` (excluded from Windows Search) | Owner-only `0o600` | Owner-only `0o600` | Owner-only `0o600` |
+| **Ephemeral Memory-Only Mode** | Keeps verified matches in RAM only (zero disk writes to `vault.db`) | Identical | Identical | Identical |
+| **RAM & GPU VRAM Zeroization** | `Zeroizing` host buffers + OpenCL VRAM zero-overwrite on session teardown | Identical | Identical | `Zeroizing` host buffers |
+| **Crash / Core-Dump Suppression** | `SetErrorMode` + `WerSetFlags(NOHEAP \| NO_UI)` | `setrlimit(RLIMIT_CORE, 0)` + release `ptrace(PT_DENY_ATTACH)` | `prctl(PR_SET_DUMPABLE, 0)` + `setrlimit(RLIMIT_CORE, 0)` | `prctl`/`setrlimit` (Android), `setrlimit`+`ptrace` (iOS) |
+| **Sensitive Clipboard Exclusion** | `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory=0`, `CanUploadToCloudClipboard=0` | `NSPasteboard` `ConcealedType` + `TransientType` + `AutoGeneratedType` | Auto-clear timer + Sectioned copy (`P1..PN`) | Auto-clear timer + Sectioned copy (`P1..PN`) |
+| **Screen-Capture Privacy Shield** | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` | `NSWindowSharingNone` | Compositor-dependent notice + Auto-Mask on Blur | Platform secure-surface + Auto-Mask on Blur |
+| **Global Keyboard Shortcuts** | `Ctrl+Enter`, `Ctrl+L` (Lock), `Ctrl+,` (Settings), `Esc` | `Cmd+Enter`, `Cmd+L`, `Cmd+,`, `Esc` | `Ctrl+Enter`, `Ctrl+L`, `Ctrl+,`, `Esc` | Touch controls |
 
 ---
 
-## Built-In Desktop Privacy Defenses
+## Independent Offline Verification
 
-Ecclesia Vanity ships with defense-in-depth protections for local key handling:
+Never trust a single binary blindly before sending significant funds to a newly generated address:
 
-1. **OS Privacy Shield (Prevent Screenshots & Capture)**: Enabled by default using `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on Windows 10/11 and `NSWindowSharingNone` on macOS, hiding the window from screenshots, screen recorders, and screen-sharing tools.
-2. **Sectioned Out-of-Order Secret Copying (`P1..PN`)**: Splits 12/24-word mnemonics and 64-hex private keys into `3`, `4`, `5`, or `6` labeled parts (configurable globally and overridable per wallet card). Copying sections out of order (for example `P4 -> P3 -> P1 -> P2`) prevents passive clipboard monitors from capturing the complete secret in a single clipboard event.
-3. **Customizable Auto-Clear Clipboard**: Automatically wipes copied secret parts from the OS clipboard after a user-configurable delay (`1` to `3600` seconds; default `30` seconds), with live countdown and one-click **Clear Clipboard Now**.
-4. **Per-Item & Global Secret Masking + Auto-Mask on Blur**: All seeds and private keys are masked by default (`Eye` icon per card or global toggle) and automatically re-mask whenever the window loses focus.
-5. **Memory Zeroization & Offline Execution**: Secrets implement `Zeroize` on drop, redact in `Debug` logs, and are generated purely locally with zero network telemetry.
+1. **Built-in Offline Wallet Inspector:** Switch to the **Inspector** tab inside Ecclesia Vanity, paste any generated 12/24-word mnemonic (plus optional passphrase and HD path) or 64-hex private key, and click **Verify Offline** to validate the BIP-39 SHA-256 checksum and inspect 5 sequential derived accounts with zero disk writes.
+2. **External Cross-Check with Foundry `cast` (Offline):**
+   - Verify a BIP-39 mnemonic + path + passphrase using [Foundry `cast wallet address`](https://book.getfoundry.sh/reference/cast/cast-wallet-address):
+     ```bash
+     cast wallet address --mnemonic "<12 or 24 words>" --mnemonic-derivation-path "m/44'/60'/0'/0/0" --mnemonic-passphrase "<optional passphrase>"
+     ```
+   - Verify a Mode 2 direct private key:
+     ```bash
+     cast wallet address --private-key 0x<64-hex-private-key>
+     ```
+   - Verify a Mode 3 `CREATE2` address:
+     ```bash
+     cast create2 --deployer 0x<deployer> --salt 0x<64-hex-salt> --init-code-hash 0x<64-hex-init-code-hash>
+     ```
 
 ---
 
@@ -95,3 +137,14 @@ Ecclesia Vanity ships with defense-in-depth protections for local key handling:
 - **BIP-44 (Multi-Account Hierarchy for Deterministic Wallets):** https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
 - **SLIP-0044 (Registered Coin Types for BIP-0044):** https://github.com/satoshilabs/slips/blob/master/slip-0044.md
 - **EIP-55 (Mixed-Case Checksum Address Encoding):** https://eips.ethereum.org/EIPS/eip-55
+- **EIP-1014 (Skinny `CREATE2` Deterministic Deployment):** https://eips.ethereum.org/EIPS/eip-1014
+- **Ethereum Web3 Secret Storage V3 Specification:** https://ethereum.org/developers/docs/data-structures-and-encoding/web3-secret-storage/
+- **Argon2 Memory-Hard Function (RFC 9106):** https://www.rfc-editor.org/rfc/rfc9106.html
+- **HKDF Extract-and-Expand Key Derivation (RFC 5869):** https://www.rfc-editor.org/rfc/rfc5869.html
+- **NIST FIPS 204 (ML-DSA Post-Quantum Digital Signatures):** https://csrc.nist.gov/pubs/fips/204/final
+- **NIST FIPS 205 (SLH-DSA Stateless Hash-Based Signatures):** https://csrc.nist.gov/pubs/fips/205/final
+- **NSA CNSA 2.0 Post-Quantum Algorithm Guidance:** https://media.defense.gov/2022/Sep/07/2003071834/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS_.PDF
+- **1inch 2022 Profanity Vulnerability Post-Mortem:** https://blog.1inch.io/a-vulnerability-disclosed-in-profanity-an-ethereum-vanity-address-tool/
+- **Microsoft Sensitive Clipboard Formats (`Win+V` & Cloud Exclusion):** https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+- **SQLite `PRAGMA secure_delete` Documentation:** https://www.sqlite.org/pragma.html#pragma_secure_delete
+- **Foundry `cast wallet address` Offline Verification:** https://book.getfoundry.sh/reference/cast/cast-wallet-address

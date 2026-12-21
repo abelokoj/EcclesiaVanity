@@ -27,7 +27,14 @@ nsh-engine = { version = "0.10", default-features = false }
 nsh-testing = { version = "0.10", default-features = false }
 
 # Cryptography and hashing
+aes = "0.8"
+aes-gcm = "0.10"
+argon2 = "0.5"
+ctr = "0.9"
+hkdf = "0.12"
 k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "expose-field"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+subtle = "2"
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 sha2 = "0.10"
 hmac = "0.12"
@@ -80,6 +87,15 @@ opt-level = 3
 [profile.release.package.tiny-keccak]
 opt-level = 3
 
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.pbkdf2]
+opt-level = 3
+
 # Keep pure-Rust crypto primitives fast in dev/test builds so gTable generation and unit tests run in milliseconds.
 [profile.dev.package.k256]
 opt-level = 3
@@ -91,4 +107,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.tiny-keccak]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
 opt-level = 3

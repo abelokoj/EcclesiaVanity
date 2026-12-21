@@ -22,6 +22,7 @@ ecclesia-vanity-gpu.workspace = true
 ecclesia-vanity-store.workspace = true
 env_logger.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

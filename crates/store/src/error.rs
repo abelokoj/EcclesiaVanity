@@ -20,4 +20,12 @@ pub enum StoreError {
     /// JSON serialization error.
     #[error("JSON export error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Cryptographic encryption, decryption, KDF, or authentication error.
+    #[error("vault cryptography error: {0}")]
+    Crypto(String),
+
+    /// Attempted to read or write an encrypted vault while locked.
+    #[error("vault is locked; unlock with your vault master password first")]
+    VaultLocked,
 }

@@ -595,6 +595,7 @@ impl DeviceSession {
         Ok(Buffer {
             lib: self.lib,
             handle,
+            size: size.max(1),
         })
     }
 
@@ -604,12 +605,13 @@ impl DeviceSession {
         data: &[u8],
     ) -> Result<Buffer, GpuError> {
         let mut err = CL_SUCCESS;
+        let alloc_len = data.len().max(1);
         // SAFETY: `CL_MEM_COPY_HOST_PTR` copies `data.len()` bytes synchronously before returning.
         let handle = unsafe {
             (self.lib.cl_create_buffer)(
                 self.context,
                 flags | CL_MEM_COPY_HOST_PTR,
-                data.len().max(1),
+                alloc_len,
                 data.as_ptr().cast_mut().cast::<c_void>(),
                 &mut err,
             )
@@ -618,7 +620,36 @@ impl DeviceSession {
         Ok(Buffer {
             lib: self.lib,
             handle,
+            size: alloc_len,
         })
+    }
+
+    /// Overwrites every byte of an OpenCL device buffer in VRAM with zeros before release.
+    pub(crate) fn zeroize_buffer(&self, buf: &Buffer) {
+        static ZEROS: [u8; 65_536] = [0u8; 65_536];
+        let mut offset = 0usize;
+        while offset < buf.size {
+            let chunk = (buf.size - offset).min(ZEROS.len());
+            // SAFETY: Blocking write of static zero bytes within `[offset, offset + chunk) <= buf.size`.
+            let rc = unsafe {
+                (self.lib.cl_enqueue_write_buffer)(
+                    self.queue,
+                    buf.handle,
+                    CL_TRUE,
+                    offset,
+                    chunk,
+                    ZEROS.as_ptr().cast::<c_void>(),
+                    0,
+                    ptr::null(),
+                    ptr::null_mut(),
+                )
+            };
+            if rc != CL_SUCCESS {
+                break;
+            }
+            offset += chunk;
+        }
+        let _ = self.finish();
     }
 
     pub(crate) fn write_buffer(&self, buf: &Buffer, data: &[u8]) -> Result<(), GpuError> {
@@ -790,6 +821,7 @@ impl Drop for Kernel {
 pub(crate) struct Buffer {
     lib: &'static OpenClLib,
     handle: ClMem,
+    size: usize,
 }
 
 impl Drop for Buffer {

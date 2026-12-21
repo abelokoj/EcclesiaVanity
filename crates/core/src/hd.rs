@@ -84,6 +84,23 @@ impl DerivationPath {
     pub fn indices(&self) -> &[ChildIndex] {
         &self.indices
     }
+
+    /// Returns a derived path with the final segment incremented by `offset` (e.g.
+    /// `m/44'/60'/0'/0/0` + `2` -> `m/44'/60'/0'/0/2`), saturating within BIP-32's 31-bit space.
+    #[must_use]
+    pub fn with_last_index_offset(&self, offset: u32) -> Self {
+        let mut indices = self.indices.clone();
+        if let Some(last) = indices.last_mut() {
+            const MAX_IDX: u32 = 0x7FFF_FFFF;
+            *last = match *last {
+                ChildIndex::Normal(n) => ChildIndex::Normal(n.saturating_add(offset).min(MAX_IDX)),
+                ChildIndex::Hardened(n) => {
+                    ChildIndex::Hardened(n.saturating_add(offset).min(MAX_IDX))
+                }
+            };
+        }
+        Self { indices }
+    }
 }
 
 impl Default for DerivationPath {

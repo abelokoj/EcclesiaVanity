@@ -125,6 +125,9 @@ pub struct VanitySpec {
     pub regex_engine: RegexEngine,
     /// When `true`, regex patterns match case-sensitively against the EIP-55 checksummed address.
     pub regex_case_sensitive: bool,
+    /// When `true`, prefix, suffix, and contains hex rules enforce exact EIP-55 mixed casing
+    /// (e.g., `0xDeadBeef` matches uppercase `D`/`B` and lowercase `e`/`a`/`d`/`e`/`e`/`f`).
+    pub case_sensitive_hex: bool,
 }
 
 /// One concrete `(prefix, suffix)` nibble pair suitable for direct GPU evaluation.
@@ -181,6 +184,10 @@ impl DifficultyEstimate {
 struct CompiledPairRule {
     prefixes: Vec<Vec<u8>>,
     suffixes: Vec<Vec<u8>>,
+    /// Exact mixed-case ASCII hex strings (without `0x`) checked against EIP-55 when enabled.
+    eip55_prefixes: Vec<String>,
+    /// Exact mixed-case ASCII hex suffixes checked against EIP-55 when enabled.
+    eip55_suffixes: Vec<String>,
 }
 
 impl CompiledPairRule {
@@ -192,6 +199,23 @@ impl CompiledPairRule {
             return false;
         }
         self.suffixes.is_empty() || self.suffixes.iter().any(|s| matches_suffix(addr, s))
+    }
+
+    #[inline]
+    fn matches_eip55(&self, eip55_body: &str) -> bool {
+        let p_ok = self.eip55_prefixes.is_empty()
+            || self
+                .eip55_prefixes
+                .iter()
+                .any(|p| eip55_body.starts_with(p.as_str()));
+        if !p_ok {
+            return false;
+        }
+        self.eip55_suffixes.is_empty()
+            || self
+                .eip55_suffixes
+                .iter()
+                .any(|s| eip55_body.ends_with(s.as_str()))
     }
 }
 
@@ -221,11 +245,13 @@ struct CompiledRegexEntry {
 pub struct CompiledFilter {
     pair_rules: Vec<CompiledPairRule>,
     contains_ascii: Vec<Vec<u8>>,
+    contains_eip55: Vec<String>,
     contains_nibbles: Vec<Vec<u8>>,
     contains_mode: ContainsMode,
     regexes: Vec<CompiledRegexEntry>,
     regex_mode: ContainsMode,
     regex_case_sensitive: bool,
+    case_sensitive_hex: bool,
     gpu_hints: GpuFilterHints,
     difficulty: DifficultyEstimate,
 }
@@ -247,11 +273,12 @@ impl CompiledFilter {
 
         let mut pair_rules = Vec::with_capacity(raw_rules.len());
         let mut expanded_pairs: Vec<GpuPairHint> = Vec::new();
+        let mut expanded_alpha_counts: Vec<usize> = Vec::new();
         let mut pair_expansion_overflow = false;
 
         for raw in &raw_rules {
-            let prefixes = parse_hex_list("prefix", &raw.prefixes)?;
-            let suffixes = parse_hex_list("suffix", &raw.suffixes)?;
+            let (prefixes, eip55_prefixes) = parse_hex_list_with_case("prefix", &raw.prefixes)?;
+            let (suffixes, eip55_suffixes) = parse_hex_list_with_case("suffix", &raw.suffixes)?;
             if prefixes.is_empty() && suffixes.is_empty() {
                 continue;
             }
@@ -269,18 +296,26 @@ impl CompiledFilter {
             }
 
             // Expand Cartesian pairs for exact difficulty estimation and GPU offloading.
-            let p_iter: Vec<Vec<u8>> = if prefixes.is_empty() {
-                vec![Vec::new()]
+            let p_iter: Vec<(Vec<u8>, usize)> = if prefixes.is_empty() {
+                vec![(Vec::new(), 0)]
             } else {
-                prefixes.clone()
+                prefixes
+                    .iter()
+                    .zip(eip55_prefixes.iter())
+                    .map(|(nibs, raw_s)| (nibs.clone(), count_alpha_hex(raw_s)))
+                    .collect()
             };
-            let s_iter: Vec<Vec<u8>> = if suffixes.is_empty() {
-                vec![Vec::new()]
+            let s_iter: Vec<(Vec<u8>, usize)> = if suffixes.is_empty() {
+                vec![(Vec::new(), 0)]
             } else {
-                suffixes.clone()
+                suffixes
+                    .iter()
+                    .zip(eip55_suffixes.iter())
+                    .map(|(nibs, raw_s)| (nibs.clone(), count_alpha_hex(raw_s)))
+                    .collect()
             };
-            for p in &p_iter {
-                for s in &s_iter {
+            for (p, p_alpha) in &p_iter {
+                for (s, s_alpha) in &s_iter {
                     let candidate = GpuPairHint {
                         prefix: p.clone(),
                         suffix: s.clone(),
@@ -288,6 +323,7 @@ impl CompiledFilter {
                     if !expanded_pairs.contains(&candidate) {
                         if expanded_pairs.len() < 1024 {
                             expanded_pairs.push(candidate);
+                            expanded_alpha_counts.push(p_alpha + s_alpha);
                         } else {
                             pair_expansion_overflow = true;
                         }
@@ -295,11 +331,17 @@ impl CompiledFilter {
                 }
             }
 
-            pair_rules.push(CompiledPairRule { prefixes, suffixes });
+            pair_rules.push(CompiledPairRule {
+                prefixes,
+                suffixes,
+                eip55_prefixes,
+                eip55_suffixes,
+            });
         }
 
         // 2. Compile `contains` substrings.
         let mut contains_ascii = Vec::new();
+        let mut contains_eip55 = Vec::new();
         let mut contains_nibbles = Vec::new();
         for item in &spec.contains {
             for part in item.split([',', ';']) {
@@ -307,14 +349,22 @@ impl CompiledFilter {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let nibbles = parse_hex_nibbles("contains", trimmed)?;
+                let (nibbles, stripped_case) = parse_hex_nibbles_with_case("contains", trimmed)?;
                 if nibbles.is_empty() {
                     continue;
                 }
-                if !contains_nibbles.contains(&nibbles) {
+                if spec.case_sensitive_hex {
+                    if !contains_eip55.contains(&stripped_case) {
+                        let ascii: Vec<u8> = nibbles.iter().map(|&n| nibble_to_ascii(n)).collect();
+                        contains_nibbles.push(nibbles);
+                        contains_ascii.push(ascii);
+                        contains_eip55.push(stripped_case);
+                    }
+                } else if !contains_nibbles.contains(&nibbles) {
                     let ascii: Vec<u8> = nibbles.iter().map(|&n| nibble_to_ascii(n)).collect();
                     contains_nibbles.push(nibbles);
                     contains_ascii.push(ascii);
+                    contains_eip55.push(stripped_case);
                 }
             }
         }
@@ -367,7 +417,10 @@ impl CompiledFilter {
             (Vec::new(), Vec::new())
         };
 
-        let exact = pairs_exact && regexes.is_empty() && contains_nibbles.len() <= 8;
+        let exact = pairs_exact
+            && regexes.is_empty()
+            && contains_nibbles.len() <= 8
+            && !spec.case_sensitive_hex;
         let gpu_hints = GpuFilterHints {
             prefix: legacy_prefix,
             suffix: legacy_suffix,
@@ -377,10 +430,15 @@ impl CompiledFilter {
             exact,
         };
 
+        let contains_alpha: Vec<usize> =
+            contains_eip55.iter().map(|s| count_alpha_hex(s)).collect();
         let difficulty = compute_difficulty(
             &expanded_pairs,
+            &expanded_alpha_counts,
             &contains_nibbles,
+            &contains_alpha,
             spec.contains_mode,
+            spec.case_sensitive_hex,
             !regexes.is_empty(),
             pair_expansion_overflow,
         );
@@ -388,11 +446,13 @@ impl CompiledFilter {
         Ok(Self {
             pair_rules,
             contains_ascii,
+            contains_eip55,
             contains_nibbles,
             contains_mode: spec.contains_mode,
             regexes,
             regex_mode: spec.regex_mode,
             regex_case_sensitive: spec.regex_case_sensitive,
+            case_sensitive_hex: spec.case_sensitive_hex,
             gpu_hints,
             difficulty,
         })
@@ -423,8 +483,48 @@ impl CompiledFilter {
         if !self.pair_rules.is_empty() && !self.pair_rules.iter().any(|rule| rule.matches(addr)) {
             return false;
         }
-        if self.contains_ascii.is_empty() && self.regexes.is_empty() {
+        if !self.case_sensitive_hex && self.contains_ascii.is_empty() && self.regexes.is_empty() {
             return true;
+        }
+
+        let need_eip55 =
+            self.case_sensitive_hex || (!self.regexes.is_empty() && self.regex_case_sensitive);
+        let eip55_owned = if need_eip55 {
+            Some(format_eip55_address(addr))
+        } else {
+            None
+        };
+
+        if self.case_sensitive_hex
+            && let Some(ref eip55) = eip55_owned
+        {
+            let eip55_body = eip55.strip_prefix("0x").unwrap_or(eip55.as_str());
+            if !self.pair_rules.is_empty()
+                && !self
+                    .pair_rules
+                    .iter()
+                    .any(|rule| rule.matches_eip55(eip55_body))
+            {
+                return false;
+            }
+            if !self.contains_eip55.is_empty() {
+                let matched = match self.contains_mode {
+                    ContainsMode::Any => self
+                        .contains_eip55
+                        .iter()
+                        .any(|needle| eip55_body.contains(needle.as_str())),
+                    ContainsMode::All => self
+                        .contains_eip55
+                        .iter()
+                        .all(|needle| eip55_body.contains(needle.as_str())),
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            if self.regexes.is_empty() {
+                return true;
+            }
         }
 
         let mut hex_buf = [0u8; 42];
@@ -433,7 +533,7 @@ impl CompiledFilter {
         encode_addr_hex(addr, &mut hex_buf[2..42]);
         let body = &hex_buf[2..42];
 
-        if !self.contains_ascii.is_empty() {
+        if !self.case_sensitive_hex && !self.contains_ascii.is_empty() {
             let matched = match self.contains_mode {
                 ContainsMode::Any => self
                     .contains_ascii
@@ -450,16 +550,13 @@ impl CompiledFilter {
         }
 
         if !self.regexes.is_empty() {
-            let eip55_owned = if self.regex_case_sensitive {
-                Some(format_eip55_address(addr))
-            } else {
-                None
-            };
             let lower_full = std::str::from_utf8(&hex_buf).unwrap_or("");
             let lower_body = std::str::from_utf8(body).unwrap_or("");
 
             let check_one = |entry: &CompiledRegexEntry| -> bool {
-                let target = if let Some(ref eip55) = eip55_owned {
+                let target = if self.regex_case_sensitive
+                    && let Some(ref eip55) = eip55_owned
+                {
                     if entry.expects_0x {
                         eip55.as_str()
                     } else {
@@ -682,21 +779,48 @@ fn longest_common_suffix(pairs: &[GpuPairHint]) -> Vec<u8> {
     first.suffix[first.suffix.len() - len..].to_vec()
 }
 
-fn parse_hex_list(field: &'static str, items: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
-    let mut out = Vec::new();
-    for item in items {
+fn count_alpha_hex(s: &str) -> usize {
+    s.bytes()
+        .filter(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
+        .count()
+}
+
+fn parse_hex_list_with_case(
+    field: &'static str,
+    raw_items: &[String],
+) -> Result<(Vec<Vec<u8>>, Vec<String>), CoreError> {
+    let mut nibbles_out = Vec::new();
+    let mut case_out = Vec::new();
+    for item in raw_items {
         for part in item.split([',', ';']) {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let nibbles = parse_hex_nibbles(field, trimmed)?;
-            if !nibbles.is_empty() && !out.contains(&nibbles) {
-                out.push(nibbles);
+            let (nibbles, cased) = parse_hex_nibbles_with_case(field, trimmed)?;
+            if !nibbles.is_empty() && !case_out.contains(&cased) {
+                nibbles_out.push(nibbles);
+                case_out.push(cased);
             }
         }
     }
-    Ok(out)
+    Ok((nibbles_out, case_out))
+}
+
+fn parse_hex_nibbles_with_case(
+    field: &'static str,
+    raw: &str,
+) -> Result<(Vec<u8>, String), CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), String::new()));
+    }
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let nibbles = parse_hex_nibbles(field, raw)?;
+    Ok((nibbles, stripped.to_owned()))
 }
 
 /// Parses an optional-`0x` hex string into nibbles `0..16`, validating length `<= 40`.
@@ -869,10 +993,14 @@ fn ascii_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_difficulty(
     pairs: &[GpuPairHint],
+    pair_alpha_counts: &[usize],
     contains: &[Vec<u8>],
+    contains_alpha: &[usize],
     contains_mode: ContainsMode,
+    case_sensitive_hex: bool,
     has_regex: bool,
     pair_overflow: bool,
 ) -> DifficultyEstimate {
@@ -881,10 +1009,15 @@ fn compute_difficulty(
     } else {
         let mut min_fixed = usize::MAX;
         let mut prob_sum = 0.0_f64;
-        for pair in pairs {
+        for (idx, pair) in pairs.iter().enumerate() {
             let nibs = pair.prefix.len() + pair.suffix.len();
             min_fixed = min_fixed.min(nibs);
-            prob_sum += 16.0_f64.powi(-(nibs as i32));
+            let case_bits = if case_sensitive_hex {
+                pair_alpha_counts.get(idx).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            prob_sum += 16.0_f64.powi(-(nibs as i32)) * 2.0_f64.powi(-(case_bits as i32));
         }
         let prob = prob_sum.clamp(1e-48, 1.0);
         (
@@ -899,30 +1032,33 @@ fn compute_difficulty(
 
     let free_len = 40usize.saturating_sub(fixed_nibbles);
     if !contains.is_empty() && free_len > 0 {
-        let single_prob = |pat_len: usize| -> f64 {
+        let single_prob = |pat_len: usize, alpha_cnt: usize| -> f64 {
             if pat_len == 0 {
                 return 1.0;
             }
+            let case_bits = if case_sensitive_hex { alpha_cnt } else { 0 };
+            let p_at_pos = 16.0_f64.powi(-(pat_len as i32)) * 2.0_f64.powi(-(case_bits as i32));
             if pat_len > free_len {
-                return 16.0_f64.powi(-(pat_len as i32));
+                return p_at_pos;
             }
             let positions = (free_len - pat_len + 1) as f64;
-            let p_at_pos = 16.0_f64.powi(-(pat_len as i32));
             (1.0 - (1.0 - p_at_pos).powf(positions)).clamp(p_at_pos, 1.0)
         };
 
         let contains_prob = match contains_mode {
             ContainsMode::Any => {
                 let mut miss = 1.0_f64;
-                for pat in contains {
-                    miss *= 1.0 - single_prob(pat.len());
+                for (i, pat) in contains.iter().enumerate() {
+                    let a = contains_alpha.get(i).copied().unwrap_or(0);
+                    miss *= 1.0 - single_prob(pat.len(), a);
                 }
                 (1.0 - miss).max(1e-30)
             }
             ContainsMode::All => {
                 let mut hit = 1.0_f64;
-                for pat in contains {
-                    hit *= single_prob(pat.len());
+                for (i, pat) in contains.iter().enumerate() {
+                    let a = contains_alpha.get(i).copied().unwrap_or(0);
+                    hit *= single_prob(pat.len(), a);
                 }
                 hit.max(1e-30)
             }
@@ -1124,5 +1260,55 @@ mod tests {
             ..Default::default()
         });
         assert!(too_long.is_err());
+    }
+
+    #[test]
+    fn case_sensitive_eip55_prefix_suffix_and_contains_scale_difficulty_and_match_exact_case() {
+        // EIP-55 checksum for 0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed is
+        // 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+        let exact = CompiledFilter::compile(&VanitySpec {
+            prefix: "0x5aAeb".to_owned(),
+            suffix: "BeAed".to_owned(),
+            contains: vec!["3F3E".to_owned()],
+            case_sensitive_hex: true,
+            ..Default::default()
+        })
+        .expect("valid eip55 hex filter");
+        assert!(!exact.gpu_hints().exact);
+        assert!(exact.matches_hex_str("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"));
+
+        let wrong_prefix_case = CompiledFilter::compile(&VanitySpec {
+            prefix: "0x5AAEB".to_owned(),
+            suffix: "BeAed".to_owned(),
+            case_sensitive_hex: true,
+            ..Default::default()
+        })
+        .expect("wrong prefix case");
+        assert!(!wrong_prefix_case.matches_hex_str("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"));
+
+        let wrong_contains_case = CompiledFilter::compile(&VanitySpec {
+            contains: vec!["3f3e".to_owned()],
+            case_sensitive_hex: true,
+            ..Default::default()
+        })
+        .expect("wrong contains case");
+        assert!(!wrong_contains_case.matches_hex_str("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"));
+
+        // Difficulty check: "DeAd" has 4 nibbles (16^4 = 65536) and 4 alpha hex chars (2^4 = 16)
+        // -> 65536 * 16 = 1,048,576 expected attempts.
+        let diff_ci = CompiledFilter::compile(&VanitySpec {
+            prefix: "0xDeAd".to_owned(),
+            case_sensitive_hex: false,
+            ..Default::default()
+        })
+        .expect("ci filter");
+        let diff_cs = CompiledFilter::compile(&VanitySpec {
+            prefix: "0xDeAd".to_owned(),
+            case_sensitive_hex: true,
+            ..Default::default()
+        })
+        .expect("cs filter");
+        assert!((diff_ci.difficulty().expected_attempts - 65_536.0).abs() < 1.0);
+        assert!((diff_cs.difficulty().expected_attempts - 1_048_576.0).abs() < 1.0);
     }
 }

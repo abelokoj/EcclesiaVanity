@@ -19,13 +19,16 @@ use crate::{
         format_secret_preview,
     },
     hd_presets::{CUSTOM_HD_PRESET_ID, HD_PATH_PRESETS, find_preset},
-    privacy_shield,
+    os_hardening, privacy_shield,
     secret_split::{ALLOWED_SPLIT_PARTS, split_parts_short_label, split_secret},
     settings::{
         DEFAULT_SIDEBAR_WIDTH, MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH,
         MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
     },
-    state::{AppController, GpuTargetChoice, ResultsTab, ScrollSlot, SettingsTab},
+    state::{
+        AppController, GpuTargetChoice, ResultsTab, RunStorageMode, ScrollSlot, SettingsTab,
+        WalletModeKind,
+    },
 };
 
 use super::{
@@ -660,21 +663,30 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
                     },
                 ))
                 .child(
-                    view().w(px(276.0)).child(
+                    view().w(px(364.0)).child(
                         segmented()
                             .options(move || {
                                 vec![
                                     Segment::new("Live Matches")
                                         .count(c_count.live_match_count() as u32),
                                     Segment::new("SQLite Vault").count(vault_total.get() as u32),
+                                    Segment::new("Inspector"),
                                 ]
                             })
-                            .selected(move || u32::from(tab.get() == ResultsTab::Vault))
-                            .on_change(move |&idx: &u32| {
-                                if idx == 1 {
+                            .selected(move || match tab.get() {
+                                ResultsTab::LiveMatches => 0u32,
+                                ResultsTab::Vault => 1u32,
+                                ResultsTab::Inspector => 2u32,
+                            })
+                            .on_change(move |&idx: &u32| match idx {
+                                1 => {
                                     tab.set(ResultsTab::Vault);
                                     c_tab.refresh_vault();
-                                } else {
+                                }
+                                2 => {
+                                    tab.set(ResultsTab::Inspector);
+                                }
+                                _ => {
                                     tab.set(ResultsTab::LiveMatches);
                                 }
                             }),
@@ -1234,10 +1246,11 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
 
 fn mode_card(ctrl: AppController) -> impl IntoElement {
     let running = ctrl.running;
-    let mode_sig = ctrl.mode_is_mnemonic;
+    let wmode_sig = ctrl.wallet_mode;
     let bits_sig = ctrl.bits_256;
     let hd_preset = ctrl.hd_preset;
     let hd_path = ctrl.hd_path;
+    let c_mode = ctrl.clone();
     let c_hd_sel = ctrl.clone();
     let c_pick = ctrl.clone();
     let c_clear = ctrl.clone();
@@ -1259,19 +1272,51 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
     Card::new()
         .icon(IconName::Key)
         .title("1. Wallet Mode & Derivation")
-        .subtitle("BIP-39 seed phrases or direct secp256k1 keys")
+        .subtitle("BIP-39 seeds, direct secp256k1 keys, or PQ-upgradable CREATE2 salts")
         .child(
             segmented()
                 .options(vec![
                     Segment::new("BIP-39 Mnemonic"),
-                    Segment::new("Private Key Only"),
+                    Segment::new("Private Key"),
+                    Segment::new("CREATE2 Salt"),
                 ])
-                .selected(move || u32::from(!mode_sig.get()))
+                .selected(move || u32::from(wmode_sig.get().to_u8()))
                 .disabled(move || running.get())
-                .on_change(move |&idx: &u32| mode_sig.set(idx == 0)),
+                .on_change(move |&idx: &u32| {
+                    c_mode.set_wallet_mode(WalletModeKind::from_u8(idx as u8));
+                }),
         )
         .child(when(
-            move || mode_sig.get(),
+            move || wmode_sig.get() == WalletModeKind::Create2,
+            {
+                let dep_sig = ctrl.create2_deployer;
+                let init_sig = ctrl.create2_init_code_hash;
+                move || {
+                    view()
+                        .flex_col()
+                        .gap_2()
+                        .child(field_label("Deployer / Factory Address (20-byte hex)"))
+                        .child(styled_input(
+                            dep_sig,
+                            "0x4e59b44847b379578588920ca78fbf26c0b4956c",
+                            running,
+                        ))
+                        .child(field_label("Contract Init Code Hash (keccak256, 32-byte hex)"))
+                        .child(styled_input(
+                            init_sig,
+                            "0x0000... (64 hex chars)",
+                            running,
+                        ))
+                        .child(
+                            text("EIP-1014 deterministic salt grinding: smart accounts keep this vanity address even after upgrading signers to post-quantum NIST ML-DSA / SLH-DSA.")
+                                .text_size(px(10.8))
+                                .text_color(colors::faint()),
+                        )
+                }
+            },
+        ))
+        .child(when(
+            move || wmode_sig.get() == WalletModeKind::Mnemonic,
             move || {
                 let c_hd = c_hd_sel.clone();
                 let c_pick_inner = c_pick.clone();
@@ -1494,11 +1539,12 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
     let running = ctrl.running;
     let pair_rows = ctrl.pair_rows;
     let strict = ctrl.strict_contains;
+    let case_hex = ctrl.case_sensitive_hex;
     let regex_rows = ctrl.regex_rows;
     let regex_all = ctrl.regex_all;
     let regex_engine = ctrl.regex_engine;
     let regex_cs = ctrl.regex_case_sensitive;
-    let dry_run = ctrl.dry_run;
+    let storage_mode = ctrl.run_storage_mode;
 
     let c_add_pair = ctrl.clone();
     let c_edit_pair = ctrl.clone();
@@ -1507,6 +1553,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
     let c_edit_regex = ctrl.clone();
     let c_rm_regex = ctrl.clone();
     let c_engine = ctrl.clone();
+    let c_storage = ctrl.clone();
     let c_diff = ctrl.clone();
     let c_diff_tone = ctrl.clone();
 
@@ -1658,6 +1705,33 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 ),
         )
         .child(
+            Row::new(false)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text("Case-sensitive EIP-55 prefix / suffix / contains")
+                                .text_size(px(12.0))
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text("Matches exact mixed-case EIP-55 checksum letters (2^alpha harder)")
+                                .text_size(px(10.5))
+                                .text_color(colors::faint()),
+                        ),
+                )
+                .child(
+                    toggle()
+                        .value(move || case_hex.get())
+                        .disabled(move || running.get())
+                        .label(Some(SharedString::from("Case-sensitive EIP-55 hex")))
+                        .on_change(move |&v: &bool| case_hex.set(v)),
+                ),
+        )
+        .child(
             view()
                 .pt(px(6.0))
                 .border_t_1()
@@ -1792,38 +1866,59 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
         )
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap_2()
                 .child(
                     view()
-                        .w(px(116.0))
-                        .flex_col()
-                        .gap_1()
-                        .child(field_label("Match Limit (0=inf)"))
-                        .child(styled_input(ctrl.limit_text, "5", running)),
-                )
-                .child(
-                    view()
-                        .flex_1()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .pt(px(16.0))
-                        .gap_2()
+                        .gap_3()
                         .child(
-                            text("Dry-run benchmark")
-                                .text_size(px(12.5))
-                                .text_color(colors::text()),
+                            view()
+                                .w(px(126.0))
+                                .flex_col()
+                                .gap_1()
+                                .child(field_label("Match Limit (0=inf)"))
+                                .child(styled_input(ctrl.limit_text, "5", running)),
                         )
                         .child(
-                            toggle()
-                                .value(move || dry_run.get())
-                                .disabled(move || running.get())
-                                .label(Some(SharedString::from("Dry-run benchmark")))
-                                .on_change(move |&v: &bool| dry_run.set(v)),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap_1()
+                                .child(field_label("Run Storage Policy"))
+                                .child(
+                                    segmented()
+                                        .options(vec![
+                                            Segment::new("Vault"),
+                                            Segment::new("Memory-Only"),
+                                            Segment::new("Dry-Run"),
+                                        ])
+                                        .selected(move || u32::from(storage_mode.get().to_u8()))
+                                        .disabled(move || running.get())
+                                        .on_change(move |&idx: &u32| {
+                                            c_storage.set_run_storage_mode(
+                                                RunStorageMode::from_u8(idx as u8),
+                                            );
+                                        }),
+                                ),
                         ),
+                )
+                .child(
+                    text(move || match storage_mode.get() {
+                        RunStorageMode::SaveToVault => {
+                            "Vault: persists verified matches to local SQLite WAL (AES-256-GCM if encrypted)."
+                        }
+                        RunStorageMode::MemoryOnly => {
+                            "Memory-Only: displays verified matches in RAM without writing a single byte to disk."
+                        }
+                        RunStorageMode::DryRun => {
+                            "Dry-Run: pure throughput benchmark without retaining or saving matches."
+                        }
+                    })
+                    .text_size(px(10.6))
+                    .text_color(colors::faint()),
                 ),
         )
         .child(
@@ -2079,7 +2174,9 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
     let use_gpu = ctrl.use_gpu;
     let devices = ctrl.gpu_devices;
     let target = ctrl.gpu_target;
+    let duty_sig = ctrl.gpu_duty_percent;
     let c_refresh = ctrl.clone();
+    let c_duty = ctrl.clone();
 
     Card::new()
         .icon(IconName::Cpu)
@@ -2164,6 +2261,37 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                                 .child(text(summary).text_size(px(11.5)).text_color(colors::text()))
                         },
                     ))
+                    .child(field_label("GPU Thermal Duty Limit (Laptop Cooling)"))
+                    .child(
+                        segmented()
+                            .options(vec![
+                                Segment::new("100% Full"),
+                                Segment::new("75% Cool"),
+                                Segment::new("50% Quiet"),
+                            ])
+                            .selected(move || match duty_sig.get() {
+                                0..=62 => 2u32,
+                                63..=87 => 1u32,
+                                _ => 0u32,
+                            })
+                            .disabled(move || running.get())
+                            .on_change({
+                                let c_duty_inner = c_duty.clone();
+                                move |&idx: &u32| {
+                                    let pct = match idx {
+                                        1 => 75u8,
+                                        2 => 50u8,
+                                        _ => 100u8,
+                                    };
+                                    c_duty_inner.set_gpu_duty_percent(pct);
+                                }
+                            }),
+                    )
+                    .child(
+                        text("Inserts responsive cool-down pauses between OpenCL batches while keeping Force-Stop instant.")
+                            .text_size(px(10.6))
+                            .text_color(colors::faint()),
+                    )
                     .child(field_label("GPU Batch Override (blank = auto)"))
                     .child(styled_input(ctrl.gpu_batch_text, "Auto", running))
             },
@@ -2189,6 +2317,11 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
     let clip_countdown = ctrl.clipboard_countdown;
     let auto_mask = ctrl.auto_mask_on_blur;
     let split_parts = ctrl.split_copy_parts;
+    let vault_enc = ctrl.vault_encrypted;
+    let vault_unl = ctrl.vault_unlocked;
+    let vault_pw = ctrl.vault_pass_input;
+    let vault_pw2 = ctrl.vault_pass_confirm;
+    let extra_ent = ctrl.extra_entropy_text;
 
     let c_shield = ctrl.clone();
     let c_clip_toggle = ctrl.clone();
@@ -2197,6 +2330,10 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
     let c_clip_now = ctrl.clone();
     let c_mask_toggle = ctrl.clone();
     let c_split = ctrl.clone();
+    let c_enc = ctrl.clone();
+    let c_unl = ctrl.clone();
+    let c_lock_v = ctrl.clone();
+    let c_clr_ent = ctrl;
 
     Card::new()
         .icon(IconName::Shield)
@@ -2473,6 +2610,228 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                     .variant(ButtonVariant::Secondary)
             },
         ))
+        .child(
+            // Encrypted Vault at Rest (Argon2id 64 MiB + AES-256-GCM, ~128-bit PQ security)
+            view()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    text("Encrypted Vault at Rest (Argon2id + AES-256-GCM)")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    text("Post-quantum-aligned 256-bit AEAD encryption for SQLite secrets + WAL scrub")
+                                        .text_size(px(10.8))
+                                        .text_color(colors::muted()),
+                                ),
+                        )
+                        .child(
+                            Badge::new(move || {
+                                if !vault_enc.get() {
+                                    "Plaintext"
+                                } else if vault_unl.get() {
+                                    "Unlocked"
+                                } else {
+                                    "Locked"
+                                }
+                            })
+                            .tone(move || {
+                                if !vault_enc.get() {
+                                    Tone::Neutral
+                                } else if vault_unl.get() {
+                                    Tone::Up
+                                } else {
+                                    Tone::Warn
+                                }
+                            }),
+                        ),
+                )
+                .child(when(
+                    move || !vault_enc.get(),
+                    move || {
+                        let c_enable = c_enc.clone();
+                        view()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                input()
+                                    .value(move || vault_pw.get())
+                                    .on_change(move |v: &str| vault_pw.set(v.to_owned()))
+                                    .masked(true)
+                                    .auto_correct(false)
+                                    .placeholder("New vault master password (>= 8 chars)")
+                                    .label("New vault master password")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .border_1()
+                                    .border_color(colors::border())
+                                    .rounded(px(radius::CONTROL))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(colors::surface())
+                                    .text_size(px(12.5))
+                                    .text_color(colors::text()),
+                            )
+                            .child(
+                                input()
+                                    .value(move || vault_pw2.get())
+                                    .on_change(move |v: &str| vault_pw2.set(v.to_owned()))
+                                    .masked(true)
+                                    .auto_correct(false)
+                                    .placeholder("Confirm vault master password")
+                                    .label("Confirm vault master password")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .border_1()
+                                    .border_color(colors::border())
+                                    .rounded(px(radius::CONTROL))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(colors::surface())
+                                    .text_size(px(12.5))
+                                    .text_color(colors::text()),
+                            )
+                            .child(
+                                Button::new("Encrypt Vault (AES-256-GCM)", move || {
+                                    c_enable.enable_vault_encryption();
+                                })
+                                .compact()
+                                .icon(IconName::Lock)
+                                .variant(ButtonVariant::Accent),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || vault_enc.get() && !vault_unl.get(),
+                    move || {
+                        let c_u = c_unl.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(
+                                    input()
+                                        .value(move || vault_pw.get())
+                                        .on_change(move |v: &str| vault_pw.set(v.to_owned()))
+                                        .masked(true)
+                                        .auto_correct(false)
+                                        .placeholder("Enter vault master password")
+                                        .label("Unlock vault password")
+                                        .h(px(34.0))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(12.5))
+                                        .text_color(colors::text()),
+                                ),
+                            )
+                            .child(
+                                Button::new("Unlock Vault", move || c_u.unlock_vault())
+                                    .compact()
+                                    .icon(IconName::Key)
+                                    .variant(ButtonVariant::Accent),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || vault_enc.get() && vault_unl.get(),
+                    move || {
+                        let c_l = c_lock_v.clone();
+                        Button::new("Lock Vault Now", move || c_l.lock_vault())
+                            .compact()
+                            .icon(IconName::Lock)
+                            .variant(ButtonVariant::Secondary)
+                    },
+                )),
+        )
+        .child(
+            // Extra User Entropy Mixing via HKDF-SHA512 (RAM-only, never persisted)
+            view()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(field_label("Extra User Entropy (HKDF-SHA512, RAM-Only)"))
+                        .child(when(
+                            move || !extra_ent.get().is_empty(),
+                            move || {
+                                let c = c_clr_ent.clone();
+                                Button::new("Clear", move || c.clear_extra_entropy())
+                                    .compact()
+                                    .variant(ButtonVariant::Ghost)
+                            },
+                        )),
+                )
+                .child(
+                    input()
+                        .value(move || extra_ent.get())
+                        .on_change(move |v: &str| extra_ent.set(v.to_owned()))
+                        .masked(true)
+                        .auto_correct(false)
+                        .placeholder("Optional dice rolls, hex, or hardware noise...")
+                        .label("Extra user entropy")
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .border_1()
+                        .border_color(colors::border())
+                        .rounded(px(radius::CONTROL))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(colors::surface())
+                        .text_size(px(12.5))
+                        .text_color(colors::text()),
+                )
+                .child(
+                    text("Mixed with OS CSPRNG via HKDF-SHA512 (never weakens OS RNG, never saved to disk, wiped on Lock).")
+                        .text_size(px(10.6))
+                        .text_color(colors::faint()),
+                ),
+        )
+        .child(
+            // Cross-Platform OS Hardening Active Summary
+            view()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap(px(4.0))
+                .child(field_label("Active OS & Forensic Hardening"))
+                .child(
+                    text(os_hardening::clipboard_hardening_note())
+                        .text_size(px(10.8))
+                        .text_color(colors::muted()),
+                )
+                .child(
+                    text(os_hardening::memory_hardening_note())
+                        .text_size(px(10.8))
+                        .text_color(colors::muted()),
+                ),
+        )
 }
 
 fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
@@ -3621,6 +3980,11 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let vault_total = ctrl.vault_total;
     let vault_rows = ctrl.vault_rows;
     let vault_search = ctrl.vault_search;
+    let vault_enc = ctrl.vault_encrypted;
+    let vault_unl = ctrl.vault_unlocked;
+    let vault_pw = ctrl.vault_pass_input;
+    let export_pw = ctrl.export_pass_input;
+    let confirm_clear = ctrl.confirm_clear_vault;
     let status = ctrl.status_message;
     let error = ctrl.error_message;
     let clip_countdown = ctrl.clipboard_countdown;
@@ -3630,26 +3994,41 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let c_reveal = ctrl.clone();
     let c_csv = ctrl.clone();
     let c_json = ctrl.clone();
+    let c_backup = ctrl.clone();
     let c_clear = ctrl.clone();
+    let c_shred_req = ctrl.clone();
+    let c_shred_ok = ctrl.clone();
+    let c_shred_cancel = ctrl.clone();
+    let c_unlock_inline = ctrl.clone();
     let c_banner = ctrl.clone();
     let c_live_row = ctrl.clone();
     let c_vault_row = ctrl.clone();
+    let c_inspector = ctrl.clone();
 
     let left_toolbar = if show_tabs {
-        view().w(px(300.0)).child(
+        view().w(px(372.0)).child(
             segmented()
                 .options(move || {
                     vec![
                         Segment::new("Live Matches").count(c_count.live_match_count() as u32),
                         Segment::new("SQLite Vault").count(vault_total.get() as u32),
+                        Segment::new("Inspector"),
                     ]
                 })
-                .selected(move || u32::from(tab.get() == ResultsTab::Vault))
-                .on_change(move |&idx: &u32| {
-                    if idx == 1 {
+                .selected(move || match tab.get() {
+                    ResultsTab::LiveMatches => 0u32,
+                    ResultsTab::Vault => 1u32,
+                    ResultsTab::Inspector => 2u32,
+                })
+                .on_change(move |&idx: &u32| match idx {
+                    1 => {
                         tab.set(ResultsTab::Vault);
                         c_tab.refresh_vault();
-                    } else {
+                    }
+                    2 => {
+                        tab.set(ResultsTab::Inspector);
+                    }
+                    _ => {
                         tab.set(ResultsTab::LiveMatches);
                     }
                 }),
@@ -3659,6 +4038,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
             text(move || match tab.get() {
                 ResultsTab::LiveMatches => "Live Matches",
                 ResultsTab::Vault => "SQLite Vault",
+                ResultsTab::Inspector => "Offline Inspector",
             })
             .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -3717,6 +4097,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                     }),
                                 )
                                 .child(
+                                    Button::new("Encrypted Backup", move || {
+                                        c_backup.export_encrypted_backup();
+                                    })
+                                    .compact()
+                                    .icon(IconName::Lock)
+                                    .variant(ButtonVariant::Secondary),
+                                )
+                                .child(
                                     Button::new("Export CSV", move || c_csv.export_vault(false))
                                         .compact()
                                         .icon(IconName::Download),
@@ -3734,6 +4122,43 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                             .compact()
                                             .icon(IconName::Trash)
                                             .variant(ButtonVariant::Ghost)
+                                    },
+                                ))
+                                .child(when(
+                                    move || tab.get() == ResultsTab::Vault && !confirm_clear.get(),
+                                    move || {
+                                        let c = c_shred_req.clone();
+                                        Button::new("Clear Vault", move || c.request_clear_vault())
+                                            .compact()
+                                            .icon(IconName::Trash)
+                                            .variant(ButtonVariant::Ghost)
+                                            .disabled(move || vault_total.get() == 0)
+                                    },
+                                ))
+                                .child(when(
+                                    move || tab.get() == ResultsTab::Vault && confirm_clear.get(),
+                                    move || {
+                                        let c_ok = c_shred_ok.clone();
+                                        let c_no = c_shred_cancel.clone();
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                Button::new("Confirm Shred Vault", move || {
+                                                    c_ok.confirm_clear_vault_now();
+                                                })
+                                                .compact()
+                                                .icon(IconName::Trash)
+                                                .variant(ButtonVariant::Danger),
+                                            )
+                                            .child(
+                                                Button::new("Cancel", move || {
+                                                    c_no.cancel_clear_vault();
+                                                })
+                                                .compact()
+                                                .variant(ButtonVariant::Ghost),
+                                            )
                                     },
                                 )),
                         ),
@@ -3785,7 +4210,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                 )),
         )
         .child(when(
-            move || tab.get() == ResultsTab::Vault,
+            move || tab.get() == ResultsTab::Vault || tab.get() == ResultsTab::LiveMatches,
             {
                 let c_vault_q = ctrl.clone();
                 move || {
@@ -3795,23 +4220,62 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                         .py_2()
                         .border_b_1()
                         .border_b_color(colors::line())
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || tab.get() == ResultsTab::Vault,
+                            move || {
+                                let c_inner = c.clone();
+                                view().flex_1().min_w(px(220.0)).child(
+                                    input()
+                                        .value(move || vault_search.get())
+                                        .on_change(move |v: &str| {
+                                            vault_search.set(v.to_owned());
+                                            c_inner.refresh_vault();
+                                        })
+                                        .placeholder(
+                                            "Filter vault by address, passphrase, or HD path...",
+                                        )
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(12.5))
+                                        .text_color(colors::text()),
+                                )
+                            },
+                        ))
                         .child(
-                            input()
-                                .value(move || vault_search.get())
-                                .on_change(move |v: &str| {
-                                    vault_search.set(v.to_owned());
-                                    c.refresh_vault();
-                                })
-                                .placeholder("Filter vault by address, passphrase, or HD path...")
-                                .h(px(36.0))
-                                .px(px(12.0))
-                                .border_1()
-                                .border_color(colors::border())
-                                .rounded(px(radius::CONTROL))
-                                .border_curve(BorderCurve::Continuous)
-                                .bg(colors::surface())
-                                .text_size(px(13.0))
-                                .text_color(colors::text()),
+                            view()
+                                .w(px(260.0))
+                                .tooltip(styled_tooltip(
+                                    "Encrypted Export Password",
+                                    "RAM-only password (>= 8 chars) used by Encrypted Backup (AES-256-GCM) and per-card Web3 Keystore V3 export; cleared immediately after export",
+                                    None,
+                                ))
+                                .child(
+                                    input()
+                                        .value(move || export_pw.get())
+                                        .on_change(move |v: &str| export_pw.set(v.to_owned()))
+                                        .masked(true)
+                                        .auto_correct(false)
+                                        .placeholder("Export password (>= 8 chars)...")
+                                        .label("Export encryption password")
+                                        .h(px(34.0))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(12.5))
+                                        .text_color(colors::text()),
+                                ),
                         )
                 }
             },
@@ -4034,20 +4498,77 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                     move || tab.get() == ResultsTab::Vault,
                     move || {
                         let c = c_vault_row.clone();
+                        let c_unl = c_unlock_inline.clone();
                         view()
                             .flex_1()
                             .child(when(
-                                move || vault_rows.get().is_empty(),
+                                move || vault_enc.get() && !vault_unl.get(),
+                                move || {
+                                    let c_u = c_unl.clone();
+                                    view()
+                                        .flex_1()
+                                        .items_center()
+                                        .justify_center()
+                                        .p_6()
+                                        .child(
+                                            view()
+                                                .w(px(420.0))
+                                                .max_w(percentage(0.95))
+                                                .child(
+                                                    Card::new()
+                                                        .icon(IconName::Lock)
+                                                        .icon_tint(colors::warn())
+                                                        .title("Encrypted SQLite Vault Locked")
+                                                        .subtitle("Protected with Argon2id + AES-256-GCM. Enter your master password to decrypt stored wallets in RAM.")
+                                                        .child(
+                                                            input()
+                                                                .value(move || vault_pw.get())
+                                                                .on_change(move |v: &str| {
+                                                                    vault_pw.set(v.to_owned());
+                                                                })
+                                                                .masked(true)
+                                                                .auto_correct(false)
+                                                                .placeholder("Vault master password")
+                                                                .label("Vault unlock password")
+                                                                .h(px(36.0))
+                                                                .px(px(12.0))
+                                                                .border_1()
+                                                                .border_color(colors::border())
+                                                                .rounded(px(radius::CONTROL))
+                                                                .border_curve(BorderCurve::Continuous)
+                                                                .bg(colors::surface())
+                                                                .text_size(px(13.0))
+                                                                .text_color(colors::text()),
+                                                        )
+                                                        .child(
+                                                            Button::new("Unlock Vault", move || {
+                                                                c_u.unlock_vault();
+                                                            })
+                                                            .icon(IconName::Key)
+                                                            .variant(ButtonVariant::Accent),
+                                                        ),
+                                                ),
+                                        )
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    (!vault_enc.get() || vault_unl.get())
+                                        && vault_rows.get().is_empty()
+                                },
                                 || {
                                     empty_state(
                                         IconName::Vault,
                                         "SQLite vault is empty",
-                                        "Verified matches save automatically to your local SQLite WAL vault unless Dry-run benchmark is enabled.",
+                                        "Verified matches save automatically to your local SQLite WAL vault unless Memory-Only or Dry-Run mode is enabled.",
                                     )
                                 },
                             ))
                             .child(when(
-                                move || !vault_rows.get().is_empty(),
+                                move || {
+                                    (!vault_enc.get() || vault_unl.get())
+                                        && !vault_rows.get().is_empty()
+                                },
                                 move || {
                                     let c_inner = c.clone();
                                     preserved_scroll(c_inner.clone(), ScrollSlot::Vault)
@@ -4072,8 +4593,164 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                 },
                             ))
                     },
+                ))
+                .child(when(
+                    move || tab.get() == ResultsTab::Inspector,
+                    move || inspector_panel(c_inspector.clone()),
                 )),
         )
+}
+
+fn inspector_panel(ctrl: AppController) -> impl IntoElement {
+    let input_sig = ctrl.inspector_input;
+    let pass_sig = ctrl.inspector_passphrase;
+    let path_sig = ctrl.inspector_hd_path;
+    let results_sig = ctrl.inspector_results;
+    let err_sig = ctrl.inspector_error;
+    let note_sig = ctrl.inspector_note;
+    let c_run = ctrl.clone();
+    let c_clear = ctrl.clone();
+    let c_cards = ctrl.clone();
+
+    preserved_scroll(ctrl, ScrollSlot::Inspector).child(
+        view()
+            .flex_col()
+            .gap_3()
+            .child(
+                Card::new()
+                    .icon(IconName::Shield)
+                    .icon_tint(colors::accent())
+                    .title("Offline Wallet Inspector & Verifier")
+                    .subtitle(
+                        "100% air-gapped verification for BIP-39 recovery phrases (+ passphrases & HD paths) or 64-hex secp256k1 private keys. Nothing is persisted to disk.",
+                    )
+                    .child(field_label("BIP-39 Mnemonic (12 or 24 words) or Private Key Hex"))
+                    .child(
+                        input()
+                            .value(move || input_sig.get())
+                            .on_change(move |v: &str| input_sig.set(v.to_owned()))
+                            .auto_correct(false)
+                            .placeholder("abandon abandon ... about   OR   0x1ab42cc4...")
+                            .label("Inspector mnemonic or private key")
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .border_1()
+                            .border_color(colors::border())
+                            .rounded(px(radius::CONTROL))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(colors::surface())
+                            .app_class("font-mono")
+                            .text_size(px(12.5))
+                            .text_color(colors::text()),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("Optional BIP-39 Passphrase (NFKD)"))
+                                    .child(
+                                        input()
+                                            .value(move || pass_sig.get())
+                                            .on_change(move |v: &str| pass_sig.set(v.to_owned()))
+                                            .masked(true)
+                                            .auto_correct(false)
+                                            .placeholder("Optional passphrase")
+                                            .label("Inspector passphrase")
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .rounded(px(radius::CONTROL))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::surface())
+                                            .text_size(px(12.5))
+                                            .text_color(colors::text()),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("Base HD Derivation Path"))
+                                    .child(
+                                        input()
+                                            .value(move || path_sig.get())
+                                            .on_change(move |v: &str| path_sig.set(v.to_owned()))
+                                            .auto_correct(false)
+                                            .placeholder("m/44'/60'/0'/0/0")
+                                            .label("Inspector HD path")
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .rounded(px(radius::CONTROL))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::surface())
+                                            .app_class("font-mono")
+                                            .text_size(px(12.5))
+                                            .text_color(colors::text()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("Verify Offline", move || {
+                                    c_run.run_offline_inspector();
+                                })
+                                .compact()
+                                .icon(IconName::Check)
+                                .variant(ButtonVariant::Accent),
+                            )
+                            .child(
+                                Button::new("Clear Inspector", move || c_clear.clear_inspector())
+                                    .compact()
+                                    .icon(IconName::Trash)
+                                    .variant(ButtonVariant::Ghost),
+                            ),
+                    )
+                    .child(when(
+                        move || err_sig.get().is_some(),
+                        move || {
+                            Badge::new(move || err_sig.get().unwrap_or_default()).tone(Tone::Danger)
+                        },
+                    ))
+                    .child(when(
+                        move || note_sig.get().is_some(),
+                        move || {
+                            Badge::new(move || note_sig.get().unwrap_or_default()).tone(Tone::Up)
+                        },
+                    )),
+            )
+            .child(when(
+                move || !results_sig.get().is_empty(),
+                move || {
+                    let c_inner = c_cards.clone();
+                    view().flex_col().gap_2().child(each(
+                        move || results_sig.get(),
+                        |w| w.address.clone(),
+                        move |w_sig, idx_sig| {
+                            let w = w_sig.get_untracked();
+                            let idx = idx_sig.get_untracked() + 1;
+                            let key = format!("inspect:{idx}:{}", w.address);
+                            wallet_card(c_inner.clone(), key, idx, true, w, None, None)
+                        },
+                    ))
+                },
+            )),
+    )
 }
 
 fn empty_state(ic: IconName, title: &'static str, detail: &'static str) -> impl IntoElement {
@@ -4103,9 +4780,11 @@ fn wallet_card(
     created_at: Option<String>,
 ) -> impl IntoElement {
     let checksum = wallet.checksum_address.clone();
+    let is_create2 = wallet.is_create2();
     let mode_tag = match wallet.bits {
         256 => "24w BIP-39",
         128 => "12w BIP-39",
+        2 => "CREATE2 Salt",
         _ => "Direct Key",
     };
     let path_tag = wallet.hd_path.clone().unwrap_or_default();
@@ -4120,6 +4799,7 @@ fn wallet_card(
     let has_time = !time_tag.is_empty();
 
     let addr_to_copy = checksum.clone();
+    let wallet_for_v3 = wallet.clone();
     let mnemonic_opt = wallet.mnemonic.clone();
     let privkey_str = wallet.private_key.clone();
 
@@ -4144,6 +4824,7 @@ fn wallet_card(
     let c_eye_click = ctrl.clone();
     let c_eye_tt = ctrl.clone();
     let c_addr = ctrl.clone();
+    let c_v3 = ctrl.clone();
     let c_del = ctrl.clone();
     let c_secret_ic = ctrl.clone();
     let c_secret_txt = ctrl.clone();
@@ -4290,6 +4971,27 @@ fn wallet_card(
                                         .icon(IconName::Copy),
                                     )
                                     .child(when(
+                                        move || !is_create2,
+                                        move || {
+                                            let w_v3 = wallet_for_v3.clone();
+                                            let c_k = c_v3.clone();
+                                            view()
+                                                .tooltip(styled_tooltip(
+                                                    "Export Web3 Keystore V3",
+                                                    "Standard MetaMask / Geth / Foundry V3 keystore (legacy aes-128-ctr + pbkdf2-sha256). Use Encrypted Backup for post-quantum AES-256-GCM.",
+                                                    None,
+                                                ))
+                                                .child(
+                                                    Button::new("Keystore V3", move || {
+                                                        c_k.export_wallet_keystore_v3(w_v3.clone());
+                                                    })
+                                                    .compact()
+                                                    .icon(IconName::Download)
+                                                    .variant(ButtonVariant::Ghost),
+                                                )
+                                        },
+                                    ))
+                                    .child(when(
                                         move || vault_id.is_some(),
                                         move || {
                                             let id = vault_id.unwrap_or_default();
@@ -4322,13 +5024,17 @@ fn wallet_card(
                                 )
                                 .child(
                                     text(move || {
-                                        let visible =
-                                            c_secret_txt.is_item_revealed(&key_secret_txt);
-                                        format_secret_preview(
-                                            mnemonic_opt.as_deref(),
-                                            &privkey_str,
-                                            visible,
-                                        )
+                                        if is_create2 {
+                                            format!("CREATE2 Salt: 0x{privkey_str}")
+                                        } else {
+                                            let visible =
+                                                c_secret_txt.is_item_revealed(&key_secret_txt);
+                                            format_secret_preview(
+                                                mnemonic_opt.as_deref(),
+                                                &privkey_str,
+                                                visible,
+                                            )
+                                        }
                                     })
                                     .flex_1()
                                     .app_class("font-mono")
