@@ -33,6 +33,22 @@ const BACKUP_AAD: &str = "ecclesia-vanity:backup:v1";
 
 /// Production PBKDF2 iteration count for Ethereum Web3 Secret Storage V3 exports.
 pub const WEB3_V3_PBKDF2_ITERATIONS: u32 = 262_144;
+/// Minimum accepted Argon2id memory cost in KiB when unlocking vaults or restoring backups (`1 MiB`).
+pub const MIN_ARGON2_M_COST_KIB: u32 = 1_024;
+/// Maximum accepted Argon2id memory cost in KiB when unlocking vaults or restoring backups (`1 GiB`).
+pub const MAX_ARGON2_M_COST_KIB: u32 = 1_048_576;
+/// Minimum accepted Argon2id iteration count.
+pub const MIN_ARGON2_T_COST: u32 = 1;
+/// Maximum accepted Argon2id iteration count (guards against crafted-file CPU hang DoS).
+pub const MAX_ARGON2_T_COST: u32 = 32;
+/// Minimum accepted Argon2id parallelism lanes.
+pub const MIN_ARGON2_P_COST: u32 = 1;
+/// Maximum accepted Argon2id parallelism lanes.
+pub const MAX_ARGON2_P_COST: u32 = 16;
+/// Minimum accepted PBKDF2 iteration count when decrypting Web3 Keystore V3 files.
+pub const MIN_WEB3_V3_PBKDF2_ITERATIONS: u32 = 1;
+/// Maximum accepted PBKDF2 iteration count when decrypting Web3 Keystore V3 files (`5,000,000`).
+pub const MAX_WEB3_V3_PBKDF2_ITERATIONS: u32 = 5_000_000;
 
 /// Argon2id key-derivation work parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +76,30 @@ impl KdfParams {
         p_cost: 1,
     };
 
+    /// Validates that Argon2id parameters fall within safe resource bounds to prevent OOM or CPU
+    /// exhaustion when parsing untrusted backup or vault files.
+    pub fn validate_bounds(self) -> Result<(), StoreError> {
+        if !(MIN_ARGON2_M_COST_KIB..=MAX_ARGON2_M_COST_KIB).contains(&self.m_cost_kib) {
+            return Err(StoreError::Crypto(format!(
+                "Argon2id m_cost_kib {} outside safe bounds ({MIN_ARGON2_M_COST_KIB}..={MAX_ARGON2_M_COST_KIB})",
+                self.m_cost_kib
+            )));
+        }
+        if !(MIN_ARGON2_T_COST..=MAX_ARGON2_T_COST).contains(&self.t_cost) {
+            return Err(StoreError::Crypto(format!(
+                "Argon2id t_cost {} outside safe bounds ({MIN_ARGON2_T_COST}..={MAX_ARGON2_T_COST})",
+                self.t_cost
+            )));
+        }
+        if !(MIN_ARGON2_P_COST..=MAX_ARGON2_P_COST).contains(&self.p_cost) {
+            return Err(StoreError::Crypto(format!(
+                "Argon2id p_cost {} outside safe bounds ({MIN_ARGON2_P_COST}..={MAX_ARGON2_P_COST})",
+                self.p_cost
+            )));
+        }
+        Ok(())
+    }
+
     /// Derives a 256-bit key using Argon2id v0x13, wrapped in [`Zeroizing`].
     pub fn derive_key(
         self,
@@ -71,6 +111,7 @@ impl KdfParams {
                 "vault password must not be empty".to_owned(),
             ));
         }
+        self.validate_bounds()?;
         let params = Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(|e| StoreError::Crypto(format!("invalid Argon2id params: {e}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -471,6 +512,14 @@ pub fn decrypt_web3_v3_json(json: &str, password: &str) -> Result<Zeroizing<[u8;
             "unsupported Web3 V3 cipher or KDF parameters".to_owned(),
         ));
     }
+    if !(MIN_WEB3_V3_PBKDF2_ITERATIONS..=MAX_WEB3_V3_PBKDF2_ITERATIONS)
+        .contains(&ks.crypto.kdfparams.c)
+    {
+        return Err(StoreError::Crypto(format!(
+            "Web3 V3 PBKDF2 iteration count {} outside safe bounds ({MIN_WEB3_V3_PBKDF2_ITERATIONS}..={MAX_WEB3_V3_PBKDF2_ITERATIONS})",
+            ks.crypto.kdfparams.c
+        )));
+    }
 
     let salt = hex::decode(&ks.crypto.kdfparams.salt)
         .map_err(|_| StoreError::Crypto("invalid V3 salt hex".to_owned()))?;
@@ -614,5 +663,32 @@ mod tests {
         // CREATE2 records are deployment salts, not EOA keys, and must be rejected.
         let c2 = derive_create2_wallet(&[0x11u8; 20], &[0x22u8; 32], &[0x33u8; 32]);
         assert!(encrypt_web3_v3_json_with_iterations(&c2, "metamask-pass", 2_048).is_err());
+
+        // Regression test (L1): crafted files with absurd KDF parameters are rejected before
+        // allocating memory or burning CPU.
+        let mut parsed_ks: Web3KeystoreV3 = serde_json::from_str(&json).expect("parse ks");
+        parsed_ks.crypto.kdfparams.c = MAX_WEB3_V3_PBKDF2_ITERATIONS + 1;
+        let dos_ks = serde_json::to_string(&parsed_ks).expect("serialize dos ks");
+        assert!(decrypt_web3_v3_json(&dos_ks, "metamask-pass").is_err());
+
+        let backup_json = encrypt_backup_json_with_params(
+            &[StoredWallet {
+                id: 1,
+                wallet: w,
+                created_at: "2026-12-21T00:00:00Z".to_owned(),
+            }],
+            "backup-pw",
+            KdfParams::FAST_TEST,
+        )
+        .expect("backup json");
+        let mut parsed_bk: EncryptedVaultBackup =
+            serde_json::from_str(&backup_json).expect("parse backup");
+        parsed_bk.kdf_params.m_cost_kib = u32::MAX;
+        let dos_bk = serde_json::to_string(&parsed_bk).expect("serialize dos backup");
+        assert!(decrypt_backup_json(&dos_bk, "backup-pw").is_err());
+        parsed_bk.kdf_params.m_cost_kib = 65_536;
+        parsed_bk.kdf_params.t_cost = MAX_ARGON2_T_COST + 1;
+        let dos_bk_t = serde_json::to_string(&parsed_bk).expect("serialize dos backup t");
+        assert!(decrypt_backup_json(&dos_bk_t, "backup-pw").is_err());
     }
 }

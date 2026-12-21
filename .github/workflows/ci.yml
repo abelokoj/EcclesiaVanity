@@ -18,12 +18,22 @@ jobs:
     name: Format & Hygiene Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.100.1"
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo xtask audit
+
+  deny:
+    name: Supply Chain & License Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
 
   verify:
     name: Build, Clippy & Test (${{ matrix.os }})
@@ -33,8 +43,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux GTK 4 build dependencies
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux GTK 4 & PoCL OpenCL build/test dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -43,12 +53,21 @@ jobs:
             libpango1.0-dev \
             libcairo2-dev \
             libgraphene-1.0-dev \
-            pkg-config
-      - uses: dtolnay/rust-toolchain@stable
+            pkg-config \
+            ocl-icd-libopencl1 \
+            pocl-opencl-icd
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.100.1"
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace test suite
         run: cargo test --workspace
+      - name: Run OpenCL kernel KAT & verification tests via PoCL (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EV_ALLOW_CPU_OPENCL: "1"
+          EV_REQUIRE_GPU: "1"
+        run: cargo test -p ecclesia-vanity-gpu

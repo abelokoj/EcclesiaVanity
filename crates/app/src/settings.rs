@@ -458,22 +458,11 @@ impl AppSettings {
         settings
     }
 
-    /// Atomically writes preferences to `path` via a temporary sibling file and rename.
+    /// Atomically writes preferences to `path` with restrictive owner-only permissions (`0o600` on
+    /// Unix, `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on Windows).
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body)?;
-        if fs::rename(&tmp, path).is_err() {
-            // Windows rename can fail if target exists; fall back to direct overwrite.
-            fs::write(path, fs::read(&tmp)?)?;
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(())
+        ecclesia_vanity_store::write_sensitive_file_atomic(path, body.as_bytes())
     }
 }
 

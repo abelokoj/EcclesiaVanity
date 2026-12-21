@@ -27,7 +27,8 @@ pub(crate) type ClEvent = *mut c_void;
 pub(crate) const CL_SUCCESS: i32 = 0;
 pub(crate) const CL_DEVICE_NOT_FOUND: i32 = -1;
 
-pub(crate) const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
+pub(crate) const CL_DEVICE_TYPE_CPU: u64 = 1 << 1;
+const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
 
 const CL_PLATFORM_NAME: u32 = 0x0902;
 
@@ -186,8 +187,25 @@ impl OpenClLib {
         let mut last_err = String::from("no OpenCL candidate library matched");
         let mut loaded = None;
         for candidate in CANDIDATE_LIBS {
-            // SAFETY: Loading the standard OS OpenCL ICD shared library by well-known name.
-            match unsafe { Library::new(*candidate) } {
+            // SAFETY: Loading the standard OS OpenCL ICD shared library. On Windows, restrict the
+            // DLL search strictly to `%SystemRoot%\System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) so
+            // a planted `OpenCL.dll` in Downloads or a per-user install directory can never hijack
+            // the key-generation process.
+            #[cfg(target_os = "windows")]
+            let attempt = {
+                const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+                unsafe {
+                    libloading::os::windows::Library::load_with_flags(
+                        *candidate,
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                    .map(Library::from)
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let attempt = unsafe { Library::new(*candidate) };
+
+            match attempt {
                 Ok(lib) => {
                     loaded = Some(lib);
                     break;
@@ -349,15 +367,25 @@ impl OpenClLib {
         };
         check_cl("clGetPlatformIDs", rc)?;
 
+        let allow_cpu_opencl = std::env::var("EV_ALLOW_CPU_OPENCL")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let device_type = if allow_cpu_opencl {
+            CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_CPU
+        } else {
+            CL_DEVICE_TYPE_GPU
+        };
+
         let mut result = Vec::new();
         for platform in platforms {
             let platform_name = self.platform_string(platform, CL_PLATFORM_NAME);
             let mut num_devices = 0u32;
-            // SAFETY: Querying GPU device count on this OpenCL platform.
+            // SAFETY: Querying OpenCL device count on this platform (`GPU` by default, or
+            // `GPU | CPU` when `EV_ALLOW_CPU_OPENCL=1` is set for headless PoCL CI verification).
             let rc = unsafe {
                 (self.cl_get_device_ids)(
                     platform,
-                    CL_DEVICE_TYPE_GPU,
+                    device_type,
                     0,
                     ptr::null_mut(),
                     &mut num_devices,
@@ -375,7 +403,7 @@ impl OpenClLib {
             let rc = unsafe {
                 (self.cl_get_device_ids)(
                     platform,
-                    CL_DEVICE_TYPE_GPU,
+                    device_type,
                     num_devices,
                     dev_ids.as_mut_ptr(),
                     ptr::null_mut(),

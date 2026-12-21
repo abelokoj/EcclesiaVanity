@@ -518,9 +518,27 @@ where
     let zero_u32 = 0u32.to_le_bytes();
     let mut count_bytes = [0u8; 4];
     let mut hit_bytes = vec![0u8; MAX_HITS_PER_LAUNCH * 8];
-    let mut round: u64 = 0;
+    // Re-seed every GPU lane with fresh 256-bit OS CSPRNG base keys every 2^20 steps per lane
+    // (`16_384 * 64 = 1_048_576`), matching CPU's `MODE2_RESEED_INTERVAL` so long runs never keep
+    // unbounded consecutive key walks on a single lane.
+    const MODE2_RESEED_ROUNDS: u64 = 16_384;
+    let mut round_in_epoch: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
+        if round_in_epoch >= MODE2_RESEED_ROUNDS {
+            fill_csprng(&mut base_keys_raw, extra_entropy)?;
+            for chunk in base_keys_raw.as_chunks_mut::<32>().0 {
+                *chunk = normalize_private_key_bytes(chunk);
+            }
+            session.write_buffer(&base_keys_buf, &base_keys_raw)?;
+            session.enqueue_nd_range(&init_kernel, num_items as usize, None)?;
+            session.finish()?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            round_in_epoch = 0;
+        }
+
         let batch_start = Instant::now();
         if dry_run_flag == 0 {
             session.write_buffer(&hit_count_buf, &zero_u32)?;
@@ -534,7 +552,7 @@ where
                 break;
             }
             stats.add_checked(u64::from(num_items) * u64::from(MODE2_STEPS_PER_ROUND));
-            round += 1;
+            round_in_epoch += 1;
             throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
             continue;
         }
@@ -549,7 +567,7 @@ where
         if to_read > 0 {
             let byte_len = to_read * 8;
             session.read_buffer(&hits_buf, &mut hit_bytes[..byte_len])?;
-            let round_base_offset = round.saturating_mul(u64::from(MODE2_STEPS_PER_ROUND));
+            let round_base_offset = round_in_epoch.saturating_mul(u64::from(MODE2_STEPS_PER_ROUND));
 
             for i in 0..to_read {
                 if stop.load(Ordering::Acquire) {
@@ -593,7 +611,7 @@ where
         }
 
         stats.add_checked(u64::from(num_items) * u64::from(MODE2_STEPS_PER_ROUND));
-        round += 1;
+        round_in_epoch += 1;
         throttle_gpu_batch(batch_start.elapsed(), duty_percent, stop);
     }
 
@@ -787,27 +805,45 @@ mod tests {
 
     use super::*;
 
+    /// Enumerates OpenCL devices for GPU kernel tests. When `EV_REQUIRE_GPU=1` is set (e.g. on
+    /// GPU dev machines or PoCL-enabled CI runners), missing OpenCL devices fail the test loudly
+    /// instead of skipping silently.
+    fn test_opencl_devices(test_name: &str) -> Option<Vec<crate::opencl::GpuDeviceInfo>> {
+        let required = std::env::var("EV_REQUIRE_GPU")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        match list_devices() {
+            Ok(devices) if !devices.is_empty() => Some(devices),
+            Ok(_) => {
+                assert!(
+                    !required,
+                    "{test_name}: EV_REQUIRE_GPU=1 is set but no OpenCL device was detected"
+                );
+                eprintln!(
+                    "[SKIP] {test_name}: no OpenCL device detected (set EV_REQUIRE_GPU=1 to fail on missing OpenCL)"
+                );
+                None
+            }
+            Err(err) => {
+                assert!(
+                    !required,
+                    "{test_name}: EV_REQUIRE_GPU=1 is set but OpenCL enumeration failed: {err}"
+                );
+                eprintln!(
+                    "[SKIP] {test_name}: OpenCL unavailable ({err}) (set EV_REQUIRE_GPU=1 to fail on missing OpenCL)"
+                );
+                None
+            }
+        }
+    }
+
     #[test]
     fn gpu_mode2_deterministic_known_answer_vector_exact_40char_match() {
-        let Ok(devices) = list_devices() else {
+        let Some(devices) =
+            test_opencl_devices("gpu_mode2_deterministic_known_answer_vector_exact_40char_match")
+        else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
-
-        let session = DeviceSession::open(0).expect("open gpu 0");
-        let source =
-            format!("{SECP256K1_CL}\n{KECCAK256_CL}\n{VANITY_MATCH_CL}\n{MODE2_PRIVKEY_CL}");
-        let program = session.build_program(&source).expect("build mode2");
-        let init_kernel = program.create_kernel("init_privkey_points").expect("init");
-        let search_kernel = program
-            .create_kernel("search_privkey_batch")
-            .expect("search");
-
-        let gtable_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &GTABLE_BYTES)
-            .expect("gtable");
 
         // Test known private key: 1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727
         // Expected address: 0x9858effd232b4033e47d90003d41ec34ecaeda94
@@ -824,85 +860,86 @@ mod tests {
         })
         .expect("exact 40-char filter");
         let filter_cfg = ClFilterConfig::from_filter(&filter);
-        let filter_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg.as_bytes())
-            .expect("filter");
+        let source =
+            format!("{SECP256K1_CL}\n{KECCAK256_CL}\n{VANITY_MATCH_CL}\n{MODE2_PRIVKEY_CL}");
 
-        let base_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &privkey)
-            .expect("base");
-        let points_buf = session
-            .create_buffer(CL_MEM_READ_WRITE, 64)
-            .expect("points");
-        let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, 32).expect("hits");
-        let hit_count_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_WRITE, &0u32.to_le_bytes())
-            .expect("count");
+        // Exercise every detected OpenCL device (NVIDIA, AMD, Intel, or PoCL CPU) so secondary
+        // vendor compilers are always verified alongside device 0.
+        for dev in &devices {
+            let session = DeviceSession::open(dev.index).expect("open opencl device");
+            let program = session.build_program(&source).expect("build mode2");
+            let init_kernel = program.create_kernel("init_privkey_points").expect("init");
+            let search_kernel = program
+                .create_kernel("search_privkey_batch")
+                .expect("search");
 
-        init_kernel.set_arg_buffer(0, &base_buf).expect("i0");
-        init_kernel.set_arg_buffer(1, &gtable_buf).expect("i1");
-        init_kernel.set_arg_buffer(2, &points_buf).expect("i2");
-        init_kernel.set_arg_u32(3, 1).expect("i3");
-        session
-            .enqueue_nd_range(&init_kernel, 1, None)
-            .expect("init run");
+            let gtable_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &GTABLE_BYTES)
+                .expect("gtable");
+            let filter_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg.as_bytes())
+                .expect("filter");
+            let base_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &privkey)
+                .expect("base");
+            let points_buf = session
+                .create_buffer(CL_MEM_READ_WRITE, 64)
+                .expect("points");
+            let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, 32).expect("hits");
+            let hit_count_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_WRITE, &0u32.to_le_bytes())
+                .expect("count");
 
-        search_kernel.set_arg_buffer(0, &points_buf).expect("s0");
-        search_kernel.set_arg_buffer(1, &gtable_buf).expect("s1");
-        search_kernel.set_arg_buffer(2, &filter_buf).expect("s2");
-        search_kernel.set_arg_buffer(3, &hits_buf).expect("s3");
-        search_kernel.set_arg_buffer(4, &hit_count_buf).expect("s4");
-        search_kernel.set_arg_u32(5, 4).expect("s5");
-        search_kernel.set_arg_u32(6, 1).expect("s6");
-        search_kernel.set_arg_u32(7, 64).expect("s7");
-        search_kernel.set_arg_u32(8, 0).expect("s8");
-        session
-            .enqueue_nd_range(&search_kernel, 1, None)
-            .expect("search run");
+            init_kernel.set_arg_buffer(0, &base_buf).expect("i0");
+            init_kernel.set_arg_buffer(1, &gtable_buf).expect("i1");
+            init_kernel.set_arg_buffer(2, &points_buf).expect("i2");
+            init_kernel.set_arg_u32(3, 1).expect("i3");
+            session
+                .enqueue_nd_range(&init_kernel, 1, None)
+                .expect("init run");
 
-        let mut count_bytes = [0u8; 4];
-        session
-            .read_buffer(&hit_count_buf, &mut count_bytes)
-            .expect("read");
-        assert_eq!(
-            u32::from_le_bytes(count_bytes),
-            1,
-            "Mode 2 GPU kernel failed exact 40-char match for {}",
-            expected_w.address
-        );
+            search_kernel.set_arg_buffer(0, &points_buf).expect("s0");
+            search_kernel.set_arg_buffer(1, &gtable_buf).expect("s1");
+            search_kernel.set_arg_buffer(2, &filter_buf).expect("s2");
+            search_kernel.set_arg_buffer(3, &hits_buf).expect("s3");
+            search_kernel.set_arg_buffer(4, &hit_count_buf).expect("s4");
+            search_kernel.set_arg_u32(5, 4).expect("s5");
+            search_kernel.set_arg_u32(6, 1).expect("s6");
+            search_kernel.set_arg_u32(7, 64).expect("s7");
+            search_kernel.set_arg_u32(8, 0).expect("s8");
+            session
+                .enqueue_nd_range(&search_kernel, 1, None)
+                .expect("search run");
+
+            let mut count_bytes = [0u8; 4];
+            session
+                .read_buffer(&hit_count_buf, &mut count_bytes)
+                .expect("read");
+            assert_eq!(
+                u32::from_le_bytes(count_bytes),
+                1,
+                "Mode 2 GPU kernel failed exact 40-char match on device [{}] {} for {}",
+                dev.index,
+                dev.name,
+                expected_w.address
+            );
+        }
     }
 
     #[test]
     fn gpu_mode1_deterministic_known_answer_vectors_exact_40char_match() {
-        let Ok(devices) = list_devices() else {
+        let Some(devices) =
+            test_opencl_devices("gpu_mode1_deterministic_known_answer_vectors_exact_40char_match")
+        else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
 
-        let session = DeviceSession::open(0).expect("open gpu 0");
         let source = format!(
             "{SECP256K1_CL}\n{KECCAK256_CL}\n{SHA2_CL}\n{VANITY_MATCH_CL}\n{MODE1_MNEMONIC_CL}"
         );
-        let program = session.build_program(&source).expect("build mode1");
-        let kernel = program
-            .create_kernel("search_mnemonic_batch")
-            .expect("kernel");
-
-        let gtable_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &GTABLE_BYTES)
-            .expect("gtable");
         let (wl_chars, wl_lens) = &*WORDLIST_BUFFERS;
-        let wl_chars_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, wl_chars)
-            .expect("wl_chars");
-        let wl_lens_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, wl_lens)
-            .expect("wl_lens");
 
         // Test vector 1: 12-word all-zero entropy, empty passphrase, m/44'/60'/0'/0/0
-        // Expected exact 40-char address: 0x9858effd232b4033e47d90003d41ec34ecaeda94
         let ent12 = [0u8; 16];
         let path_default = DerivationPath::ethereum_default();
         let expected_w = derive_wallet_from_entropy(&ent12, "", &path_default).expect("cpu w12");
@@ -911,63 +948,12 @@ mod tests {
             ..Default::default()
         })
         .expect("exact 40-char filter");
-
         let filter_cfg = ClFilterConfig::from_filter(&filter12);
-        let filter_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg.as_bytes())
-            .expect("filter");
         let path_cfg = ClHdPathConfig::from_path(&path_default).expect("path cfg");
-        let path_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, path_cfg.as_bytes())
-            .expect("path");
-
         let prep = PreparedPassphrase::new("");
         let mut salt_data = vec![0u8; GPU_SALT_STRIDE];
         salt_data[..prep.salt.len()].copy_from_slice(&prep.salt);
         let salt_lens = (prep.salt.len() as u32).to_le_bytes();
-        let salt_data_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_data)
-            .expect("salt_data");
-        let salt_lens_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_lens)
-            .expect("salt_lens");
-
-        let ent_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &ent12)
-            .expect("ent");
-        let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, 16).expect("hits");
-        let hit_count_buf = session
-            .create_buffer_from_bytes(CL_MEM_READ_WRITE, &0u32.to_le_bytes())
-            .expect("hit_count");
-
-        kernel.set_arg_buffer(0, &ent_buf).expect("arg0");
-        kernel.set_arg_buffer(1, &wl_chars_buf).expect("arg1");
-        kernel.set_arg_buffer(2, &wl_lens_buf).expect("arg2");
-        kernel.set_arg_buffer(3, &gtable_buf).expect("arg3");
-        kernel.set_arg_buffer(4, &filter_buf).expect("arg4");
-        kernel.set_arg_buffer(5, &path_buf).expect("arg5");
-        kernel.set_arg_buffer(6, &salt_data_buf).expect("arg6");
-        kernel.set_arg_buffer(7, &salt_lens_buf).expect("arg7");
-        kernel.set_arg_buffer(8, &hits_buf).expect("arg8");
-        kernel.set_arg_buffer(9, &hit_count_buf).expect("arg9");
-        kernel.set_arg_u32(10, 4).expect("arg10");
-        kernel.set_arg_u32(11, 1).expect("arg11");
-        kernel.set_arg_u32(12, 16).expect("arg12");
-        kernel.set_arg_u32(13, 1).expect("arg13");
-        kernel.set_arg_u32(14, 0).expect("arg14");
-        kernel.set_arg_u32(15, 0).expect("arg15");
-
-        session.enqueue_nd_range(&kernel, 1, None).expect("enqueue");
-        let mut count_bytes = [0u8; 4];
-        session
-            .read_buffer(&hit_count_buf, &mut count_bytes)
-            .expect("read count");
-        let count = u32::from_le_bytes(count_bytes);
-        assert_eq!(
-            count, 1,
-            "12-word GPU kernel failed exact 40-char match for {}",
-            expected_w.address
-        );
 
         // Test vector 2: 24-word (>128-byte mnemonic) + NFKD passphrase + custom HD path m/44'/60'/0'/0/2
         let ent24: [u8; 32] = [
@@ -982,62 +968,126 @@ mod tests {
             ..Default::default()
         })
         .expect("exact 40-char filter 24");
-
         let filter_cfg24 = ClFilterConfig::from_filter(&filter24);
-        let filter_buf24 = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg24.as_bytes())
-            .expect("filter24");
         let path_cfg24 = ClHdPathConfig::from_path(&custom_path).expect("path24");
-        let path_buf24 = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, path_cfg24.as_bytes())
-            .expect("path24");
-
         let prep24 = PreparedPassphrase::new("cafe\u{0301}");
         let mut salt_data24 = vec![0u8; GPU_SALT_STRIDE];
         salt_data24[..prep24.salt.len()].copy_from_slice(&prep24.salt);
         let salt_lens24 = (prep24.salt.len() as u32).to_le_bytes();
-        let salt_data_buf24 = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_data24)
-            .expect("salt24");
-        let salt_lens_buf24 = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_lens24)
-            .expect("saltlen24");
-        let ent_buf24 = session
-            .create_buffer_from_bytes(CL_MEM_READ_ONLY, &ent24)
-            .expect("ent24");
-        session
-            .write_buffer(&hit_count_buf, &0u32.to_le_bytes())
-            .expect("zero count");
 
-        kernel.set_arg_buffer(0, &ent_buf24).expect("arg0");
-        kernel.set_arg_buffer(4, &filter_buf24).expect("arg4");
-        kernel.set_arg_buffer(5, &path_buf24).expect("arg5");
-        kernel.set_arg_buffer(6, &salt_data_buf24).expect("arg6");
-        kernel.set_arg_buffer(7, &salt_lens_buf24).expect("arg7");
-        kernel.set_arg_u32(12, 32).expect("arg12");
+        for dev in &devices {
+            let session = DeviceSession::open(dev.index).expect("open opencl device");
+            let program = session.build_program(&source).expect("build mode1");
+            let kernel = program
+                .create_kernel("search_mnemonic_batch")
+                .expect("kernel");
 
-        session
-            .enqueue_nd_range(&kernel, 1, None)
-            .expect("enqueue 24");
-        session
-            .read_buffer(&hit_count_buf, &mut count_bytes)
-            .expect("read count 24");
-        let count24 = u32::from_le_bytes(count_bytes);
-        assert_eq!(
-            count24, 1,
-            "24-word NFKD custom-path GPU kernel failed exact 40-char match for {}",
-            expected_w24.address
-        );
+            let gtable_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &GTABLE_BYTES)
+                .expect("gtable");
+            let wl_chars_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, wl_chars)
+                .expect("wl_chars");
+            let wl_lens_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, wl_lens)
+                .expect("wl_lens");
+            let filter_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg.as_bytes())
+                .expect("filter");
+            let path_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, path_cfg.as_bytes())
+                .expect("path");
+            let salt_data_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_data)
+                .expect("salt_data");
+            let salt_lens_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_lens)
+                .expect("salt_lens");
+            let ent_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &ent12)
+                .expect("ent");
+            let hits_buf = session.create_buffer(CL_MEM_WRITE_ONLY, 16).expect("hits");
+            let hit_count_buf = session
+                .create_buffer_from_bytes(CL_MEM_READ_WRITE, &0u32.to_le_bytes())
+                .expect("hit_count");
+
+            kernel.set_arg_buffer(0, &ent_buf).expect("arg0");
+            kernel.set_arg_buffer(1, &wl_chars_buf).expect("arg1");
+            kernel.set_arg_buffer(2, &wl_lens_buf).expect("arg2");
+            kernel.set_arg_buffer(3, &gtable_buf).expect("arg3");
+            kernel.set_arg_buffer(4, &filter_buf).expect("arg4");
+            kernel.set_arg_buffer(5, &path_buf).expect("arg5");
+            kernel.set_arg_buffer(6, &salt_data_buf).expect("arg6");
+            kernel.set_arg_buffer(7, &salt_lens_buf).expect("arg7");
+            kernel.set_arg_buffer(8, &hits_buf).expect("arg8");
+            kernel.set_arg_buffer(9, &hit_count_buf).expect("arg9");
+            kernel.set_arg_u32(10, 4).expect("arg10");
+            kernel.set_arg_u32(11, 1).expect("arg11");
+            kernel.set_arg_u32(12, 16).expect("arg12");
+            kernel.set_arg_u32(13, 1).expect("arg13");
+            kernel.set_arg_u32(14, 0).expect("arg14");
+            kernel.set_arg_u32(15, 0).expect("arg15");
+
+            session.enqueue_nd_range(&kernel, 1, None).expect("enqueue");
+            let mut count_bytes = [0u8; 4];
+            session
+                .read_buffer(&hit_count_buf, &mut count_bytes)
+                .expect("read count");
+            let count = u32::from_le_bytes(count_bytes);
+            assert_eq!(
+                count, 1,
+                "12-word GPU kernel failed exact 40-char match on device [{}] {} for {}",
+                dev.index, dev.name, expected_w.address
+            );
+
+            let filter_buf24 = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, filter_cfg24.as_bytes())
+                .expect("filter24");
+            let path_buf24 = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, path_cfg24.as_bytes())
+                .expect("path24");
+            let salt_data_buf24 = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_data24)
+                .expect("salt24");
+            let salt_lens_buf24 = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &salt_lens24)
+                .expect("saltlen24");
+            let ent_buf24 = session
+                .create_buffer_from_bytes(CL_MEM_READ_ONLY, &ent24)
+                .expect("ent24");
+            session
+                .write_buffer(&hit_count_buf, &0u32.to_le_bytes())
+                .expect("zero count");
+
+            kernel.set_arg_buffer(0, &ent_buf24).expect("arg0");
+            kernel.set_arg_buffer(4, &filter_buf24).expect("arg4");
+            kernel.set_arg_buffer(5, &path_buf24).expect("arg5");
+            kernel.set_arg_buffer(6, &salt_data_buf24).expect("arg6");
+            kernel.set_arg_buffer(7, &salt_lens_buf24).expect("arg7");
+            kernel.set_arg_u32(12, 32).expect("arg12");
+
+            session
+                .enqueue_nd_range(&kernel, 1, None)
+                .expect("enqueue 24");
+            session
+                .read_buffer(&hit_count_buf, &mut count_bytes)
+                .expect("read count 24");
+            let count24 = u32::from_le_bytes(count_bytes);
+            assert_eq!(
+                count24, 1,
+                "24-word NFKD custom-path GPU kernel failed exact 40-char match on device [{}] {} for {}",
+                dev.index, dev.name, expected_w24.address
+            );
+        }
     }
 
     #[test]
     fn gpu_mode2_matches_cpu_verification_when_opencl_present() {
-        let Ok(devices) = list_devices() else {
+        let Some(_devices) =
+            test_opencl_devices("gpu_mode2_matches_cpu_verification_when_opencl_present")
+        else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
 
         let filter = CompiledFilter::compile(&VanitySpec {
             prefix: "0x000".to_owned(),
@@ -1078,12 +1128,11 @@ mod tests {
 
     #[test]
     fn gpu_mode1_24word_multi_passphrase_and_custom_path_verified() {
-        let Ok(devices) = list_devices() else {
+        let Some(_devices) =
+            test_opencl_devices("gpu_mode1_24word_multi_passphrase_and_custom_path_verified")
+        else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
 
         let custom_path: DerivationPath = "m/44'/60'/0'/0/2".parse().expect("valid hd path");
         let filter = CompiledFilter::compile(&VanitySpec {
@@ -1138,12 +1187,9 @@ mod tests {
 
     #[test]
     fn gpu_multi_device_all_gpus_verified() {
-        let Ok(devices) = list_devices() else {
+        let Some(_devices) = test_opencl_devices("gpu_multi_device_all_gpus_verified") else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
 
         let filter = CompiledFilter::compile(&VanitySpec {
             prefix: "0x00".to_owned(),
@@ -1186,12 +1232,11 @@ mod tests {
 
     #[test]
     fn gpu_mode2_disjoint_multi_pair_rules_never_cross_match() {
-        let Ok(devices) = list_devices() else {
+        let Some(_devices) =
+            test_opencl_devices("gpu_mode2_disjoint_multi_pair_rules_never_cross_match")
+        else {
             return;
         };
-        if devices.is_empty() {
-            return;
-        }
 
         let spec = VanitySpec {
             rules: vec![

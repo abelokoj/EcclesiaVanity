@@ -6,8 +6,7 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; via nsh-core" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; via nsh-core and nsh-base" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 timing variability via k256 0.13 / elliptic-curve 0.13.8 (fix in crypto-bigint >= 0.7.9 awaits stable k256 0.14); single-user offline generator with no remote signing oracle, tracked in SECURITY.md" },
 ]
 
 [licenses]
@@ -25,6 +24,7 @@ allow = [
 confidence-threshold = 0.8
 exceptions = [
     { allow = ["CC0-1.0"], crate = "hexf-parse" },
+    { allow = ["CC0-1.0"], crate = "tiny-keccak" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]

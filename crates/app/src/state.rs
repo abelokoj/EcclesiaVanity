@@ -21,7 +21,8 @@ use ecclesia_vanity_gpu::{
     DeviceSelection, GpuDeviceInfo, GpuSearchConfig, list_devices, run_gpu_search,
 };
 use ecclesia_vanity_store::{
-    KdfParams, StoredWallet, VaultCipher, VaultStore, load_passphrases_from_file,
+    BackupRestoreReport, KdfParams, StoredWallet, VaultCipher, VaultStore,
+    load_passphrases_from_file,
 };
 use nsh_core::{
     element::{Owner, on_key},
@@ -29,6 +30,7 @@ use nsh_core::{
     platform::Lifecycle,
     prelude::*,
 };
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -61,6 +63,8 @@ const MAX_PAIR_ROWS: usize = 16;
 const MAX_REGEX_ROWS: usize = 12;
 const MAX_RUN_HISTORY: usize = 40;
 const MAX_ENTRIES_PER_RUN: usize = 500;
+const DEFAULT_VAULT_LIMIT: usize = 200;
+const VAULT_PAGE_STEP: usize = 200;
 
 /// Wallet generation mode selected in the desktop UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -312,6 +316,7 @@ struct ActiveRun {
     force_stopped: Arc<AtomicBool>,
     stats: Arc<SearchStats>,
     pending_matches: Arc<Mutex<VecDeque<Wallet>>>,
+    save_errors: Arc<Mutex<VecDeque<String>>>,
     finished: Arc<Mutex<Option<Result<(), String>>>>,
     target_limit: Option<u64>,
 }
@@ -335,6 +340,8 @@ pub struct AppController {
     pub hd_path: Signal<String>,
     /// Inline passphrases (comma- or newline-separated).
     pub passphrases_text: Signal<String>,
+    /// Whether inline BIP-39 passphrases are shown in plaintext in the sidebar input (`false` = masked).
+    pub passphrase_input_visible: Signal<bool>,
     /// Passphrases imported from a UTF-8 file.
     pub file_passphrases: Signal<Vec<String>>,
     /// Display name of the imported passphrase file, if any.
@@ -401,12 +408,18 @@ pub struct AppController {
     pub vault_rows: Signal<Vec<StoredWallet>>,
     /// Total rows stored in the SQLite vault.
     pub vault_total: Signal<u64>,
+    /// Maximum newest vault rows currently loaded into the Vault tab (paginates in steps of 200).
+    pub vault_limit: Signal<usize>,
     /// Live filter query for the SQLite vault tab.
     pub vault_search: Signal<String>,
 
     /// Native OS screen-capture protection state ("Privacy Shield").
     pub prevent_screen_capture: Signal<bool>,
-    /// Short OS protection mode label (e.g. `Exclude from Capture`, `NSWindowSharingNone`, `Off`).
+    /// Whether the host OS exposes a native window capture-exclusion API (Windows, macOS).
+    pub shield_supported: Signal<bool>,
+    /// Whether the host OS capture-exclusion API is best-effort only (e.g. macOS 15.4+ ScreenCaptureKit).
+    pub shield_best_effort: Signal<bool>,
+    /// Short OS protection mode label (e.g. `Exclude from Capture`, `Best-Effort (macOS)`, `Not Available`, `Off`).
     pub shield_mode_label: Signal<String>,
     /// Automatically wipe sensitive clipboard entries after copying.
     pub auto_clear_clipboard: Signal<bool>,
@@ -500,9 +513,13 @@ pub struct AppController {
     pub export_pass_input: Signal<String>,
     /// Two-step destructive confirmation flag for shredding all rows in the SQLite vault.
     pub confirm_clear_vault: Signal<bool>,
+    /// Two-step destructive confirmation target for deleting a single wallet from the SQLite vault.
+    pub pending_delete_vault_id: Signal<Option<i64>>,
 
     /// Offline Inspector: mnemonic phrase or 64-hex private key input (RAM-only).
     pub inspector_input: Signal<String>,
+    /// Offline Inspector: whether the mnemonic/private-key input is shown in plaintext (`false` = masked).
+    pub inspector_input_visible: Signal<bool>,
     /// Offline Inspector: optional BIP-39 passphrase (RAM-only).
     pub inspector_passphrase: Signal<String>,
     /// Offline Inspector: base BIP-32/BIP-44 derivation path.
@@ -529,6 +546,9 @@ pub struct AppController {
     search_gen: Arc<AtomicU64>,
     /// Monotonic counter invalidating earlier clipboard auto-clear timers on new copies.
     clipboard_gen: Arc<AtomicU64>,
+    /// SHA-256 digest of the last secret placed on the clipboard so auto-clear never clobbers
+    /// unrelated text copied later by the user.
+    last_copied_secret_hash: Arc<Mutex<Option<[u8; 32]>>>,
     /// Monotonic counter invalidating earlier animation loops.
     anim_gen: Arc<AtomicU64>,
     /// Monotonic row ID generator for dynamic pair/regex filter rows.
@@ -582,17 +602,22 @@ impl AppController {
         let shield_report =
             privacy_shield::apply_screen_capture_protection(saved.prevent_screen_capture);
         app_icon::set_active_icon_quiet(saved.app_icon, initial_icon_dark);
+        let shield_tag = if !shield_report.supported {
+            "N/A"
+        } else if shield_report.enabled && shield_report.best_effort {
+            "Best-Effort"
+        } else if shield_report.enabled {
+            "ON"
+        } else {
+            "OFF"
+        };
         let initial_status = if has_gpu {
             format!(
-                "Ready - {} OpenCL GPU(s) detected | Privacy Shield {}",
-                devices.len(),
-                if shield_report.enabled { "ON" } else { "OFF" }
+                "Ready - {} OpenCL GPU(s) detected | Privacy Shield {shield_tag}",
+                devices.len()
             )
         } else {
-            format!(
-                "Ready - CPU engine active | Privacy Shield {}",
-                if shield_report.enabled { "ON" } else { "OFF" }
-            )
+            format!("Ready - CPU engine active | Privacy Shield {shield_tag}")
         };
 
         let default_hd = "m/44'/60'/0'/0/0";
@@ -627,6 +652,7 @@ impl AppController {
             hd_preset: signal(preset_id_for_path(default_hd).to_owned()),
             hd_path: signal(default_hd.to_owned()),
             passphrases_text: signal(String::new()),
+            passphrase_input_visible: signal(false),
             file_passphrases: signal(Vec::new()),
             file_passphrase_name: signal(None),
             pair_rows: signal(initial_pairs),
@@ -658,8 +684,11 @@ impl AppController {
             live_runs: signal(Vec::new()),
             vault_rows: signal(Vec::new()),
             vault_total: signal(0),
+            vault_limit: signal(DEFAULT_VAULT_LIMIT),
             vault_search: signal(String::new()),
-            prevent_screen_capture: signal(saved.prevent_screen_capture),
+            prevent_screen_capture: signal(shield_report.enabled),
+            shield_supported: signal(shield_report.supported),
+            shield_best_effort: signal(shield_report.best_effort),
             shield_mode_label: signal(shield_report.mode_label.to_owned()),
             auto_clear_clipboard: signal(saved.auto_clear_clipboard),
             clipboard_clear_secs: signal(initial_clear_secs),
@@ -712,7 +741,9 @@ impl AppController {
             vault_pass_confirm: signal(String::new()),
             export_pass_input: signal(String::new()),
             confirm_clear_vault: signal(false),
+            pending_delete_vault_id: signal(None),
             inspector_input: signal(String::new()),
+            inspector_input_visible: signal(false),
             inspector_passphrase: signal(String::new()),
             inspector_hd_path: signal(default_hd.to_owned()),
             inspector_results: signal(Vec::new()),
@@ -724,6 +755,7 @@ impl AppController {
             owner: root_owner,
             search_gen: Arc::new(AtomicU64::new(0)),
             clipboard_gen: Arc::new(AtomicU64::new(0)),
+            last_copied_secret_hash: Arc::new(Mutex::new(None)),
             anim_gen: Arc::new(AtomicU64::new(0)),
             next_row_id: Arc::new(AtomicU64::new(3)),
             next_run_id: Arc::new(AtomicU64::new(1)),
@@ -734,6 +766,11 @@ impl AppController {
             active_run: Arc::new(Mutex::new(None)),
         };
         ctrl.refresh_vault();
+        if !ctrl.vault_encrypted.get_untracked() {
+            // Default to ephemeral RAM-only runs until the user enables vault encryption or
+            // explicitly opts into unencrypted SQLite storage.
+            ctrl.run_storage_mode.set(RunStorageMode::MemoryOnly);
+        }
         ctrl
     }
 
@@ -817,6 +854,8 @@ impl AppController {
                     c_esc.close_settings();
                 } else if c_esc.confirm_clear_vault.get_untracked() {
                     c_esc.cancel_clear_vault();
+                } else if c_esc.pending_delete_vault_id.get_untracked().is_some() {
+                    c_esc.cancel_delete_vault_wallet();
                 }
             });
         });
@@ -1159,6 +1198,8 @@ impl AppController {
         let report = privacy_shield::apply_screen_capture_protection(enabled);
         batch(|| {
             self.prevent_screen_capture.set(report.enabled);
+            self.shield_supported.set(report.supported);
+            self.shield_best_effort.set(report.best_effort);
             self.shield_mode_label.set(report.mode_label.to_owned());
             self.status_message
                 .set(privacy_shield::status_message(report).to_owned());
@@ -1294,11 +1335,18 @@ impl AppController {
         self.persist_settings();
     }
 
-    /// Immediately hides all revealed secrets (global and per-card), locks any unlocked encrypted
-    /// vault, wipes RAM-only inputs (passwords, extra entropy, inspector text), clears clipboard,
-    /// clears copied-part markers, and enforces Privacy Shield.
+    /// Immediately stops any active search (so no worker retains a cloned vault cipher), hides all
+    /// revealed secrets (global and per-card), locks any unlocked encrypted vault, wipes RAM-only
+    /// inputs (passwords, extra entropy, inspector text), clears clipboard, clears copied-part
+    /// markers, and enforces Privacy Shield where supported.
     pub fn lock_privacy(&self) {
+        if self.running.get_untracked() {
+            self.stop_search();
+        }
         self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut h) = self.last_copied_secret_hash.lock() {
+            *h = None;
+        }
         if let Ok(mut guard) = self.vault_cipher.lock() {
             *guard = None;
         }
@@ -1310,32 +1358,45 @@ impl AppController {
             self.copied_parts.set(HashMap::new());
             self.clipboard_countdown.set(None);
             self.prevent_screen_capture.set(report.enabled);
+            self.shield_supported.set(report.supported);
+            self.shield_best_effort.set(report.best_effort);
             self.shield_mode_label.set(report.mode_label.to_owned());
             self.vault_unlocked.set(false);
             self.vault_pass_input.set(String::new());
             self.vault_pass_confirm.set(String::new());
             self.export_pass_input.set(String::new());
             self.extra_entropy_text.set(String::new());
+            self.passphrase_input_visible.set(false);
             self.inspector_input.set(String::new());
+            self.inspector_input_visible.set(false);
             self.inspector_passphrase.set(String::new());
             self.inspector_results.set(Vec::new());
             self.inspector_error.set(None);
             self.inspector_note.set(None);
             self.confirm_clear_vault.set(false);
+            self.pending_delete_vault_id.set(None);
             if was_encrypted {
                 self.vault_rows.set(Vec::new());
             }
         });
         self.persist_settings();
 
+        let shield_note = if !report.supported {
+            "shield N/A on this OS"
+        } else if report.best_effort {
+            "shield best-effort"
+        } else {
+            "shield ON"
+        };
         let status = self.status_message;
         self.spawn_owned(async move {
             let _ = set_clipboard_text(String::new()).await;
             status.set(if was_encrypted {
-                "Privacy Lock applied: secrets masked, vault locked, clipboard cleared, shield ON"
-                    .to_owned()
+                format!(
+                    "Privacy Lock applied: secrets masked, vault locked, clipboard cleared, {shield_note}"
+                )
             } else {
-                "Privacy Lock applied: secrets masked, clipboard cleared, shield ON".to_owned()
+                format!("Privacy Lock applied: secrets masked, clipboard cleared, {shield_note}")
             });
         });
     }
@@ -1343,6 +1404,9 @@ impl AppController {
     /// Immediately clears the OS clipboard and cancels any pending auto-clear timer.
     pub fn clear_clipboard_now(&self) {
         self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut h) = self.last_copied_secret_hash.lock() {
+            *h = None;
+        }
         self.clipboard_countdown.set(None);
         let status = self.status_message;
         self.spawn_owned(async move {
@@ -1930,10 +1994,11 @@ impl AppController {
         self.vault_cipher.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Reloads persisted wallets from the SQLite vault using the current search query and
-    /// active encryption cipher (if vault encryption is enabled).
+    /// Reloads persisted wallets from the SQLite vault using the current search query, pagination
+    /// limit, and active encryption cipher (if vault encryption is enabled).
     pub fn refresh_vault(&self) {
         let query = self.vault_search.get_untracked();
+        let limit = self.vault_limit.get_untracked().max(DEFAULT_VAULT_LIMIT);
         let cipher = self.active_vault_cipher();
         match VaultStore::open(&self.vault_path) {
             Ok(store) => {
@@ -1948,7 +2013,7 @@ impl AppController {
                     });
                     return;
                 }
-                match store.list_recent_with_cipher(Some(&query), 200, cipher.as_ref()) {
+                match store.list_recent_with_cipher(Some(&query), limit, cipher.as_ref()) {
                     Ok(rows) => {
                         batch(|| {
                             self.vault_encrypted.set(encrypted);
@@ -1968,6 +2033,16 @@ impl AppController {
                     .set(Some(format!("Vault open failed: {err}")));
             }
         }
+    }
+
+    /// Increases the Vault tab page size by 200 rows and reloads from SQLite.
+    pub fn load_more_vault(&self) {
+        let next = self
+            .vault_limit
+            .get_untracked()
+            .saturating_add(VAULT_PAGE_STEP);
+        self.vault_limit.set(next);
+        self.refresh_vault();
     }
 
     /// Encrypts the local SQLite vault at rest using Argon2id (64 MiB, t=3, p=4) + AES-256-GCM,
@@ -1998,9 +2073,13 @@ impl AppController {
                         self.vault_pass_confirm.set(String::new());
                         self.vault_encrypted.set(true);
                         self.vault_unlocked.set(true);
+                        if self.run_storage_mode.get_untracked() == RunStorageMode::MemoryOnly {
+                            self.run_storage_mode.set(RunStorageMode::SaveToVault);
+                            self.dry_run.set(false);
+                        }
                         self.error_message.set(None);
                         self.status_message.set(
-                            "Vault encrypted with Argon2id + AES-256-GCM and freed pages scrubbed"
+                            "Vault encrypted with Argon2id + AES-256-GCM and freed pages scrubbed (Vault storage enabled)"
                                 .to_owned(),
                         );
                     });
@@ -2207,6 +2286,26 @@ impl AppController {
         });
     }
 
+    /// Arms two-step destructive confirmation before permanently deleting a single wallet from
+    /// the SQLite vault and scrubbing freed pages.
+    pub fn request_delete_vault_wallet(&self, id: i64, short_addr: &str) {
+        self.pending_delete_vault_id.set(Some(id));
+        self.status_message.set(format!(
+            "Click Confirm Delete to permanently remove {short_addr} and scrub SQLite pages (Esc cancels)"
+        ));
+    }
+
+    /// Cancels an armed single-wallet delete confirmation.
+    pub fn cancel_delete_vault_wallet(&self) {
+        self.pending_delete_vault_id.set(None);
+    }
+
+    /// Confirms and permanently deletes the armed single wallet from the SQLite vault.
+    pub fn confirm_delete_vault_wallet_now(&self, id: i64) {
+        self.pending_delete_vault_id.set(None);
+        self.delete_vault_wallet(id);
+    }
+
     /// Deletes a stored wallet from the SQLite vault and refreshes the list.
     pub fn delete_vault_wallet(&self, id: i64) {
         match VaultStore::open(&self.vault_path) {
@@ -2247,7 +2346,8 @@ impl AppController {
     }
 
     /// Copies text to the OS clipboard; when `is_secret` and auto-clear are enabled, schedules
-    /// an automatic clipboard wipe with a live countdown.
+    /// an automatic clipboard wipe with a live countdown that only clears if the clipboard still
+    /// matches the copied secret (never clobbering unrelated user copies).
     pub fn copy_text(&self, label: impl Into<String>, value: String, is_secret: bool) {
         let label = label.into();
         let status = self.status_message;
@@ -2255,7 +2355,20 @@ impl AppController {
         let clear_secs = clamp_clipboard_clear_secs(self.clipboard_clear_secs.get_untracked());
         let countdown = self.clipboard_countdown;
         let gen_counter = Arc::clone(&self.clipboard_gen);
+        let hash_slot = Arc::clone(&self.last_copied_secret_hash);
         let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let expected_hash: Option<[u8; 32]> = if auto_clear {
+            let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
+            if let Ok(mut h) = hash_slot.lock() {
+                *h = Some(digest);
+            }
+            Some(digest)
+        } else {
+            if let Ok(mut h) = hash_slot.lock() {
+                *h = None;
+            }
+            None
+        };
 
         self.spawn_owned(async move {
             let wrote_hardened = is_secret && os_hardening::set_sensitive_clipboard_text(&value);
@@ -2283,9 +2396,21 @@ impl AppController {
                 timer(Duration::from_secs(1)).await;
             }
             if gen_counter.load(Ordering::Acquire) == my_gen {
-                let _ = set_clipboard_text(String::new()).await;
+                let current = clipboard_text().await;
+                let still_matches = expected_hash.is_some_and(|expected| {
+                    !current.is_empty()
+                        && <[u8; 32]>::from(Sha256::digest(current.as_bytes())) == expected
+                });
+                if let Ok(mut h) = hash_slot.lock() {
+                    *h = None;
+                }
                 countdown.set(None);
-                status.set("Sensitive clipboard entry automatically cleared".to_owned());
+                if still_matches {
+                    let _ = set_clipboard_text(String::new()).await;
+                    status.set("Sensitive clipboard entry automatically cleared".to_owned());
+                } else {
+                    status.set("Clipboard changed by user; skipped auto-clear".to_owned());
+                }
             }
         });
     }
@@ -2465,6 +2590,86 @@ impl AppController {
                         error.set(Some(format!("Vault open failed: {err}")));
                     }
                 }
+            }
+        });
+    }
+
+    /// Restores wallets from an encrypted `*.evault.json` backup at `path` into the active SQLite
+    /// vault using the password currently entered in `export_pass_input`.
+    pub fn restore_encrypted_backup_from_path(
+        &self,
+        path: PathBuf,
+    ) -> Result<BackupRestoreReport, String> {
+        if self.vault_encrypted.get_untracked() && !self.vault_unlocked.get_untracked() {
+            let msg = "Vault is locked - unlock it before restoring an encrypted backup".to_owned();
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        let pass = self.export_pass_input.get_untracked();
+        if pass.is_empty() {
+            let msg =
+                "Enter the backup password in the Export Password box before restoring an encrypted backup"
+                    .to_owned();
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        let cipher = self.active_vault_cipher();
+        let mut store = VaultStore::open(&self.vault_path).map_err(|e| {
+            let msg = format!("Vault open failed: {e}");
+            self.error_message.set(Some(msg.clone()));
+            msg
+        })?;
+        match store.import_encrypted_backup(&path, &pass, cipher.as_ref()) {
+            Ok(report) => {
+                batch(|| {
+                    self.export_pass_input.set(String::new());
+                    self.error_message.set(None);
+                    self.status_message.set(format!(
+                        "Restored {} wallet(s) from encrypted backup ({} duplicate(s) skipped)",
+                        report.inserted, report.skipped_duplicates
+                    ));
+                });
+                self.refresh_vault();
+                Ok(report)
+            }
+            Err(err) => {
+                let msg = format!("Encrypted backup restore failed: {err}");
+                self.error_message.set(Some(msg.clone()));
+                Err(msg)
+            }
+        }
+    }
+
+    /// Opens a native OS file picker to restore an encrypted `*.evault.json` backup into the local
+    /// SQLite vault (re-encrypting imported rows with the active vault cipher if encrypted).
+    pub fn restore_encrypted_backup(&self) {
+        if self.vault_encrypted.get_untracked() && !self.vault_unlocked.get_untracked() {
+            self.error_message.set(Some(
+                "Vault is locked - unlock it before restoring an encrypted backup".to_owned(),
+            ));
+            return;
+        }
+        let pass = self.export_pass_input.get_untracked();
+        if pass.is_empty() {
+            self.error_message.set(Some(
+                "Enter the backup password in the Export Password box before clicking Restore Backup"
+                    .to_owned(),
+            ));
+            return;
+        }
+        let ctrl = self.clone();
+        self.spawn_owned(async move {
+            let picked = pick_paths(
+                OpenDialog::files()
+                    .title("Restore Encrypted Vault Backup (*.evault.json)")
+                    .filter(FileFilter::new("Ecclesia Encrypted Vault", ["json"])),
+            )
+            .await;
+
+            if let Ok(Some(paths)) = picked
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = ctrl.restore_encrypted_backup_from_path(path);
             }
         });
     }
@@ -3004,6 +3209,7 @@ impl AppController {
         let force_stopped = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SearchStats::new());
         let pending_matches: Arc<Mutex<VecDeque<Wallet>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let save_errors: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let finished: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
 
         let active = Arc::new(ActiveRun {
@@ -3012,6 +3218,7 @@ impl AppController {
             force_stopped: Arc::clone(&force_stopped),
             stats: Arc::clone(&stats),
             pending_matches: Arc::clone(&pending_matches),
+            save_errors: Arc::clone(&save_errors),
             finished: Arc::clone(&finished),
             target_limit: limit,
         });
@@ -3060,12 +3267,23 @@ impl AppController {
 
         thread::spawn(move || {
             let store_lock = if run_mode == RunMode::Live {
-                VaultStore::open(&vault_path).ok().map(Mutex::new)
+                match VaultStore::open(&vault_path) {
+                    Ok(store) => Some(Mutex::new(store)),
+                    Err(err) => {
+                        if let Ok(mut errs) = save_errors.lock() {
+                            errs.push_back(format!(
+                                "Vault open failed (matches kept in Live Matches only): {err}"
+                            ));
+                        }
+                        None
+                    }
+                }
             } else {
                 None
             };
 
             let pending_cb = Arc::clone(&pending_matches);
+            let save_errs_cb = Arc::clone(&save_errors);
             let force_cb = Arc::clone(&force_stopped);
             let cipher_cb = active_cipher;
             let on_match = move |wallet: Wallet| {
@@ -3076,8 +3294,13 @@ impl AppController {
                 }
                 if let Some(store) = &store_lock
                     && let Ok(guard) = store.lock()
+                    && let Err(err) = guard.insert_wallet_with_cipher(&wallet, cipher_cb.as_ref())
+                    && let Ok(mut errs) = save_errs_cb.lock()
                 {
-                    let _ = guard.insert_wallet_with_cipher(&wallet, cipher_cb.as_ref());
+                    errs.push_back(format!(
+                        "Vault persistence failed for {} (still shown in Live Matches): {err}",
+                        wallet.checksum_address
+                    ));
                 }
                 if let Ok(mut q) = pending_cb.lock() {
                     q.push_back(wallet);
@@ -3128,6 +3351,12 @@ impl AppController {
                         drained.push(w);
                     }
                 }
+                let mut last_save_err = None;
+                if let Ok(mut errs) = active.save_errors.lock() {
+                    while let Some(e) = errs.pop_front() {
+                        last_save_err = Some(e);
+                    }
+                }
 
                 let checked = active.stats.checked();
                 let matched = active.stats.matched();
@@ -3142,6 +3371,9 @@ impl AppController {
                     ctrl.matched.set(matched);
                     ctrl.rate_per_sec.set(rate);
                     ctrl.elapsed_ms.set(elapsed_ms);
+                    if let Some(err_msg) = last_save_err {
+                        ctrl.error_message.set(Some(err_msg));
+                    }
 
                     if has_new || done.is_some() {
                         ctrl.live_runs.update(|runs| {
@@ -3221,6 +3453,12 @@ impl AppController {
                     drained.push(w);
                 }
             }
+            let mut last_save_err = None;
+            if let Ok(mut errs) = active.save_errors.lock() {
+                while let Some(e) = errs.pop_front() {
+                    last_save_err = Some(e);
+                }
+            }
 
             let checked = active.stats.checked();
             let matched = active.stats.matched();
@@ -3235,6 +3473,9 @@ impl AppController {
                 self.matched.set(matched);
                 self.rate_per_sec.set(rate);
                 self.elapsed_ms.set(elapsed_ms);
+                if let Some(err_msg) = last_save_err {
+                    self.error_message.set(Some(err_msg));
+                }
                 self.live_runs.update(|runs| {
                     if let Some(group) = runs.iter_mut().find(|r| r.run_id == active_id) {
                         group.checked_count = checked;

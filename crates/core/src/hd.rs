@@ -9,6 +9,7 @@ use k256::{
 };
 use sha2::Sha512;
 use tiny_keccak::{Hasher, Keccak};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::CoreError;
 
@@ -181,56 +182,58 @@ pub fn derive_private_key(seed: &[u8; 64], path: &DerivationPath) -> Result<[u8;
     let mut mac = HmacSha512::new_from_slice(b"Bitcoin seed")
         .map_err(|e| CoreError::DerivationFailed(e.to_string()))?;
     mac.update(seed);
-    let master = mac.finalize().into_bytes();
+    let mut master = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
 
-    let mut key_bytes = [0u8; 32];
-    let mut chain_code = [0u8; 32];
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
+    let mut chain_code = Zeroizing::new([0u8; 32]);
     key_bytes.copy_from_slice(&master[..32]);
     chain_code.copy_from_slice(&master[32..64]);
+    master.zeroize();
 
-    let mut scalar = bytes_to_nonzero_scalar(&key_bytes)?;
+    let mut scalar = Zeroizing::new(bytes_to_nonzero_scalar(&key_bytes)?);
 
     for &index in path.indices() {
-        let mut child_mac = HmacSha512::new_from_slice(&chain_code)
+        let mut child_mac = HmacSha512::new_from_slice(&*chain_code)
             .map_err(|e| CoreError::DerivationFailed(e.to_string()))?;
 
         if index.is_hardened() {
-            let mut data = [0u8; 37];
+            let mut data = Zeroizing::new([0u8; 37]);
             data[0] = 0x00;
-            data[1..33].copy_from_slice(&key_bytes);
+            data[1..33].copy_from_slice(&*key_bytes);
             data[33..37].copy_from_slice(&index.to_be_bytes());
-            child_mac.update(&data);
+            child_mac.update(&*data);
         } else {
-            let pubkey_point = (ProjectivePoint::GENERATOR * scalar).to_affine();
+            let pubkey_point = (ProjectivePoint::GENERATOR * *scalar).to_affine();
             let encoded = pubkey_point.to_encoded_point(true);
-            let mut data = [0u8; 37];
+            let mut data = Zeroizing::new([0u8; 37]);
             data[0..33].copy_from_slice(encoded.as_bytes());
             data[33..37].copy_from_slice(&index.to_be_bytes());
-            child_mac.update(&data);
+            child_mac.update(&*data);
         }
 
-        let digest = child_mac.finalize().into_bytes();
-        let mut il = [0u8; 32];
+        let digest = Zeroizing::new(<[u8; 64]>::from(child_mac.finalize().into_bytes()));
+        let mut il = Zeroizing::new([0u8; 32]);
         il.copy_from_slice(&digest[..32]);
-        let il_scalar = bytes_to_nonzero_scalar(&il)?;
-        let next_scalar = scalar + il_scalar;
+        let il_scalar = Zeroizing::new(bytes_to_nonzero_scalar(&il)?);
+        let next_scalar = *scalar + *il_scalar;
         if bool::from(next_scalar.is_zero()) {
             return Err(CoreError::InvalidPrivateKey);
         }
 
-        scalar = next_scalar;
-        let scalar_bytes = scalar.to_bytes();
-        key_bytes.copy_from_slice(scalar_bytes.as_ref());
+        *scalar = next_scalar;
+        let mut scalar_bytes: [u8; 32] = scalar.to_bytes().into();
+        key_bytes.copy_from_slice(&scalar_bytes);
+        scalar_bytes.zeroize();
         chain_code.copy_from_slice(&digest[32..64]);
     }
 
-    Ok(key_bytes)
+    Ok(*key_bytes)
 }
 
 /// Derives a 20-byte Ethereum address from a 32-byte big-endian secp256k1 private key.
 pub fn private_key_to_address(privkey: &[u8; 32]) -> Result<[u8; 20], CoreError> {
-    let scalar = bytes_to_nonzero_scalar(privkey)?;
-    let affine = (ProjectivePoint::GENERATOR * scalar).to_affine();
+    let scalar = Zeroizing::new(bytes_to_nonzero_scalar(privkey)?);
+    let affine = (ProjectivePoint::GENERATOR * *scalar).to_affine();
     Ok(affine_point_to_address(&affine))
 }
 

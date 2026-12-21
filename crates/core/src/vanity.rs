@@ -925,7 +925,9 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Extracts literal anchored hex prefix/suffix hints from simple regular expressions
-/// (e.g. `^0xdead.*beef$`), skipping alternation (`|`) or lookaround patterns to remain sound.
+/// (e.g. `^0xdead.*beef$`), skipping alternation (`|`), lookarounds (`(?`), escapes (`\x41`,
+/// `\u0041`, `\10`), character classes, and quantified tails so GPU pre-filtering is strictly
+/// sound and never drops valid matches.
 fn extract_regex_hex_hints(pattern: &str) -> (Vec<u8>, Vec<u8>) {
     if pattern.contains('|') || pattern.contains("(?") {
         return (Vec::new(), Vec::new());
@@ -955,25 +957,144 @@ fn extract_regex_hex_hints(pattern: &str) -> (Vec<u8>, Vec<u8>) {
         }
     }
 
+    // Forward token scan for trailing anchored hex literals before `$` so escapes like `\x41$`,
+    // `\u0041$`, `\10$`, character classes `[a-f]$`, and quantified groups `(cafe)?$` are never
+    // misinterpreted as literal hex suffix nibbles.
     let mut suffix = Vec::new();
     if let Some(rest) = pattern.strip_suffix('$') {
         let bytes = rest.as_bytes();
-        let mut rev = Vec::new();
-        let mut i = bytes.len();
-        while i > 0 && rev.len() < 40 {
-            let b = bytes[i - 1];
-            if let Some(n) = ascii_hex_nibble(b) {
-                if i >= 2 && bytes[i - 2] == b'\\' {
+        let mut i = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut trailing = Vec::new();
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                trailing.clear();
+                i += 1;
+                if i >= bytes.len() {
                     break;
                 }
-                rev.push(n);
-                i -= 1;
-            } else {
-                break;
+                match bytes[i] {
+                    b'x' => {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'{' {
+                            while i < bytes.len() && bytes[i] != b'}' {
+                                i += 1;
+                            }
+                            i = (i + 1).min(bytes.len());
+                        } else {
+                            i = (i + 2).min(bytes.len());
+                        }
+                    }
+                    b'u' | b'U' => {
+                        let esc = bytes[i];
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'{' {
+                            while i < bytes.len() && bytes[i] != b'}' {
+                                i += 1;
+                            }
+                            i = (i + 1).min(bytes.len());
+                        } else {
+                            let width = if esc == b'U' { 8 } else { 4 };
+                            i = (i + width).min(bytes.len());
+                        }
+                    }
+                    b'p' | b'P' | b'k' | b'g' => {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'{' {
+                            while i < bytes.len() && bytes[i] != b'}' {
+                                i += 1;
+                            }
+                            i = (i + 1).min(bytes.len());
+                        } else {
+                            i = (i + 1).min(bytes.len());
+                        }
+                    }
+                    b'0'..=b'9' => {
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if bracket_depth > 0 {
+                if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                    // POSIX character class `[:xdigit:]` inside `[...]`.
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b':' && bytes[i + 1] == b']') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == b']' {
+                    bracket_depth -= 1;
+                }
+                trailing.clear();
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'[' => {
+                    bracket_depth += 1;
+                    trailing.clear();
+                    i += 1;
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    trailing.clear();
+                    i += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    trailing.clear();
+                    i += 1;
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    trailing.clear();
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    trailing.clear();
+                    i += 1;
+                }
+                _ if paren_depth > 0 || brace_depth > 0 => {
+                    trailing.clear();
+                    i += 1;
+                }
+                b'?' | b'*' | b'+' => {
+                    trailing.clear();
+                    i += 1;
+                }
+                _ => {
+                    if let Some(n) = ascii_hex_nibble(b)
+                        && !matches!(bytes.get(i + 1), Some(b'?' | b'*' | b'{'))
+                    {
+                        trailing.push(n);
+                    } else {
+                        trailing.clear();
+                    }
+                    i += 1;
+                }
             }
         }
-        rev.reverse();
-        suffix = rev;
+
+        if trailing.len() > 40 {
+            let drain = trailing.len() - 40;
+            trailing.drain(..drain);
+        }
+        suffix = trailing;
     }
 
     if prefix.len() + suffix.len() > 40 {
@@ -1244,6 +1365,37 @@ mod tests {
         assert!(!filter.gpu_hints().exact);
         assert!(filter.matches_hex_str("0x00ff1234567890abcdef1234567890abcdefcafe"));
         assert!(!filter.matches_hex_str("0x00fe1234567890abcdef1234567890abcdefcafe"));
+
+        // Regression tests (L8): regex escapes, character classes, and quantified tails MUST NOT
+        // be misinterpreted as literal hex suffixes.
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*\x41$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*\u0041$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*\u{0041}$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*\10$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*(cafe)?$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*[0-9a-f]{4}$"),
+            (vec![13, 14, 10, 13], vec![])
+        );
+        assert_eq!(
+            extract_regex_hex_hints(r"^0xdead.*[a-f]beef$"),
+            (vec![13, 14, 10, 13], vec![11, 14, 14, 15])
+        );
     }
 
     #[test]

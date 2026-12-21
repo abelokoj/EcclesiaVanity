@@ -292,6 +292,8 @@ where
 fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> impl IntoElement {
     let c_shield_toggle = ctrl.clone();
     let c_shield_lbl = ctrl.clone();
+    let c_shield_ic = ctrl.clone();
+    let c_shield_dis = ctrl.clone();
     let c_lock = ctrl.clone();
     let c_theme_btn = ctrl.clone();
     let c_theme_lbl = ctrl.clone();
@@ -313,8 +315,14 @@ fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> im
         row = row.child(
             Button::new(
                 move || {
-                    if c_shield_lbl.prevent_screen_capture.get() {
-                        "Shield ON"
+                    if !c_shield_lbl.shield_supported.get() {
+                        "Shield N/A"
+                    } else if c_shield_lbl.prevent_screen_capture.get() {
+                        if c_shield_lbl.shield_best_effort.get() {
+                            "Shield Best-Effort"
+                        } else {
+                            "Shield ON"
+                        }
                     } else {
                         "Shield OFF"
                     }
@@ -323,12 +331,13 @@ fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> im
             )
             .compact()
             .icon(move || {
-                if c_shield_lbl.prevent_screen_capture.get() {
+                if c_shield_ic.shield_supported.get() && c_shield_ic.prevent_screen_capture.get() {
                     IconName::Shield
                 } else {
                     IconName::ShieldOff
                 }
             })
+            .disabled(move || !c_shield_dis.shield_supported.get())
             .variant(ButtonVariant::Secondary),
         );
     }
@@ -410,6 +419,8 @@ fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> im
 /// Clickable centered status pill used by Design C (Two-Line Brand) and Design D (Slim-Caption C).
 fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
     let shield_sig = ctrl.prevent_screen_capture;
+    let shield_sup = ctrl.shield_supported;
+    let shield_be = ctrl.shield_best_effort;
     let use_gpu = ctrl.use_gpu;
     let devices = ctrl.gpu_devices;
     let c_shield = ctrl.clone();
@@ -429,9 +440,16 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
         .window_drag(false)
         .child(
             press()
+                .disabled(move || !shield_sup.get())
                 .label(move || {
-                    Some(SharedString::from(if shield_sig.get() {
-                        "Shield ON"
+                    Some(SharedString::from(if !shield_sup.get() {
+                        "Shield N/A"
+                    } else if shield_sig.get() {
+                        if shield_be.get() {
+                            "Shield Best-Effort"
+                        } else {
+                            "Shield ON"
+                        }
                     } else {
                         "Shield OFF"
                     }))
@@ -444,7 +462,7 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
                         .gap(px(s(6.0)))
                         .child(view().w(px(s(7.5))).h(px(s(7.5))).rounded(px(s(4.0))).bg(
                             move || {
-                                if shield_sig.get() {
+                                if shield_sup.get() && shield_sig.get() && !shield_be.get() {
                                     colors::up()
                                 } else {
                                     colors::warn()
@@ -453,8 +471,14 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
                         ))
                         .child(
                             text(move || {
-                                if shield_sig.get() {
-                                    "Shield ON"
+                                if !shield_sup.get() {
+                                    "Shield N/A"
+                                } else if shield_sig.get() {
+                                    if shield_be.get() {
+                                        "Shield Best-Effort"
+                                    } else {
+                                        "Shield ON"
+                                    }
                                 } else {
                                     "Shield OFF"
                                 }
@@ -1515,11 +1539,61 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                         },
                     ))
                     .child(field_label("BIP-39 Passphrases (comma-separated, NFKD)"))
-                    .child(styled_input(
-                        ctrl.passphrases_text,
-                        "Optional: alpha, beta, gamma",
-                        running,
-                    ))
+                    .child({
+                        let pass_sig = ctrl.passphrases_text;
+                        let pass_vis = ctrl.passphrase_input_visible;
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(
+                                    input()
+                                        .value(move || pass_sig.get())
+                                        .on_change(move |v: &str| pass_sig.set(v.to_owned()))
+                                        .disabled(move || running.get())
+                                        .masked(move || !pass_vis.get())
+                                        .auto_correct(false)
+                                        .placeholder("Optional: alpha, beta, gamma")
+                                        .label("BIP-39 passphrases")
+                                        .h(px(cs(34.0)))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(s(radius::CONTROL)))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(fs(13.0)))
+                                        .text_color(colors::text()),
+                                ),
+                            )
+                            .child(compact_icon_button(
+                                move || {
+                                    if pass_vis.get() {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    }
+                                },
+                                move || {
+                                    if pass_vis.get() {
+                                        colors::accent()
+                                    } else {
+                                        colors::text()
+                                    }
+                                },
+                                move || pass_vis.get(),
+                                false,
+                                move || {
+                                    if pass_vis.get() {
+                                        "Hide passphrases"
+                                    } else {
+                                        "Show passphrases"
+                                    }
+                                },
+                                move || pass_vis.set(!pass_vis.get_untracked()),
+                            ))
+                    })
                     .child(
                         view()
                             .flex_row()
@@ -1575,6 +1649,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
     let regex_engine = ctrl.regex_engine;
     let regex_cs = ctrl.regex_case_sensitive;
     let storage_mode = ctrl.run_storage_mode;
+    let vault_enc = ctrl.vault_encrypted;
 
     let c_add_pair = ctrl.clone();
     let c_edit_pair = ctrl.clone();
@@ -1938,17 +2013,27 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     text(move || match storage_mode.get() {
                         RunStorageMode::SaveToVault => {
-                            "Vault: persists verified matches to local SQLite WAL (AES-256-GCM if encrypted)."
+                            if vault_enc.get() {
+                                "Vault: persists verified matches to Argon2id + AES-256-GCM encrypted SQLite WAL."
+                            } else {
+                                "Vault: unencrypted SQLite on disk - enable encryption in Settings -> Privacy or use Memory-Only."
+                            }
                         }
                         RunStorageMode::MemoryOnly => {
-                            "Memory-Only: displays verified matches in RAM without writing a single byte to disk."
+                            "Memory-Only: displays verified matches in RAM without writing a single byte to disk (default until vault is encrypted)."
                         }
                         RunStorageMode::DryRun => {
                             "Dry-Run: pure throughput benchmark without retaining or saving matches."
                         }
                     })
                     .text_size(px(fs(10.6)))
-                    .text_color(colors::faint()),
+                    .text_color(move || {
+                        if storage_mode.get() == RunStorageMode::SaveToVault && !vault_enc.get() {
+                            colors::warn()
+                        } else {
+                            colors::faint()
+                        }
+                    }),
                 ),
         )
         .child(
@@ -2077,7 +2162,7 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                 .text_color(colors::text()),
                         )
                         .child(
-                            text("Off by default for local disk privacy")
+                            text("Off by default; enabling stores passphrases in plaintext in settings.json")
                                 .text_size(px(fs(10.5)))
                                 .text_color(colors::faint()),
                         ),
@@ -2340,6 +2425,8 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
 
 fn privacy_card(ctrl: AppController) -> impl IntoElement {
     let shield_sig = ctrl.prevent_screen_capture;
+    let shield_sup = ctrl.shield_supported;
+    let shield_be = ctrl.shield_best_effort;
     let shield_mode = ctrl.shield_mode_label;
     let auto_clip = ctrl.auto_clear_clipboard;
     let clip_secs = ctrl.clipboard_clear_secs;
@@ -2369,9 +2456,9 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
         .icon(IconName::Shield)
         .icon_tint(colors::accent())
         .title("Privacy & Capture Shield")
-        .subtitle("OS-level anti-screenshot and anti-clipboard-monitor defense")
+        .subtitle("OS capture guards, clipboard hygiene, encrypted vault & memory hardening")
         .right(Badge::new(move || shield_mode.get()).tone(move || {
-            if shield_sig.get() {
+            if shield_sup.get() && shield_sig.get() && !shield_be.get() {
                 Tone::Up
             } else {
                 Tone::Warn
@@ -2400,6 +2487,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     toggle()
                         .value(move || shield_sig.get())
+                        .disabled(move || !shield_sup.get())
                         .label(Some(SharedString::from("Prevent Screenshots")))
                         .on_change(move |&enabled: &bool| {
                             c_shield.set_privacy_shield(enabled);
@@ -4446,6 +4534,9 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let status = ctrl.status_message;
     let error = ctrl.error_message;
     let clip_countdown = ctrl.clipboard_countdown;
+    let shield_sig = ctrl.prevent_screen_capture;
+    let shield_sup = ctrl.shield_supported;
+    let shield_be = ctrl.shield_best_effort;
 
     let c_count = ctrl.clone();
     let c_tab = ctrl.clone();
@@ -4453,6 +4544,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let c_csv = ctrl.clone();
     let c_json = ctrl.clone();
     let c_backup = ctrl.clone();
+    let c_restore = ctrl.clone();
     let c_clear = ctrl.clone();
     let c_shred_req = ctrl.clone();
     let c_shred_ok = ctrl.clone();
@@ -4560,6 +4652,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                     })
                                     .compact()
                                     .icon(IconName::Lock)
+                                    .variant(ButtonVariant::Secondary),
+                                )
+                                .child(
+                                    Button::new("Restore Backup", move || {
+                                        c_restore.restore_encrypted_backup();
+                                    })
+                                    .compact()
+                                    .icon(IconName::Folder)
                                     .variant(ButtonVariant::Secondary),
                                 )
                                 .child(
@@ -4759,11 +4859,19 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                             ))
                             .child(when(
                                 move || live_runs.get().is_empty() && !running.get(),
-                                || {
+                                move || {
                                     empty_state(
                                         IconName::Shield,
                                         "No live matches yet",
-                                        "Privacy Shield protects this window from capture. Configure your vanity filter on the left and press Start Search.",
+                                        move || {
+                                            if shield_sup.get() && shield_sig.get() && !shield_be.get() {
+                                                "Privacy Shield is active for standard Windows captures. Configure your vanity filter on the left and press Start Search."
+                                            } else if shield_sup.get() && shield_sig.get() && shield_be.get() {
+                                                "Privacy Shield is best-effort on macOS (ScreenCaptureKit can bypass). Keep secrets masked while sharing your screen."
+                                            } else {
+                                                "Configure your vanity filter on the left and press Start Search. Keep secrets masked when screen-sharing or recording."
+                                            }
+                                        },
                                     )
                                 },
                             ))
@@ -5029,25 +5137,70 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                 },
                                 move || {
                                     let c_inner = c.clone();
-                                    preserved_scroll(c_inner.clone(), ScrollSlot::Vault)
-                                        .child(view().flex_col().gap_3().child(each(
-                                            move || vault_rows.get(),
-                                            |row| row.id,
-                                            move |row, idx_sig| {
-                                                let item = row.get_untracked();
-                                                let key = format!("vault:{}", item.id);
-                                                let display_idx = idx_sig.get_untracked() + 1;
-                                                wallet_card(
-                                                    c_inner.clone(),
-                                                    key,
-                                                    display_idx,
-                                                    false,
-                                                    item.wallet,
-                                                    Some(item.id),
-                                                    Some(item.created_at),
-                                                )
-                                            },
-                                        )))
+                                    let c_more = c.clone();
+                                    preserved_scroll(c_inner.clone(), ScrollSlot::Vault).child(
+                                        view()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(each(
+                                                move || vault_rows.get(),
+                                                |row| row.id,
+                                                move |row, idx_sig| {
+                                                    let item = row.get_untracked();
+                                                    let key = format!("vault:{}", item.id);
+                                                    let display_idx = idx_sig.get_untracked() + 1;
+                                                    wallet_card(
+                                                        c_inner.clone(),
+                                                        key,
+                                                        display_idx,
+                                                        false,
+                                                        item.wallet,
+                                                        Some(item.id),
+                                                        Some(item.created_at),
+                                                    )
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    vault_search.get().trim().is_empty()
+                                                        && (vault_rows.get().len() as u64)
+                                                            < vault_total.get()
+                                                },
+                                                move || {
+                                                    let c_btn = c_more.clone();
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(s(radius::CONTROL)))
+                                                        .border_1()
+                                                        .border_color(colors::line())
+                                                        .bg(colors::surface())
+                                                        .child(
+                                                            text(move || {
+                                                                format!(
+                                                                    "Showing newest {} of {} wallets",
+                                                                    vault_rows.get().len(),
+                                                                    vault_total.get()
+                                                                )
+                                                            })
+                                                            .text_size(px(fs(12.0)))
+                                                            .text_color(colors::muted())
+                                                            .tabular_nums(),
+                                                        )
+                                                        .child(
+                                                            Button::new("Load More (+200)", move || {
+                                                                c_btn.load_more_vault();
+                                                            })
+                                                            .compact()
+                                                            .variant(ButtonVariant::Secondary),
+                                                        )
+                                                },
+                                            )),
+                                    )
                                 },
                             ))
                     },
@@ -5061,6 +5214,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
 
 fn inspector_panel(ctrl: AppController) -> impl IntoElement {
     let input_sig = ctrl.inspector_input;
+    let input_vis = ctrl.inspector_input_visible;
     let pass_sig = ctrl.inspector_passphrase;
     let path_sig = ctrl.inspector_hd_path;
     let results_sig = ctrl.inspector_results;
@@ -5084,22 +5238,57 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                     )
                     .child(field_label("BIP-39 Mnemonic (12 or 24 words) or Private Key Hex"))
                     .child(
-                        input()
-                            .value(move || input_sig.get())
-                            .on_change(move |v: &str| input_sig.set(v.to_owned()))
-                            .auto_correct(false)
-                            .placeholder("abandon abandon ... about   OR   0x1ab42cc4...")
-                            .label("Inspector mnemonic or private key")
-                            .h(px(cs(36.0)))
-                            .px(px(12.0))
-                            .border_1()
-                            .border_color(colors::border())
-                            .rounded(px(s(radius::CONTROL)))
-                            .border_curve(BorderCurve::Continuous)
-                            .bg(colors::surface())
-                            .app_class("font-mono")
-                            .text_size(px(fs(12.5)))
-                            .text_color(colors::text()),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(
+                                    input()
+                                        .value(move || input_sig.get())
+                                        .on_change(move |v: &str| input_sig.set(v.to_owned()))
+                                        .masked(move || !input_vis.get())
+                                        .auto_correct(false)
+                                        .placeholder("abandon abandon ... about   OR   0x1ab42cc4...")
+                                        .label("Inspector mnemonic or private key")
+                                        .h(px(cs(36.0)))
+                                        .px(px(12.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(s(radius::CONTROL)))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .app_class("font-mono")
+                                        .text_size(px(fs(12.5)))
+                                        .text_color(colors::text()),
+                                ),
+                            )
+                            .child(compact_icon_button(
+                                move || {
+                                    if input_vis.get() {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    }
+                                },
+                                move || {
+                                    if input_vis.get() {
+                                        colors::accent()
+                                    } else {
+                                        colors::text()
+                                    }
+                                },
+                                move || input_vis.get(),
+                                false,
+                                move || {
+                                    if input_vis.get() {
+                                        "Hide inspector input"
+                                    } else {
+                                        "Show inspector input"
+                                    }
+                                },
+                                move || input_vis.set(!input_vis.get_untracked()),
+                            )),
                     )
                     .child(
                         view()
@@ -5211,7 +5400,11 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
     )
 }
 
-fn empty_state(ic: IconName, title: &'static str, detail: &'static str) -> impl IntoElement {
+fn empty_state(
+    ic: IconName,
+    title: &'static str,
+    detail: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
     view()
         .flex_1()
         .items_center()
@@ -5271,6 +5464,7 @@ fn wallet_card(
     let key_eye_lbl = item_key.clone();
     let key_eye_click = item_key.clone();
     let key_eye_tt = item_key.clone();
+    let key_pass_vis = item_key.clone();
     let key_secret_ic = item_key.clone();
     let key_secret_txt = item_key.clone();
     let key_split_list = item_key.clone();
@@ -5279,15 +5473,24 @@ fn wallet_card(
     let key_override_hl = item_key.clone();
     let key_override_click = item_key;
 
+    let short_addr = if checksum.len() > 14 {
+        format!("{}...{}", &checksum[..8], &checksum[checksum.len() - 4..])
+    } else {
+        checksum.clone()
+    };
+    let pending_del_sig = ctrl.pending_delete_vault_id;
     let c_eye_state = ctrl.clone();
     let c_eye_tint = ctrl.clone();
     let c_eye_hl = ctrl.clone();
     let c_eye_lbl = ctrl.clone();
     let c_eye_click = ctrl.clone();
     let c_eye_tt = ctrl.clone();
+    let c_pass_vis = ctrl.clone();
     let c_addr = ctrl.clone();
     let c_v3 = ctrl.clone();
-    let c_del = ctrl.clone();
+    let c_del_req = ctrl.clone();
+    let c_del_ok = ctrl.clone();
+    let c_del_no = ctrl.clone();
     let c_secret_ic = ctrl.clone();
     let c_secret_txt = ctrl.clone();
     let c_split_list = ctrl.clone();
@@ -5363,7 +5566,21 @@ fn wallet_card(
                                     }))
                                     .child(when(move || has_pass, {
                                         let p = pass_tag.clone();
-                                        move || Badge::new(p.clone()).tone(Tone::Accent)
+                                        let c_pv = c_pass_vis.clone();
+                                        let k_pv = key_pass_vis.clone();
+                                        move || {
+                                            let p_inner = p.clone();
+                                            let c_inner = c_pv.clone();
+                                            let k_inner = k_pv.clone();
+                                            Badge::new(move || {
+                                                if c_inner.is_item_revealed(&k_inner) {
+                                                    p_inner.clone()
+                                                } else {
+                                                    "Passphrase set".to_owned()
+                                                }
+                                            })
+                                            .tone(Tone::Accent)
+                                        }
                                     }))
                                     .child(when(move || has_time, {
                                         let t = time_tag.clone();
@@ -5454,14 +5671,62 @@ fn wallet_card(
                                         },
                                     ))
                                     .child(when(
-                                        move || vault_id.is_some(),
                                         move || {
-                                            let id = vault_id.unwrap_or_default();
-                                            let c = c_del.clone();
-                                            Button::new("Delete", move || c.delete_vault_wallet(id))
+                                            vault_id
+                                                .is_some_and(|id| pending_del_sig.get() != Some(id))
+                                        },
+                                        {
+                                            let c = c_del_req.clone();
+                                            let sa = short_addr.clone();
+                                            move || {
+                                                let id = vault_id.unwrap_or_default();
+                                                let c_inner = c.clone();
+                                                let sa_inner = sa.clone();
+                                                Button::new("Delete", move || {
+                                                    c_inner
+                                                        .request_delete_vault_wallet(id, &sa_inner);
+                                                })
                                                 .compact()
                                                 .icon(IconName::Trash)
                                                 .variant(ButtonVariant::Ghost)
+                                            }
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            vault_id
+                                                .is_some_and(|id| pending_del_sig.get() == Some(id))
+                                        },
+                                        {
+                                            let c_ok = c_del_ok.clone();
+                                            let c_no = c_del_no.clone();
+                                            move || {
+                                                let id = vault_id.unwrap_or_default();
+                                                let c_ok_in = c_ok.clone();
+                                                let c_no_in = c_no.clone();
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        Button::new("Confirm Delete", move || {
+                                                            c_ok_in
+                                                                .confirm_delete_vault_wallet_now(
+                                                                    id,
+                                                                );
+                                                        })
+                                                        .compact()
+                                                        .icon(IconName::Trash)
+                                                        .variant(ButtonVariant::Danger),
+                                                    )
+                                                    .child(
+                                                        Button::new("Cancel", move || {
+                                                            c_no_in.cancel_delete_vault_wallet();
+                                                        })
+                                                        .compact()
+                                                        .variant(ButtonVariant::Ghost),
+                                                    )
+                                            }
                                         },
                                     )),
                             ),
@@ -5565,7 +5830,7 @@ fn wallet_card(
                                                 .tooltip(styled_tooltip(
                                                     format!("Copy {sec_label}"),
                                                     format!(
-                                                        "Copies {sec_range} only so clipboard monitors never capture the complete secret at once"
+                                                        "Copies {sec_range} only (deters simple single-paste regex monitors; persistent clipboard loggers can still reassemble parts)"
                                                     ),
                                                     Some(
                                                         "Tip: copy parts out of order (e.g. P4 -> P3 -> P1 -> P2)"

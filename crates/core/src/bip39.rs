@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use unicode_normalization::UnicodeNormalization;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     error::CoreError,
@@ -99,6 +100,22 @@ pub fn normalize_nfkd(input: &str) -> String {
     input.nfkd().collect()
 }
 
+/// Canonicalizes a BIP-39 mnemonic phrase per the BIP-39 specification: applies Unicode NFKD
+/// normalization and collapses any surrounding or repeated whitespace (spaces, tabs, newlines)
+/// into single ASCII spaces.
+#[must_use]
+pub fn canonicalize_mnemonic(mnemonic: &str) -> String {
+    let norm = Zeroizing::new(normalize_nfkd(mnemonic));
+    let mut canonical = String::with_capacity(norm.len());
+    for (idx, word) in norm.split_whitespace().enumerate() {
+        if idx > 0 {
+            canonical.push(' ');
+        }
+        canonical.push_str(word);
+    }
+    canonical
+}
+
 /// Pre-normalized BIP-39 passphrase paired with its exact PBKDF2 salt bytes (`"mnemonic" + NFKD(passphrase)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedPassphrase {
@@ -108,11 +125,18 @@ pub struct PreparedPassphrase {
     pub salt: Vec<u8>,
 }
 
+impl Drop for PreparedPassphrase {
+    fn drop(&mut self) {
+        self.display.zeroize();
+        self.salt.zeroize();
+    }
+}
+
 impl PreparedPassphrase {
     /// Builds a normalized PBKDF2 salt from a raw passphrase string.
     #[must_use]
     pub fn new(passphrase: &str) -> Self {
-        let normalized = normalize_nfkd(passphrase);
+        let normalized = Zeroizing::new(normalize_nfkd(passphrase));
         let mut salt = Vec::with_capacity(8 + normalized.len());
         salt.extend_from_slice(b"mnemonic");
         salt.extend_from_slice(normalized.as_bytes());
@@ -134,7 +158,7 @@ pub fn entropy_to_mnemonic_buf(entropy: &[u8], out: &mut [u8; 256]) -> Result<us
 
     let checksum = Sha256::digest(entropy);
     // Size 35 guarantees `byte_pos + 2` is strictly in-bounds even for word 23 (`byte_pos = 31`).
-    let mut combined = [0u8; 35];
+    let mut combined = Zeroizing::new([0u8; 35]);
     combined[..entropy.len()].copy_from_slice(entropy);
     combined[entropy.len()] = checksum[0];
 
@@ -162,7 +186,7 @@ pub fn entropy_to_mnemonic_buf(entropy: &[u8], out: &mut [u8; 256]) -> Result<us
 
 /// Encodes 16-byte or 32-byte entropy into a BIP-39 English mnemonic `String`.
 pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, CoreError> {
-    let mut buf = [0u8; 256];
+    let mut buf = Zeroizing::new([0u8; 256]);
     let len = entropy_to_mnemonic_buf(entropy, &mut buf)?;
     // Wordlist entries are strictly lowercase ASCII.
     let s =
@@ -180,29 +204,39 @@ pub struct PreparedHmacSha512 {
     outer: Sha512,
 }
 
+impl Drop for PreparedHmacSha512 {
+    fn drop(&mut self) {
+        self.inner.reset();
+        self.outer.reset();
+        std::hint::black_box(&self.inner);
+        std::hint::black_box(&self.outer);
+    }
+}
+
 impl PreparedHmacSha512 {
     /// Prepares the SHA-512 `ipad` and `opad` midstates for `key` (pre-hashing keys longer than 128 bytes).
     #[must_use]
     pub fn new(key: &[u8]) -> Self {
-        let mut key_block = [0u8; 128];
+        let mut key_block = Zeroizing::new([0u8; 128]);
         if key.len() > 128 {
-            let digest = Sha512::digest(key);
+            let mut digest: [u8; 64] = Sha512::digest(key).into();
             key_block[..64].copy_from_slice(&digest);
+            digest.zeroize();
         } else {
             key_block[..key.len()].copy_from_slice(key);
         }
 
-        let mut ipad = [0x36u8; 128];
-        let mut opad = [0x5Cu8; 128];
+        let mut ipad = Zeroizing::new([0x36u8; 128]);
+        let mut opad = Zeroizing::new([0x5Cu8; 128]);
         for i in 0..128 {
             ipad[i] ^= key_block[i];
             opad[i] ^= key_block[i];
         }
 
         let mut inner = Sha512::new();
-        inner.update(ipad);
+        inner.update(*ipad);
         let mut outer = Sha512::new();
-        outer.update(opad);
+        outer.update(*opad);
 
         Self { inner, outer }
     }
@@ -215,27 +249,28 @@ impl PreparedHmacSha512 {
         let mut h_in = self.inner.clone();
         h_in.update(salt);
         h_in.update(1u32.to_be_bytes());
-        let d_in = h_in.finalize();
+        let mut d_in: [u8; 64] = h_in.finalize().into();
 
         let mut h_out = self.outer.clone();
         h_out.update(d_in);
-        let mut u: [u8; 64] = h_out.finalize().into();
-        let mut acc = u;
+        let mut u = Zeroizing::new(<[u8; 64]>::from(h_out.finalize()));
+        let mut acc = *u;
 
         // Rounds 2..=2048: U_i = HMAC(key, U_{i-1}), acc ^= U_i
         for _ in 1..2048 {
             let mut h_in = self.inner.clone();
-            h_in.update(u);
-            let d_in = h_in.finalize();
+            h_in.update(*u);
+            d_in = h_in.finalize().into();
 
             let mut h_out = self.outer.clone();
             h_out.update(d_in);
-            u = h_out.finalize().into();
+            *u = h_out.finalize().into();
 
             for j in 0..64 {
                 acc[j] ^= u[j];
             }
         }
+        d_in.zeroize();
 
         acc
     }
@@ -244,7 +279,7 @@ impl PreparedHmacSha512 {
 /// Derives the 64-byte BIP-39 seed from a mnemonic and passphrase using NFKD normalization.
 #[must_use]
 pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
-    let norm_mnemonic = normalize_nfkd(mnemonic);
+    let norm_mnemonic = Zeroizing::new(normalize_nfkd(mnemonic));
     let prepared_pass = PreparedPassphrase::new(passphrase);
     PreparedHmacSha512::new(norm_mnemonic.as_bytes()).derive_pbkdf2_seed(&prepared_pass.salt)
 }
@@ -255,26 +290,26 @@ pub fn derive_wallet_from_mnemonic(
     passphrase: &str,
     hd_path: &DerivationPath,
 ) -> Result<Wallet, CoreError> {
-    let words: Vec<&str> = mnemonic.split_whitespace().collect();
-    let bits = match words.len() {
+    let canonical = Zeroizing::new(canonicalize_mnemonic(mnemonic));
+    let word_count = canonical.split_whitespace().count();
+    let bits = match word_count {
         12 => 128u16,
         24 => 256u16,
         _ => {
             return Err(CoreError::InvalidMnemonic(format!(
-                "expected 12 or 24 words, got {}",
-                words.len()
+                "expected 12 or 24 words, got {word_count}"
             )));
         }
     };
-    let seed = zeroize::Zeroizing::new(mnemonic_to_seed(mnemonic, passphrase));
-    let privkey = zeroize::Zeroizing::new(derive_private_key(&seed, hd_path)?);
+    let seed = Zeroizing::new(mnemonic_to_seed(&canonical, passphrase));
+    let privkey = Zeroizing::new(derive_private_key(&seed, hd_path)?);
     let addr = private_key_to_address(&privkey)?;
 
     Ok(Wallet {
         address: format_hex_address(&addr),
         checksum_address: format_eip55_address(&addr),
         private_key: hex::encode(*privkey),
-        mnemonic: Some(mnemonic.to_owned()),
+        mnemonic: Some((*canonical).clone()),
         passphrase: if passphrase.is_empty() {
             None
         } else {
@@ -346,18 +381,18 @@ pub fn inspect_mnemonic_accounts(
 ) -> Result<Vec<Wallet>, CoreError> {
     let bits = validate_mnemonic(mnemonic)?;
     let n = count.clamp(1, 20);
-    let seed = zeroize::Zeroizing::new(mnemonic_to_seed(mnemonic, passphrase));
-    let canonical = mnemonic.split_whitespace().collect::<Vec<_>>().join(" ");
+    let canonical = Zeroizing::new(canonicalize_mnemonic(mnemonic));
+    let seed = Zeroizing::new(mnemonic_to_seed(&canonical, passphrase));
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let path = base_path.with_last_index_offset(i as u32);
-        let privkey = zeroize::Zeroizing::new(derive_private_key(&seed, &path)?);
+        let privkey = Zeroizing::new(derive_private_key(&seed, &path)?);
         let addr = private_key_to_address(&privkey)?;
         out.push(Wallet {
             address: format_hex_address(&addr),
             checksum_address: format_eip55_address(&addr),
             private_key: hex::encode(*privkey),
-            mnemonic: Some(canonical.clone()),
+            mnemonic: Some((*canonical).clone()),
             passphrase: if passphrase.is_empty() {
                 None
             } else {
@@ -539,5 +574,26 @@ mod tests {
         assert_eq!(pk_wallet.checksum_address, accounts[0].checksum_address);
         assert!(inspect_private_key_hex("0x1234").is_err());
         assert!(inspect_private_key_hex(&"0".repeat(64)).is_err());
+
+        // Regression test (H1): extra spaces, tabs, and newlines MUST produce the exact same
+        // canonical BIP-39 seed and Ethereum address as a single-spaced phrase!
+        let messy_12 = "  abandon  abandon\tabandon\nabandon abandon\r\nabandon  abandon abandon abandon abandon abandon   about  ";
+        let messy_accounts =
+            inspect_mnemonic_accounts(messy_12, "", &DerivationPath::ethereum_default(), 2)
+                .expect("messy whitespace phrase validates and canonicalizes");
+        assert_eq!(
+            messy_accounts[0].checksum_address,
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+        assert_eq!(messy_accounts[0].private_key, accounts[0].private_key);
+        assert_eq!(messy_accounts[0].mnemonic.as_deref(), Some(valid_12));
+        let messy_derived =
+            derive_wallet_from_mnemonic(messy_12, "", &DerivationPath::ethereum_default())
+                .expect("derive_wallet_from_mnemonic canonicalizes whitespace");
+        assert_eq!(
+            messy_derived.checksum_address,
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+        assert_eq!(messy_derived.mnemonic.as_deref(), Some(valid_12));
     }
 }

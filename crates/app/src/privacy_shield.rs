@@ -28,10 +28,12 @@ static PRIVACY_SHIELD_ACTIVE: AtomicBool = AtomicBool::new(true);
 /// Result returned after applying OS screen-capture protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivacyShieldReport {
-    /// Requested protection state (`true` = block screenshots and screen recording).
+    /// Effective protection state (`true` = active or best-effort OS capture guard requested).
     pub enabled: bool,
     /// `true` on platforms with a native OS window-capture exclusion API (Windows, macOS).
     pub supported: bool,
+    /// `true` when the OS API is best-effort only (e.g. macOS 15.4+ ScreenCaptureKit bypass).
+    pub best_effort: bool,
     /// Number of live top-level OS windows updated during this pass.
     pub windows_updated: usize,
     /// Short human-readable label for the active protection mechanism.
@@ -67,15 +69,14 @@ pub fn apply_screen_capture_protection(enabled: bool) -> PrivacyShieldReport {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
+        let _ = enabled;
+        set_policy_quiet(false);
         PrivacyShieldReport {
-            enabled,
+            enabled: false,
             supported: false,
+            best_effort: false,
             windows_updated: 0,
-            mode_label: if enabled {
-                "Compositor-Dependent"
-            } else {
-                "Off"
-            },
+            mode_label: "Not Available",
         }
     }
 }
@@ -91,29 +92,31 @@ pub fn refresh_process_windows() -> PrivacyShieldReport {
 pub const fn platform_support_note() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "Excludes all Ecclesia Vanity windows from screenshots, screen capture, and screen sharing (Windows SetWindowDisplayAffinity)."
+        "Reduces accidental screenshots, screen capture, and screen sharing using Windows SetWindowDisplayAffinity (WDA_EXCLUDEFROMCAPTURE)."
     }
     #[cfg(target_os = "macos")]
     {
-        "Hides all Ecclesia Vanity windows from macOS screenshots and screen recording (NSWindowSharingNone)."
+        "Best-effort only (NSWindowSharingNone): macOS 15.4+ ScreenCaptureKit can bypass window sharingType limits. Keep secrets masked while screen-sharing."
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        "Requests screen-capture protection where supported; Linux compositors may still permit privileged capture."
+        "Not available on Linux / this OS: desktop compositors and screenshot tools can still capture window contents. Rely on secret masking, auto-mask on blur, and Lock (Ctrl+L)."
     }
 }
 
 /// Concise status line describing the outcome of toggling Privacy Shield.
 #[must_use]
 pub const fn status_message(report: PrivacyShieldReport) -> &'static str {
-    if !report.enabled {
+    if !report.supported {
+        "Privacy Shield unavailable on this OS: rely on secret masking and auto-mask on blur"
+    } else if !report.enabled {
         "Privacy Shield OFF: screenshots and screen recording allowed"
-    } else if !report.supported {
-        "Privacy Shield enabled (compositor-dependent on this OS)"
+    } else if report.best_effort {
+        "Privacy Shield best-effort (macOS NSWindowSharingNone; bypassable on macOS 15.4+ ScreenCaptureKit)"
     } else if matches!(report.mode_label.as_bytes(), b"Blackout Monitor") {
-        "Privacy Shield ON: window contents blacked out in screenshots and captures"
+        "Privacy Shield ON: window contents blacked out in standard captures"
     } else {
-        "Privacy Shield ON: screenshots and screen recording blocked"
+        "Privacy Shield ON: window excluded from standard Windows captures"
     }
 }
 
@@ -242,6 +245,7 @@ mod win {
         PrivacyShieldReport {
             enabled,
             supported: true,
+            best_effort: false,
             windows_updated: ctx.windows_updated,
             mode_label,
         }
@@ -383,9 +387,10 @@ mod macos {
         PrivacyShieldReport {
             enabled,
             supported: true,
+            best_effort: enabled,
             windows_updated: updated,
             mode_label: if enabled {
-                "NSWindowSharingNone"
+                "Best-Effort (macOS)"
             } else {
                 "Off"
             },
@@ -409,10 +414,26 @@ mod tests {
         let prev = is_active();
 
         let on_report = apply_screen_capture_protection(true);
-        assert!(on_report.enabled);
-        assert!(is_active());
         assert!(!platform_support_note().is_empty());
         assert!(status_message(on_report).contains("Privacy Shield"));
+
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            assert!(on_report.enabled);
+            assert!(on_report.supported);
+            assert!(is_active());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(on_report.best_effort);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert!(!on_report.enabled);
+            assert!(!on_report.supported);
+            assert!(!on_report.best_effort);
+            assert_eq!(on_report.mode_label, "Not Available");
+        }
 
         let off_report = apply_screen_capture_protection(false);
         assert!(!off_report.enabled);
@@ -421,6 +442,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             assert!(on_report.supported);
+            assert!(!on_report.best_effort);
             assert!(off_report.supported);
             if let Some((on_aff, off_aff)) = win::verify_round_trip_on_temp_window() {
                 assert!(

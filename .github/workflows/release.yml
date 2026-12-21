@@ -30,7 +30,7 @@ jobs:
       release_date: ${{ steps.info.outputs.release_date }}
       is_prerelease: ${{ steps.info.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: info
         shell: bash
         run: |
@@ -66,9 +66,11 @@ jobs:
     env:
       ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries
         run: cargo build --release -p ecclesia-vanity-cli -p ecclesia-vanity-app
       - name: Verify CLI version string
@@ -91,7 +93,7 @@ jobs:
           Copy-Item LICENSE, README.md, SECURITY.md, THIRD_PARTY_NOTICES.md $stage\
           $zip = "dist\EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-win-x64-portable.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-windows
           path: |
@@ -113,11 +115,12 @@ jobs:
           - arch: x64
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p ecclesia-vanity-cli -p ecclesia-vanity-app
       - name: Package macOS tarball
@@ -127,7 +130,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/ecclesia-vanity-cli" stage/
           cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
           tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-macos-${{ matrix.arch }}.tar.gz" -C stage .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-macos-${{ matrix.arch }}
           path: dist/EcclesiaVanity-v*.tar.gz
@@ -139,7 +142,7 @@ jobs:
     env:
       ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Linux GTK 4 build dependencies
         run: |
           sudo apt-get update
@@ -149,8 +152,10 @@ jobs:
             libcairo2-dev \
             libgraphene-1.0-dev \
             pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries
         run: cargo build --release -p ecclesia-vanity-cli -p ecclesia-vanity-app
       - name: Verify CLI version string
@@ -162,7 +167,7 @@ jobs:
           cp target/release/ecclesia-vanity-cli stage/
           cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
           tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-linux-x64.tar.gz" -C stage .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-linux
           path: dist/EcclesiaVanity-v*.tar.gz
@@ -173,8 +178,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true

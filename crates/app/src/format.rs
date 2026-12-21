@@ -115,12 +115,8 @@ pub fn format_secret_preview(mnemonic: Option<&str>, private_key: &str, revealed
     if let Some(seed) = mnemonic {
         let count = seed.split_whitespace().count();
         format!("Seed: [hidden - {count} words]")
-    } else if private_key.len() >= 10 {
-        format!(
-            "Key: 0x{}...{} [hidden]",
-            &private_key[..6],
-            &private_key[private_key.len() - 4..]
-        )
+    } else if !private_key.is_empty() {
+        format!("Key: [hidden - {} hex chars]", private_key.len())
     } else {
         "Key: [hidden]".to_owned()
     }
@@ -154,8 +150,12 @@ mod tests {
         assert!(shown_seed.contains("abandon"));
 
         let hidden_key = format_secret_preview(None, key, false);
-        assert!(hidden_key.contains("1ab42c"));
-        assert!(hidden_key.contains("b727"));
+        assert_eq!(hidden_key, "Key: [hidden - 64 hex chars]");
+        assert!(!hidden_key.contains("1ab42c"));
+        assert!(!hidden_key.contains("b727"));
         assert!(!hidden_key.contains("18bdea3a"));
+
+        let shown_key = format_secret_preview(None, key, true);
+        assert_eq!(shown_key, format!("Key: 0x{key}"));
     }
 }

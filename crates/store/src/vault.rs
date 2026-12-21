@@ -1,15 +1,22 @@
 //! Bundled SQLite3 WAL vault persistence, forensic page scrubbing, Argon2id + AES-256-GCM
 //! field-level encryption, and CSV / JSON / `.evault.json` / Web3 Keystore V3 export.
 
-use std::{fs, path::Path};
+use std::{
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-use ecclesia_vanity_core::Wallet;
+use ecclesia_vanity_core::{Wallet, format_eip55_address, inspect_private_key_hex, parse_hex_20};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
     crypto::{
-        KdfParams, VaultCipher, encrypt_backup_json_with_params, encrypt_web3_v3_json, fill_random,
+        KdfParams, VaultCipher, decrypt_backup_json, encrypt_backup_json_with_params,
+        encrypt_web3_v3_json, fill_random,
     },
     error::StoreError,
 };
@@ -34,6 +41,60 @@ pub struct StoredWallet {
     pub created_at: String,
 }
 
+/// Summary returned after restoring an encrypted `.evault.json` backup into a [`VaultStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupRestoreReport {
+    /// Total wallet rows decrypted from the backup file.
+    pub total_in_backup: usize,
+    /// Number of newly inserted wallet rows.
+    pub inserted: usize,
+    /// Number of backup wallets already present in the vault (deduplicated by address).
+    pub skipped_duplicates: usize,
+}
+
+/// Ensures `dir` exists, setting owner-only permissions (`0o700`) on Unix when creating new
+/// directories.
+fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+    }
+}
+
+/// Returns a sibling SQLite sidecar path (`<db_path><suffix>`, e.g. `-wal` or `-shm`).
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Pre-creates a sensitive file with owner-only `0o600` permissions on Unix before SQLite opens it
+/// so `-wal` and `-shm` sidecar files are never created with group/world-readable umask bits.
+#[cfg(unix)]
+fn precreate_private_file(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .open(path);
+    restrict_file_permissions(path);
+}
+
 /// Applies cross-platform restrictive file permissions to sensitive vault or export files.
 ///
 /// - Unix (Linux, macOS, Android, iOS): sets owner-only read/write mode `0o600`.
@@ -54,6 +115,58 @@ pub fn restrict_file_permissions(path: &Path) {
     {
         let _ = path;
     }
+}
+
+/// Tightens permissions and search-indexer exclusions on the SQLite database plus its `-wal` and
+/// `-shm` sidecar files whenever they exist on disk.
+pub(crate) fn restrict_vault_sidecars(db_path: &Path) {
+    restrict_file_permissions(db_path);
+    for suffix in ["-wal", "-shm"] {
+        let p = sidecar_path(db_path, suffix);
+        if p.exists() {
+            restrict_file_permissions(&p);
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` with owner-only (`0o600`) Unix permissions established
+/// BEFORE a single sensitive byte is written to disk, and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on
+/// Windows.
+pub fn write_sensitive_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    ensure_private_parent_dir(path)?;
+    let tmp = sidecar_path(path, ".tmp");
+    {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+
+        #[cfg(windows)]
+        windows_fs::mark_not_content_indexed(&tmp);
+
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    if fs::rename(&tmp, path).is_err() {
+        // Windows rename can fail when destination already exists; fall back safely.
+        fs::write(path, bytes)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    restrict_file_permissions(path);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -90,29 +203,39 @@ mod windows_fs {
 /// Thread-confined SQLite3 vault store configured in WAL mode with `PRAGMA secure_delete = ON`.
 pub struct VaultStore {
     conn: Connection,
+    db_path: Option<PathBuf>,
 }
 
 impl VaultStore {
-    /// Opens or creates a SQLite vault at `path`, creating parent directories as needed and
-    /// tightening OS permissions / search-indexer exclusions on the database file.
+    /// Opens or creates a SQLite vault at `path`, creating private parent directories (`0o700` on
+    /// Unix) and pre-securing the database plus `-wal`/`-shm` sidecars (`0o600` on Unix,
+    /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on Windows).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        ensure_private_parent_dir(path)?;
+        #[cfg(unix)]
         {
-            fs::create_dir_all(parent)?;
+            precreate_private_file(path);
+            precreate_private_file(&sidecar_path(path, "-wal"));
+            precreate_private_file(&sidecar_path(path, "-shm"));
         }
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        };
         store.configure_and_migrate()?;
-        restrict_file_permissions(path);
+        restrict_vault_sidecars(path);
         Ok(store)
     }
 
     /// Opens an ephemeral in-memory SQLite vault (intended for tests).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            db_path: None,
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
@@ -302,6 +425,9 @@ impl VaultStore {
     pub fn scrub_deleted_space(&self) -> Result<(), StoreError> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        if let Some(path) = &self.db_path {
+            restrict_vault_sidecars(path);
+        }
         Ok(())
     }
 
@@ -541,7 +667,7 @@ impl VaultStore {
     }
 
     /// Exports all stored wallets (newest first) to a UTF-8 CSV file, decrypting with `cipher`
-    /// if the vault is encrypted, and applying restrictive OS file permissions.
+    /// if the vault is encrypted, and writing atomically with restrictive OS file permissions.
     pub fn export_csv_with_cipher(
         &self,
         path: impl AsRef<Path>,
@@ -549,38 +675,36 @@ impl VaultStore {
     ) -> Result<usize, StoreError> {
         let path = path.as_ref();
         let rows = self.list_all_decrypted(cipher)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        let mut buf = Zeroizing::new(Vec::new());
         {
-            fs::create_dir_all(parent)?;
-        }
-        let mut writer = csv::Writer::from_path(path)?;
-        writer.write_record([
-            "id",
-            "address",
-            "checksum_address",
-            "private_key",
-            "mnemonic",
-            "passphrase",
-            "hd_path",
-            "bits",
-            "created_at",
-        ])?;
-        for row in &rows {
+            let mut writer = csv::Writer::from_writer(&mut *buf);
             writer.write_record([
-                row.id.to_string(),
-                row.wallet.address.clone(),
-                row.wallet.checksum_address.clone(),
-                row.wallet.private_key.clone(),
-                row.wallet.mnemonic.clone().unwrap_or_default(),
-                row.wallet.passphrase.clone().unwrap_or_default(),
-                row.wallet.hd_path.clone().unwrap_or_default(),
-                row.wallet.bits.to_string(),
-                row.created_at.clone(),
+                "id",
+                "address",
+                "checksum_address",
+                "private_key",
+                "mnemonic",
+                "passphrase",
+                "hd_path",
+                "bits",
+                "created_at",
             ])?;
+            for row in &rows {
+                writer.write_record([
+                    row.id.to_string(),
+                    row.wallet.address.clone(),
+                    row.wallet.checksum_address.clone(),
+                    row.wallet.private_key.clone(),
+                    row.wallet.mnemonic.clone().unwrap_or_default(),
+                    row.wallet.passphrase.clone().unwrap_or_default(),
+                    row.wallet.hd_path.clone().unwrap_or_default(),
+                    row.wallet.bits.to_string(),
+                    row.created_at.clone(),
+                ])?;
+            }
+            writer.flush()?;
         }
-        writer.flush()?;
-        restrict_file_permissions(path);
+        write_sensitive_file_atomic(path, &buf)?;
         Ok(rows.len())
     }
 
@@ -590,7 +714,7 @@ impl VaultStore {
     }
 
     /// Exports all stored wallets (newest first) to a formatted JSON file, decrypting with
-    /// `cipher` if the vault is encrypted, and applying restrictive OS file permissions.
+    /// `cipher` if the vault is encrypted, and writing atomically with restrictive OS permissions.
     pub fn export_json_with_cipher(
         &self,
         path: impl AsRef<Path>,
@@ -598,14 +722,8 @@ impl VaultStore {
     ) -> Result<usize, StoreError> {
         let path = path.as_ref();
         let rows = self.list_all_decrypted(cipher)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let payload = serde_json::to_string_pretty(&rows)?;
-        fs::write(path, payload)?;
-        restrict_file_permissions(path);
+        let payload = Zeroizing::new(serde_json::to_vec_pretty(&rows)?);
+        write_sensitive_file_atomic(path, &payload)?;
         Ok(rows.len())
     }
 
@@ -635,15 +753,42 @@ impl VaultStore {
     ) -> Result<usize, StoreError> {
         let path = path.as_ref();
         let rows = self.list_all_decrypted(cipher)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let payload = encrypt_backup_json_with_params(&rows, backup_password, params_kdf)?;
-        fs::write(path, payload)?;
-        restrict_file_permissions(path);
+        write_sensitive_file_atomic(path, payload.as_bytes())?;
         Ok(rows.len())
+    }
+
+    /// Decrypts an `.evault.json` encrypted backup (enforcing Argon2id resource bounds),
+    /// verifies every EOA wallet's private key against its address, and restores rows into this
+    /// vault (re-encrypting with `active_cipher` when vault encryption is enabled).
+    pub fn import_encrypted_backup(
+        &mut self,
+        path: impl AsRef<Path>,
+        backup_password: &str,
+        active_cipher: Option<&VaultCipher>,
+    ) -> Result<BackupRestoreReport, StoreError> {
+        if self.is_encrypted()? && active_cipher.is_none() {
+            return Err(StoreError::VaultLocked);
+        }
+        let raw = fs::read_to_string(path.as_ref())?;
+        let restored_rows = decrypt_backup_json(&raw, backup_password)?;
+        let total_in_backup = restored_rows.len();
+
+        let mut verified = Vec::with_capacity(total_in_backup);
+        for mut row in restored_rows {
+            verify_and_normalize_wallet(&mut row.wallet)?;
+            verified.push(row.wallet);
+        }
+
+        let inserted = self.insert_batch_with_cipher(&verified, active_cipher)?;
+        if let Some(db) = &self.db_path {
+            restrict_vault_sidecars(db);
+        }
+        Ok(BackupRestoreReport {
+            total_in_backup,
+            inserted,
+            skipped_duplicates: total_in_backup.saturating_sub(inserted),
+        })
     }
 
     /// Exports a single EOA wallet private key to an Ethereum Web3 Secret Storage V3 keystore file
@@ -654,14 +799,8 @@ impl VaultStore {
         password: &str,
     ) -> Result<(), StoreError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let json = encrypt_web3_v3_json(wallet, password)?;
-        fs::write(path, json)?;
-        restrict_file_permissions(path);
+        write_sensitive_file_atomic(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -730,6 +869,33 @@ fn decrypt_row_field(
     cipher.decrypt_field(&aad, value)
 }
 
+/// Re-derives and verifies `checksum_address` (and for EOA wallets, verifies the decrypted private
+/// key derives the exact AAD-bound `address`) so a tampered SQLite `checksum_address` column can
+/// never display a spoofed receive address.
+fn verify_and_normalize_wallet(wallet: &mut Wallet) -> Result<(), StoreError> {
+    if wallet.is_create2() {
+        let raw_addr = parse_hex_20("address", &wallet.address).map_err(|_| {
+            StoreError::Crypto("vault integrity error: invalid CREATE2 address bytes".to_owned())
+        })?;
+        wallet.checksum_address = format_eip55_address(&raw_addr);
+        return Ok(());
+    }
+
+    let derived = inspect_private_key_hex(&wallet.private_key).map_err(|_| {
+        StoreError::Crypto(
+            "vault integrity error: decrypted private key is invalid secp256k1 scalar".to_owned(),
+        )
+    })?;
+    if !derived.address.eq_ignore_ascii_case(&wallet.address) {
+        return Err(StoreError::Crypto(
+            "vault integrity error: stored address does not match decrypted private key".to_owned(),
+        ));
+    }
+    wallet.address = derived.address.clone();
+    wallet.checksum_address = derived.checksum_address.clone();
+    Ok(())
+}
+
 fn decrypt_stored_wallet(
     mut row: StoredWallet,
     cipher: &VaultCipher,
@@ -745,6 +911,7 @@ fn decrypt_stored_wallet(
         Some(p) => Some(decrypt_row_field(cipher, &addr, "passphrase", p)?),
         None => None,
     };
+    verify_and_normalize_wallet(&mut row.wallet)?;
     Ok(row)
 }
 
@@ -898,8 +1065,27 @@ mod tests {
             "plaintext passphrase leaked in SQLite file after encryption + VACUUM!"
         );
 
-        // Encrypted backup (.evault.json) + Web3 Keystore V3 export roundtrip.
-        let store = VaultStore::open(&db_path).expect("reopen vault");
+        // Encrypted backup (.evault.json) + restore + tamper verification + Web3 Keystore V3 roundtrip.
+        let mut store = VaultStore::open(&db_path).expect("reopen vault");
+
+        // Regression test (L3): tampering with the unencrypted `checksum_address` column cannot
+        // spoof the receive address returned by `list_recent_with_cipher`.
+        store
+            .conn
+            .execute(
+                "UPDATE wallets SET checksum_address = '0x000000000000000000000000000000000000dEaD' WHERE address = ?1",
+                params![w1.address],
+            )
+            .expect("tamper checksum_address");
+        let after_tamper = store
+            .list_recent_with_cipher(Some(&w1.address), 10, Some(&unlocked2))
+            .expect("decrypt re-derives true checksum");
+        assert_eq!(after_tamper.len(), 1);
+        assert_eq!(
+            after_tamper[0].wallet.checksum_address, w1.checksum_address,
+            "decrypted wallet must re-derive authentic EIP-55 checksum from private key"
+        );
+
         let backup_path = dir.path().join("backup.evault.json");
         let n = store
             .export_encrypted_backup_with_params(
@@ -917,11 +1103,84 @@ mod tests {
         .expect("decrypt backup");
         assert_eq!(restored.len(), 2);
 
+        // Regression test (L1): clear vault and restore from `.evault.json` into encrypted vault.
+        assert_eq!(store.clear_all().expect("clear before restore"), 2);
+        assert_eq!(store.count().expect("empty after clear"), 0);
+        // Locked restore must fail with VaultLocked.
+        assert!(matches!(
+            store.import_encrypted_backup(&backup_path, "backup-pw", None),
+            Err(StoreError::VaultLocked)
+        ));
+        let report = store
+            .import_encrypted_backup(&backup_path, "backup-pw", Some(&unlocked2))
+            .expect("restore backup into unlocked encrypted vault");
+        assert_eq!(
+            report,
+            BackupRestoreReport {
+                total_in_backup: 2,
+                inserted: 2,
+                skipped_duplicates: 0,
+            }
+        );
+        // Restoring the same backup again skips duplicates cleanly.
+        let report_dup = store
+            .import_encrypted_backup(&backup_path, "backup-pw", Some(&unlocked2))
+            .expect("re-restore skips duplicates");
+        assert_eq!(report_dup.inserted, 0);
+        assert_eq!(report_dup.skipped_duplicates, 2);
+
         let ks_path = dir.path().join("keystore.json");
         VaultStore::export_wallet_web3_v3(&w1, &ks_path, "ks-pw").expect("v3 export");
         let recovered_pk =
             decrypt_web3_v3_json(&fs::read_to_string(&ks_path).expect("read ks"), "ks-pw")
                 .expect("decrypt v3");
         assert_eq!(hex::encode(*recovered_pk), w1.private_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_vault_db_wal_shm_and_exports_enforce_owner_only_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("private_vault");
+        let db_path = nested.join("vault.db");
+        let store = VaultStore::open(&db_path).expect("open unix vault");
+        let w1 = derive_wallet_from_entropy(&[2u8; 16], "", &DerivationPath::ethereum_default())
+            .expect("w1");
+        store.insert_wallet(&w1).expect("insert");
+
+        let dir_mode = fs::metadata(&nested)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "vault dir must be 0o700");
+
+        for p in [
+            db_path.clone(),
+            sidecar_path(&db_path, "-wal"),
+            sidecar_path(&db_path, "-shm"),
+        ] {
+            if p.exists() {
+                let mode = fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "vault file {} leaked group/other permissions: {:o}",
+                    p.display(),
+                    mode
+                );
+            }
+        }
+
+        let export_path = nested.join("export.json");
+        store.export_json(&export_path).expect("export json");
+        let export_mode = fs::metadata(&export_path)
+            .expect("export meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(export_mode & 0o077, 0, "export must be owner-only");
     }
 }

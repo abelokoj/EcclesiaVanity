@@ -413,15 +413,34 @@ mod tests {
         app.wait_for("Reveal Secrets")
             .expect("Privacy Lock re-masks secrets");
 
-        // Toggle OS Privacy Shield directly from the merged titlebar pill.
-        app.press("Shield ON")
-            .expect("disables Privacy Shield from header");
-        app.wait_for("Shield OFF")
-            .expect("header updates to Shield OFF");
-        app.press("Shield OFF")
-            .expect("re-enables Privacy Shield from header");
-        app.wait_for("Shield ON")
-            .expect("header updates back to Shield ON");
+        // Toggle OS Privacy Shield directly from the merged titlebar pill (platform-accurate).
+        #[cfg(target_os = "windows")]
+        {
+            app.press("Shield ON")
+                .expect("disables Privacy Shield from header");
+            app.wait_for("Shield OFF")
+                .expect("header updates to Shield OFF");
+            app.press("Shield OFF")
+                .expect("re-enables Privacy Shield from header");
+            app.wait_for("Shield ON")
+                .expect("header updates back to Shield ON");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            app.press("Shield Best-Effort")
+                .expect("disables best-effort macOS Privacy Shield from header");
+            app.wait_for("Shield OFF")
+                .expect("header updates to Shield OFF");
+            app.press("Shield OFF")
+                .expect("re-enables best-effort macOS Privacy Shield from header");
+            app.wait_for("Shield Best-Effort")
+                .expect("header updates back to Shield Best-Effort");
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            app.wait_for("Shield N/A")
+                .expect("header honestly reports Shield N/A on unsupported OS");
+        }
 
         // Dynamic Prefix/Suffix pair rows & Multi-Regex engine toggle.
         app.press("Add Pair")
@@ -457,6 +476,15 @@ mod tests {
                 ..AppSettings::default()
             },
         );
+
+        // Verify unencrypted vault defaults to ephemeral Memory-Only mode (M3) and switches to
+        // SaveToVault automatically once encryption is enabled.
+        assert_eq!(
+            ctrl.run_storage_mode.get_untracked(),
+            state::RunStorageMode::MemoryOnly
+        );
+        assert!(!ctrl.passphrase_input_visible.get_untracked());
+        assert!(!ctrl.inspector_input_visible.get_untracked());
 
         // Verify global default split parts = 4 and per-item override works independently.
         assert_eq!(ctrl.effective_split_parts("live:1:1"), 4);
@@ -614,6 +642,59 @@ mod tests {
             ctrl.search_anim_colors.get_untracked(),
             ui::search_anim::SearchAnimPalette::default()
         );
+
+        // Verify enabling vault encryption auto-switches MemoryOnly -> SaveToVault,
+        // and encrypted backup export + restore round-trips through AppController.
+        ctrl.vault_pass_input.set("controller-vault-pw".to_owned());
+        ctrl.vault_pass_confirm
+            .set("controller-vault-pw".to_owned());
+        ctrl.enable_vault_encryption();
+        assert!(ctrl.vault_encrypted.get_untracked());
+        assert!(ctrl.vault_unlocked.get_untracked());
+        assert_eq!(
+            ctrl.run_storage_mode.get_untracked(),
+            state::RunStorageMode::SaveToVault
+        );
+
+        // Export an encrypted backup via VaultStore and restore it into a second encrypted controller.
+        let backup_file = dir.path().join("ctrl_backup.evault.json");
+        {
+            let store = ecclesia_vanity_store::VaultStore::open(dir.path().join("test_vault.db"))
+                .expect("open vault");
+            let cipher = store.unlock("controller-vault-pw").expect("unlock");
+            let sample = ecclesia_vanity_core::derive_wallet_from_mnemonic(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+                "backup-pass",
+                &"m/44'/60'/0'/0/0".parse().expect("path"),
+            )
+            .expect("derive");
+            store
+                .insert_wallet_with_cipher(&sample, Some(&cipher))
+                .expect("insert");
+            store
+                .export_encrypted_backup_with_params(
+                    &backup_file,
+                    "backup-seal-pw",
+                    Some(&cipher),
+                    ecclesia_vanity_store::KdfParams::FAST_TEST,
+                )
+                .expect("export backup");
+            store.clear_all().expect("clear");
+        }
+        ctrl.refresh_vault();
+        assert_eq!(ctrl.vault_total.get_untracked(), 0);
+        ctrl.export_pass_input.set("backup-seal-pw".to_owned());
+        let report = ctrl
+            .restore_encrypted_backup_from_path(backup_file)
+            .expect("restore backup via controller");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(ctrl.vault_total.get_untracked(), 1);
+        assert!(ctrl.export_pass_input.get_untracked().is_empty());
+
+        // Verify load_more_vault advances the Vault pagination window by +200.
+        assert_eq!(ctrl.vault_limit.get_untracked(), 200);
+        ctrl.load_more_vault();
+        assert_eq!(ctrl.vault_limit.get_untracked(), 400);
 
         view().child(text("CONTROLLER_OK"))
     }
@@ -1069,7 +1150,8 @@ mod tests {
             "renders verified CREATE2 salt result"
         );
 
-        // 4. Unlock the encrypted vault inline in SQLite Vault tab and confirm 2 rows decrypt!
+        // 4. Unlock the encrypted vault inline in SQLite Vault tab and confirm 2 rows decrypt,
+        //    then verify two-step single-wallet delete confirmation (Cancel -> Delete -> Confirm).
         app.press("SQLite Vault")
             .expect("switches back to SQLite Vault");
         app.type_text("Vault unlock password", "pq-vault-master-2026")
@@ -1077,20 +1159,41 @@ mod tests {
         app.press("Unlock Vault").expect("unlocks vault inline");
         app.wait_for("Keystore V3")
             .expect("renders decrypted vault cards with Keystore V3 export");
+        app.wait_for("Restore Backup")
+            .expect("renders Restore Backup toolbar button");
+        app.press("Delete >> nth=0")
+            .expect("arms two-step delete confirmation on first vault card");
+        app.wait_for("Confirm Delete")
+            .expect("shows Confirm Delete button before deleting");
+        app.press("Cancel")
+            .expect("cancels armed single-wallet deletion cleanly");
+        app.press("Delete >> nth=0")
+            .expect("re-arms single-wallet delete");
+        app.press("Confirm Delete")
+            .expect("confirms deletion of one vault wallet");
+        app.wait_for("Deleted vault entry #2")
+            .expect("confirms single vault row deleted");
 
-        // 5. Exercise Offline Wallet Inspector (valid 12w vector + invalid checksum detection).
+        // 5. Exercise Offline Wallet Inspector with messy whitespace/tabs (H1 regression test)
+        //    and verify masked input + Eye toggle (L9).
         app.press("Inspector").expect("opens Offline Inspector tab");
         app.wait_for("Offline Wallet Inspector & Verifier")
             .expect("renders Offline Inspector card");
+        app.wait_for("Show inspector input")
+            .expect("inspector mnemonic input is masked by default");
+        app.press("Show inspector input")
+            .expect("reveals inspector input via Eye button");
+        app.wait_for("Hide inspector input")
+            .expect("inspector Eye button flips to Hide");
         app.type_text(
             "Inspector mnemonic or private key",
-            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "  abandon   abandon\tabandon abandon abandon abandon abandon abandon abandon abandon abandon   about  ",
         )
-        .expect("types canonical 12w mnemonic");
+        .expect("types messy-whitespace 12w mnemonic");
         app.press("Verify Offline")
             .expect("runs offline verification");
         app.wait_for("0x9858EfFD232B4033E47d90003D41EC34EcaEda94")
-            .expect("verifies exact BIP-44 Ethereum index-0 address");
+            .expect("canonicalizes whitespace and verifies exact BIP-44 Ethereum index-0 address");
         app.wait_for("m/44'/60'/0'/0/4")
             .expect("derives 5 sequential accounts");
 

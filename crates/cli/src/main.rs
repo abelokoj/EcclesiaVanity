@@ -1,6 +1,7 @@
 //! Headless command-line interface for Ecclesia Vanity.
 
 use std::{
+    env, fs,
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -20,7 +21,8 @@ use ecclesia_vanity_core::{
 use ecclesia_vanity_gpu::{
     DeviceSelection, GpuSearchConfig, list_devices, resolve_device_indices, run_gpu_search,
 };
-use ecclesia_vanity_store::{VaultStore, collect_passphrases};
+use ecclesia_vanity_store::{VaultCipher, VaultStore, collect_passphrases};
+use zeroize::Zeroizing;
 
 /// Generation mode selector for the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -91,8 +93,29 @@ struct CliArgs {
     init_code_hash: String,
 
     /// Optional extra user entropy (dice rolls, hex, or passphrase) mixed with OS CSPRNG via HKDF-SHA512.
+    /// Prefer `--extra-entropy-file` or the `EV_EXTRA_ENTROPY` environment variable to keep secrets out of shell history.
     #[arg(long)]
     extra_entropy: Option<String>,
+
+    /// Path to a file containing extra user entropy bytes mixed with OS CSPRNG via HKDF-SHA512.
+    #[arg(long)]
+    extra_entropy_file: Option<PathBuf>,
+
+    /// Environment variable holding the master password to unlock an encrypted SQLite vault (default: `EV_VAULT_PASSWORD`).
+    #[arg(long, default_value = "EV_VAULT_PASSWORD")]
+    vault_password_env: String,
+
+    /// Restore an Argon2id + AES-256-GCM `.evault.json` backup file into `--db` and exit.
+    #[arg(long)]
+    restore_backup: Option<PathBuf>,
+
+    /// Environment variable holding the backup password for `--restore-backup` (default: `EV_BACKUP_PASSWORD`).
+    #[arg(long, default_value = "EV_BACKUP_PASSWORD")]
+    backup_password_env: String,
+
+    /// Suppress printing mnemonics, private keys, and passphrases to stdout (prints only EIP-55 addresses).
+    #[arg(long)]
+    no_print_secrets: bool,
 
     /// Required hexadecimal address prefix(es), comma-separated (leading `0x` optional).
     #[arg(long, default_value = "")]
@@ -220,13 +243,42 @@ fn run(args: CliArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    // Restore encrypted `.evault.json` backup into `--db` when requested.
+    if let Some(backup_path) = args.restore_backup.as_ref() {
+        let mut store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        let vault_cipher = unlock_vault_if_needed(&store, &args.vault_password_env)?;
+        let backup_pw = Zeroizing::new(env::var(&args.backup_password_env).map_err(|_| {
+            format!(
+                "set environment variable `{}` with the `.evault.json` backup password to run --restore-backup",
+                args.backup_password_env
+            )
+        })?);
+        let report = store
+            .import_encrypted_backup(backup_path, &backup_pw, vault_cipher.as_ref())
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Restored {} wallet(s) from {} ({} total in backup, {} duplicate(s) skipped)",
+            report.inserted,
+            backup_path.display(),
+            report.total_in_backup,
+            report.skipped_duplicates
+        );
+        return Ok(());
+    }
+
     // Export-only mode when limit == 0 and no duration specified and export requested.
     if args.limit == 0
         && args.duration.is_none()
         && (args.export_csv.is_some() || args.export_json.is_some())
     {
         let store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
-        handle_exports(&store, args.export_csv.as_ref(), args.export_json.as_ref())?;
+        let cipher = unlock_vault_if_needed(&store, &args.vault_password_env)?;
+        handle_exports(
+            &store,
+            cipher.as_ref(),
+            args.export_csv.as_ref(),
+            args.export_json.as_ref(),
+        )?;
         return Ok(());
     }
 
@@ -290,8 +342,14 @@ fn run(args: CliArgs) -> Result<(), String> {
                 .hd_path
                 .parse()
                 .map_err(|e: ecclesia_vanity_core::CoreError| e.to_string())?;
+            let mut inline_passphrases = args.passphrases.clone();
+            if let Ok(env_pass) = env::var("EV_PASSPHRASE")
+                && !env_pass.is_empty()
+            {
+                inline_passphrases.push(env_pass);
+            }
             let passphrases =
-                collect_passphrases(&args.passphrases, args.passphrase_file.as_deref())
+                collect_passphrases(&inline_passphrases, args.passphrase_file.as_deref())
                     .map_err(|e| e.to_string())?;
             GenerationMode::Mnemonic {
                 bits,
@@ -326,12 +384,12 @@ fn run(args: CliArgs) -> Result<(), String> {
         DeviceSelection::Auto
     };
 
-    let vault = if run_mode == RunMode::Live {
-        Some(Arc::new(Mutex::new(
-            VaultStore::open(&args.db).map_err(|e| e.to_string())?,
-        )))
+    let (vault, vault_cipher) = if run_mode == RunMode::Live {
+        let store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        let cipher = unlock_vault_if_needed(&store, &args.vault_password_env)?;
+        (Some(Arc::new(Mutex::new(store))), cipher)
     } else {
-        None
+        (None, None)
     };
 
     let diff = filter.difficulty();
@@ -384,31 +442,57 @@ fn run(args: CliArgs) -> Result<(), String> {
     });
 
     let emit_json = args.json;
+    let no_print_secrets = args.no_print_secrets;
     let vault_cb = vault.clone();
+    let cipher_cb = vault_cipher.clone();
+    let stop_cb = Arc::clone(&stop);
+    let save_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let save_error_cb = Arc::clone(&save_error);
     let print_lock = Mutex::new(());
 
     let on_match = move |wallet: Wallet| {
-        if let Some(v) = &vault_cb
-            && let Ok(guard) = v.lock()
-        {
-            let _ = guard.insert_wallet(&wallet);
+        if let Some(v) = &vault_cb {
+            let save_res = match v.lock() {
+                Ok(guard) => guard
+                    .insert_wallet_with_cipher(&wallet, cipher_cb.as_ref())
+                    .map(|_| ())
+                    .map_err(|e| {
+                        format!("failed to save {} to vault: {e}", wallet.checksum_address)
+                    }),
+                Err(_) => Err("vault mutex poisoned while saving match".to_owned()),
+            };
+            if let Err(err_msg) = save_res {
+                eprintln!("error: {err_msg}");
+                if let Ok(mut slot) = save_error_cb.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(err_msg);
+                }
+                stop_cb.store(true, Ordering::Release);
+            }
         }
         if let Ok(_guard) = print_lock.lock() {
             if emit_json {
-                if let Ok(line) = serde_json::to_string(&wallet) {
+                if no_print_secrets {
+                    println!(
+                        "{{\"address\":\"{}\",\"checksum_address\":\"{}\",\"bits\":{}}}",
+                        wallet.address, wallet.checksum_address, wallet.bits
+                    );
+                } else if let Ok(line) = serde_json::to_string(&wallet) {
                     println!("{line}");
                 }
+            } else if no_print_secrets {
+                println!("MATCH | {} | [secrets hidden]", wallet.checksum_address);
             } else {
                 print_wallet_line(&wallet);
             }
         }
     };
 
-    let extra_entropy = args
-        .extra_entropy
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| zeroize::Zeroizing::new(s.as_bytes().to_vec()));
+    let extra_entropy = load_extra_entropy(
+        args.extra_entropy.as_deref(),
+        args.extra_entropy_file.as_ref(),
+    )?;
 
     let result = if use_gpu {
         let gpu_cfg = GpuSearchConfig {
@@ -442,6 +526,11 @@ fn run(args: CliArgs) -> Result<(), String> {
     }
 
     result?;
+    if let Ok(mut slot) = save_error.lock()
+        && let Some(err_msg) = slot.take()
+    {
+        return Err(err_msg);
+    }
 
     let elapsed = stats.elapsed().as_secs_f64();
     let checked = stats.checked();
@@ -463,10 +552,62 @@ fn run(args: CliArgs) -> Result<(), String> {
         && (args.export_csv.is_some() || args.export_json.is_some())
         && let Ok(guard) = v.lock()
     {
-        handle_exports(&guard, args.export_csv.as_ref(), args.export_json.as_ref())?;
+        handle_exports(
+            &guard,
+            vault_cipher.as_ref(),
+            args.export_csv.as_ref(),
+            args.export_json.as_ref(),
+        )?;
     }
 
     Ok(())
+}
+
+fn unlock_vault_if_needed(
+    store: &VaultStore,
+    password_env: &str,
+) -> Result<Option<VaultCipher>, String> {
+    if !store.is_encrypted().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let password = Zeroizing::new(env::var(password_env).map_err(|_| {
+        format!(
+            "vault database is encrypted - set `{password_env}` with your vault password, or use `--memory-only` / `--dry-run`"
+        )
+    })?);
+    let cipher = store.unlock(&password).map_err(|e| e.to_string())?;
+    Ok(Some(cipher))
+}
+
+fn load_extra_entropy(
+    inline: Option<&str>,
+    file: Option<&PathBuf>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let mut combined = Zeroizing::new(Vec::new());
+    if let Some(path) = file {
+        let bytes = Zeroizing::new(fs::read(path).map_err(|e| {
+            format!(
+                "failed to read --extra-entropy-file {}: {e}",
+                path.display()
+            )
+        })?);
+        combined.extend_from_slice(&bytes);
+    }
+    if let Ok(env_ent) = env::var("EV_EXTRA_ENTROPY")
+        && !env_ent.is_empty()
+    {
+        combined.extend_from_slice(env_ent.as_bytes());
+    }
+    if let Some(raw) = inline
+        && !raw.is_empty()
+    {
+        combined.extend_from_slice(raw.as_bytes());
+    }
+    if combined.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(combined))
+    }
 }
 
 fn print_wallet_line(w: &Wallet) {
@@ -494,15 +635,20 @@ fn print_wallet_line(w: &Wallet) {
 
 fn handle_exports(
     store: &VaultStore,
+    cipher: Option<&VaultCipher>,
     csv_path: Option<&PathBuf>,
     json_path: Option<&PathBuf>,
 ) -> Result<(), String> {
     if let Some(path) = csv_path {
-        let n = store.export_csv(path).map_err(|e| e.to_string())?;
+        let n = store
+            .export_csv_with_cipher(path, cipher)
+            .map_err(|e| e.to_string())?;
         println!("Exported {n} wallet(s) to {}", path.display());
     }
     if let Some(path) = json_path {
-        let n = store.export_json(path).map_err(|e| e.to_string())?;
+        let n = store
+            .export_json_with_cipher(path, cipher)
+            .map_err(|e| e.to_string())?;
         println!("Exported {n} wallet(s) to {}", path.display());
     }
     Ok(())
@@ -567,5 +713,41 @@ mod tests {
         let store = VaultStore::open(&db).expect("open vault");
         assert_eq!(store.count().expect("count"), 2);
         assert!(csv.exists());
+    }
+
+    #[test]
+    fn refuses_locked_encrypted_vault_instead_of_silently_dropping_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("encrypted.db");
+        {
+            let mut store = VaultStore::open(&db).expect("open vault");
+            let _ = store
+                .enable_encryption_with_params(
+                    "cli-test-master-pw",
+                    ecclesia_vanity_store::KdfParams::FAST_TEST,
+                )
+                .expect("encrypt vault");
+        }
+
+        let args = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--mode",
+            "privkey",
+            "--prefix",
+            "0x0",
+            "--limit",
+            "1",
+            "--threads",
+            "1",
+            "--db",
+            db.to_str().expect("utf8 path"),
+            "--vault-password-env",
+            "EV_NONEXISTENT_TEST_PW_VAR",
+            "--no-print-secrets",
+        ])
+        .expect("valid args");
+
+        let err = run(args).expect_err("CLI must fail fast when encrypted vault is locked");
+        assert!(err.contains("encrypted"));
     }
 }
