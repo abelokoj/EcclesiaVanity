@@ -79,15 +79,49 @@ Under [BIP-32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki), 
 
 ---
 
-## Regex Engines & Case-Sensitive EIP-55 Hex Matching
+## Regex Engines, Pattern Examples & Case-Sensitive EIP-55 Matching
 
-Ecclesia Vanity supports comma-separated multi-pair Prefix/Suffix rules, `contains` rules, optional **Case-sensitive EIP-55 prefix / suffix / contains** (requiring exact EIP-55 uppercase/lowercase letters, multiplying expected difficulty by $2^{\text{alpha\_hex}}$), and multi-regex patterns across three engines:
+Ecclesia Vanity supports comma-separated multi-pair Prefix/Suffix rules, `contains` rules, optional **Case-sensitive EIP-55 prefix / suffix / contains** (requiring exact EIP-55 uppercase/lowercase letters, multiplying expected difficulty by $2^{\text{alpha\_hex}}$), and multi-regex patterns (match **ANY** with OR or **ALL** with AND) across three selectable engines:
 
 | Engine Mode | Crate / Backend | Capabilities | Performance |
 | :--- | :--- | :--- | :--- |
-| **RE2 (Fast DFA)** | Rust `regex` (linear-time finite automaton) | Guaranteed `O(n)` matching, immune to catastrophic backtracking (ReDoS). No backreferences or lookarounds. | Fastest; best default for vanity grinding. |
-| **PCRE (`\1`)** | `fancy-regex` | Supports backreferences (e.g., `^0x([0-9a-f]{4}).*\1$`), lookahead (`(?=...)`), and lookbehind (`(?<=...)`). | Fast for typical patterns; evaluated on CPU after GPU pre-filtering. |
-| **Oniguruma** | `fancy-regex` (Oniguruma-compatible extensions) | Supports backreferences, lookarounds, possessive quantifiers, and atomic groups (`(?>...)`). | Evaluated on CPU after GPU pre-filtering. |
+| **RE2 (Fast)** | Rust `regex` (linear-time finite automaton) | Guaranteed `O(n)` matching, immune to catastrophic backtracking (ReDoS). No backreferences or lookarounds. | Fastest; best default for vanity grinding. |
+| **PCRE (`\1`)** | `fancy-regex` (`backtrack_limit = 100,000`) | Supports backreferences (`\1`-`\9`), lookahead (`(?=...)`, `(?!...)`), and lookbehind (`(?<=...)`, `(?<!...)`). | Fast for typical patterns; evaluated on CPU after GPU pre-filtering. |
+| **Oniguruma** | `fancy-regex` (`oniguruma_mode = true`) | Ruby / TextMate syntax: character-class intersection (`&&`), atomic groups (`(?>...)`), named backreferences (`\k<name>`), POSIX classes (`[[:digit:]]`), and lookarounds. | Evaluated on CPU after GPU pre-filtering. |
+
+> **Prefix `0x` & GPU Acceleration Tip:** Patterns containing `0x` (e.g. `^0x0000.*cafe$`) match against the 42-character `0x`-prefixed address; patterns without `0x` (e.g. `^0000.*cafe$`) match against the 40-character hex body directly. Anchored literal hex prefixes (`^0xdead...`) and suffixes (`...cafe$`) are automatically extracted as GPU pre-filter hints. When writing advanced PCRE/Oniguruma patterns without fixed hex anchors, add a Prefix/Suffix filter above so the GPU still narrows candidates at full speed.
+
+### RE2 (Fast) Examples
+
+| Goal | Pattern | Example Matching Address |
+| :--- | :--- | :--- |
+| Starts with `0x0000` and ends with `cafe` (GPU-hinted) | `^0x0000.*cafe$` | `0x0000a1b2c3d4e5f60718293a4b5c6d7e8f90cafe` |
+| Starts with any of several vanity words | `^0x(dead\|beef\|cafe\|c0de)` | `0xdead1234567890abcdef1234567890abcdef1234` |
+| Leading run of at least 5 zeros | `^0x0{5,}` | `0x000008a9b0c1d2e3f4a5b6c7d8e9f0123456789a` |
+| First 6 hex characters are decimal digits only (`0-9`) | `^0x[0-9]{6}` | `0x420690abcdef1234567890abcdef1234567890ab` |
+| Exact EIP-55 uppercase prefix (**Case-sensitive EIP-55** ON) | `^0xDeadBeef` | `0xDeadBeef...` (exact mixed-case checksum) |
+| First 4 characters are uppercase EIP-55 letters (**Case-sensitive** ON) | `^0x[A-F]{4}` | `0xCAFE1234...` (uppercase `A-F` checksum only) |
+
+### PCRE (`\1`) Examples
+
+| Goal | Pattern | Example Matching Address |
+| :--- | :--- | :--- |
+| Matching 4-char bookend (starts and ends with the same 4 hex chars) | `^0x([0-9a-f]{4}).*\1$` | `0x1337aabbccddeeff001122334455667788991337` |
+| Any single hex nibble repeated 6 times consecutively | `([0-9a-f])\1{5}` | `0x1234567890aaaaaa1234567890abcdef12345678` |
+| 6-character palindromic prefix (`abccba`) | `^0x([0-9a-f])([0-9a-f])([0-9a-f])\3\2\1` | `0xabccba1234567890abcdef1234567890abcdef12` |
+| Exactly 3 leading zeros (negative lookahead: 4th char is not `0`) | `^0x000(?!0)` | `0x000f1234567890abcdef1234567890abcdef1234` |
+| Contains both `dead` and `cafe` in any order (positive lookaheads) | `^(?=.*dead)(?=.*cafe)` | `0x1111cafe22223333444455556666dead77778888` |
+| Ends with `cafe` immediately preceded by `00` (lookbehind) | `(?<=00)cafe$` | `0x1234567890abcdef1234567890abcdef1200cafe` |
+
+### Oniguruma Examples
+
+| Goal | Pattern | Example Matching Address |
+| :--- | :--- | :--- |
+| Character-class intersection `&&` (`a-f` letters excluding `b` and `d`) | `^0x[a-f&&[^bd]]{6}` | `0xacefae1234567890abcdef1234567890abcdef12` |
+| Named capture group & named backreference (`\k<tag>`) | `^0x(?<tag>[0-9a-f]{4}).*\k<tag>$` | `0xc0de11223344556677889900aabbccddeeffc0de` |
+| Atomic group `(?>...)` (4+ leading zeros followed by two letters) | `^0x(?>0{4,})[a-f]{2}` | `0x0000af1234567890abcdef1234567890abcdef12` |
+| POSIX digit class `[[:digit:]]` mirrored at start and end | `^0x([[:digit:]]{4}).*\1$` | `0x2026aabbccddeeff001122334455667788992026` |
+| Repeated 2-letter hex pair followed by 4 digits (lookahead) | `^0x([a-f]{2})\1(?=[0-9]{4})` | `0xabab1234cdef0123456789abcdef0123456789ab` |
 
 ---
 

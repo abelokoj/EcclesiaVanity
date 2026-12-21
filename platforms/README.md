@@ -1,9 +1,23 @@
-# Platform Integration Notes
+# Platform Integration and Runtime Notes
 
-Ecclesia Vanity targets Windows, macOS, and Linux from a single Rust workspace using Native Shell (`nsh`) and dynamic OpenCL runtime loading:
+Ecclesia Vanity targets Windows, macOS, and Linux from a single Rust workspace built on [Native Shell (`nsh`)](https://nsh.dev), with shared core cryptography and mobile-compatible layouts designed to extend to Android and iOS. End users do not need Rust, Cargo, or a vendor graphics software development kit (SDK) on the target machine. Both the desktop workbench (`ecclesia-vanity`) and the standalone command-line interface (CLI) binary (`ecclesia-vanity-cli`) compile into self-contained native executables that load the host Open Computing Language (OpenCL) installable client driver (ICD) dynamically at runtime, automatically detecting installed NVIDIA, AMD, and Intel graphics processing units (GPUs) or falling back to multi-core central processing unit (CPU) execution.
 
-- **Windows**: Builds directly against the MSVC toolchain (`x86_64-pc-windows-msvc`). GPU acceleration loads `OpenCL.dll` dynamically from the system graphics driver (NVIDIA, AMD, or Intel) with no OpenCL SDK required at build time.
-- **Linux**: Builds with GTK/NSH native bindings. GPU acceleration loads `libOpenCL.so.1` (falling back to `libOpenCL.so`) dynamically at runtime.
-- **macOS**: Builds with AppKit/NSH native bindings. GPU acceleration loads `/System/Library/Frameworks/OpenCL.framework/OpenCL` dynamically at runtime.
+## Windows (`x64`)
 
-Platform-specific installer manifests and bundling scripts live in subdirectories here as release packaging targets are added.
+- **End-user installation and execution:** Install via `EcclesiaVanity-v<ver>-<date>-win-x64.exe` (which bundles both `ecclesia-vanity.exe` and `ecclesia-vanity-cli.exe` and offers an option to add `ecclesia-vanity-cli` to user `PATH`), or extract `EcclesiaVanity-v<ver>-<date>-win-x64-portable.zip` to any folder and run `.\ecclesia-vanity.exe` or `.\ecclesia-vanity-cli.exe --gpu-list` directly.
+- **Runtime GPU detection and hardening:** GPU acceleration loads `OpenCL.dll` dynamically from the system graphics driver using `LOAD_LIBRARY_SEARCH_SYSTEM32` to block search-order hijacking. Privacy controls apply `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` for screen-capture shielding, exclude copied secrets from Windows Clipboard History (`Win+V`) and Cloud Clipboard, and mark sensitive files with `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`.
+- **Source build and packaging:** Compiles against the Microsoft Visual C++ (MSVC) toolchain (`x86_64-pc-windows-msvc`). Installer packaging lives under `platforms/windows/` (`ecclesia-vanity.iss` and `build-installer.ps1`) and builds versioned, International Organization for Standardization 8601 (ISO-8601) dated [Inno Setup 6](https://jrsoftware.org/isinfo.php) executables in `dist/` alongside live Start Menu, taskbar, and uninstaller icon synchronization.
+
+## Linux (`x64`)
+
+- **End-user installation and execution:** Extract `EcclesiaVanity-v<ver>-<date>-linux-x64.tar.gz`, mark the binaries executable (`chmod +x ./ecclesia-vanity ./ecclesia-vanity-cli`), and run `./ecclesia-vanity` (desktop systems with GIMP Toolkit (GTK) 4 installed) or `./ecclesia-vanity-cli --gpu-list` (desktop or headless GPU servers, because `ecclesia-vanity-cli` links no graphical user interface (GUI) libraries). Optionally install the CLI onto `PATH` with `install -Dm755 ./ecclesia-vanity-cli "$HOME/.local/bin/ecclesia-vanity-cli"`.
+- **Runtime GPU detection and hardening:** GPU acceleration loads `libOpenCL.so.1` (falling back to `libOpenCL.so`) dynamically at runtime from the host NVIDIA, AMD ROCm, Intel, or Mesa OpenCL driver. Continuous integration (CI) verifies OpenCL kernel compilation and matching against [Portable Computing Language (PoCL)](https://portablecl.org/). Process hardening applies `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0`, while screen-capture shielding is explicitly labeled unavailable because no universal cross-compositor capture-exclusion application programming interface (API) exists.
+- **Source build:** Compiles with GTK 4 and Native Shell native bindings (`libgtk-4-dev`, `libpango1.0-dev`, `libcairo2-dev`, `libgraphene-1.0-dev`, and `pkg-config` for the GUI; zero GUI development headers are required when building `ecclesia-vanity-cli` alone).
+
+## macOS (`arm64` and `x64`)
+
+- **End-user installation and execution:** Extract `EcclesiaVanity-v<ver>-<date>-macos-arm64.tar.gz` (Apple Silicon) or `EcclesiaVanity-v<ver>-<date>-macos-x64.tar.gz` (Intel), mark the binaries executable (`chmod +x ./ecclesia-vanity ./ecclesia-vanity-cli`), clear the quarantine attribute for unsigned beta builds if prompted (`xattr -dr com.apple.quarantine ./ecclesia-vanity ./ecclesia-vanity-cli`), and run `./ecclesia-vanity` or `./ecclesia-vanity-cli --gpu-list`. Optionally install the CLI onto `PATH` with `sudo install -m 755 ./ecclesia-vanity-cli /usr/local/bin/ecclesia-vanity-cli`.
+- **Runtime GPU detection and hardening:** GPU acceleration loads `/System/Library/Frameworks/OpenCL.framework/OpenCL` dynamically at runtime. Process and clipboard hardening apply `RLIMIT_CORE=0`, release-build `PT_DENY_ATTACH`, and `NSPasteboard` concealed, transient, and auto-generated markers, while `NSWindowSharingNone` is labeled best-effort due to `ScreenCaptureKit` bypasses on macOS 15.4 and later.
+- **Source build:** Compiles with AppKit and Native Shell native bindings for both `aarch64-apple-darwin` and `x86_64-apple-darwin`.
+
+Platform-specific installer manifests, icons, and bundling scripts are organized in per-platform subdirectories beneath this folder as release packaging targets expand.
