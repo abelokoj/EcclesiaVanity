@@ -58,8 +58,8 @@ impl From<CliRegexEngine> for RegexEngine {
 #[derive(Debug, Parser)]
 #[command(
     name = "ecclesia-vanity-cli",
-    version,
-    about = "High-throughput Ethereum vanity wallet generator with BIP-39 passphrases and OpenCL GPU acceleration"
+    version = ecclesia_vanity_core::FULL_VERSION,
+    about = "High-throughput Ethereum vanity wallet & CREATE2 salt generator with BIP-39 passphrases and OpenCL GPU acceleration"
 )]
 struct CliArgs {
     /// Wallet generation mode (`mnemonic` or `privkey`).

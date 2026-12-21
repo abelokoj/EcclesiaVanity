@@ -4,13 +4,19 @@
 
 #define AppName "Ecclesia Vanity"
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.0-beta.1"
+#endif
+#ifndef NumericVersion
+  #define NumericVersion "0.1.0.0"
+#endif
+#ifndef ReleaseDate
+  #define ReleaseDate "2026-12-21"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist"
 #endif
 #ifndef OutputBase
-  #define OutputBase "EcclesiaVanity-v00-00-00.0-v" + AppVersion + "-win-x64"
+  #define OutputBase "EcclesiaVanity-v" + AppVersion + "-" + ReleaseDate + "-win-x64"
 #endif
 #define AppPublisher "Ecclesia Vanity Contributors"
 #define AppURL "https://github.com/abelokoj/EcclesiaVanity"
@@ -21,7 +27,8 @@
 AppId={{8E3C9F12-6D4A-4B87-9C51-2A7F3E91B40D}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName={#AppName} {#AppVersion}
+AppVerName={#AppName} v{#AppVersion} ({#ReleaseDate})
+VersionInfoVersion={#NumericVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues

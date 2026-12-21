@@ -6,7 +6,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::theme::{Finish, Finished, colors, inset_shadow, motion, rgb_a};
+use super::theme::{Finish, Finished, colors, cs, fs, inset_shadow, motion, rgb_a, s};
 
 /// Accessibility role for [`Press`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -113,11 +113,16 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
         }
     });
     let (knob_light, _) = Finish::Knob.shadows();
+    let track_w = s(46.0);
+    let track_h = s(26.0);
+    let track_pad = s(2.5);
+    let knob_sz = s(19.0);
+    let knob_travel = s(19.0);
     view()
-        .w(px(46.0))
-        .h(px(26.0))
-        .rounded(px(13.0))
-        .p(px(2.5))
+        .w(px(track_w))
+        .h(px(track_h))
+        .rounded(px(track_h / 2.0))
+        .p(px(track_pad))
         .border_1()
         .border_color(colors::border())
         .finish_shadow(Finish::Track)
@@ -147,7 +152,7 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
             view()
                 .absolute()
                 .inset_0()
-                .rounded(px(12.0))
+                .rounded(px((track_h / 2.0 - 1.0).max(0.0)))
                 .pointer_events(PointerEvents::None)
                 .bind_background(
                     &on.interpolate_colors(&[0.0, 1.0], &[colors::track(), colors::accent_fill()]),
@@ -155,8 +160,8 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
         )
         .child(
             view()
-                .size(px(19.0))
-                .rounded(px(9.5))
+                .size(px(knob_sz))
+                .rounded(px(knob_sz / 2.0))
                 .bg(move || {
                     if props.value.get() {
                         colors::on_accent()
@@ -182,7 +187,7 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
                         },
                     ],
                 )
-                .bind_translate_x(&on.interpolate(&[0.0, 1.0], &[0.0, 19.0])),
+                .bind_translate_x(&on.interpolate(&[0.0, 1.0], &[0.0, knob_travel])),
         )
 }
 
@@ -237,8 +242,9 @@ pub enum SegmentedEvent {
 #[component]
 pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoElement {
     let width = signal(0.0_f32);
+    let pad = s(3.0);
     let count = computed(move || props.options.with(Vec::len).max(1));
-    let seg_width = computed(move || (width.get() - 6.0) / count.get() as f32);
+    let seg_width = computed(move || (width.get() - pad * 2.0) / count.get() as f32);
     let x = animated_value(0.0);
     let placed = stored(false);
     effect(move || {
@@ -253,7 +259,10 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
             x.set(to);
         }
     });
-    let height = 34.0_f32;
+    let height = cs(34.0);
+    let label_fs = fs(12.5);
+    let count_fs = fs(11.5);
+    let seg_gap = s(5.0);
     let (track_light, track_dark) = Finish::Track.shadows();
     let segments = dynamic(move || {
         props
@@ -269,7 +278,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(5.0))
+                    .gap(px(seg_gap))
                     .role(AccessibilityRole::Tab)
                     .disabled(props.disabled)
                     .accessibility_state(move || AccessibilityState {
@@ -285,7 +294,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                     .child(
                         text(option.label)
                             .number_of_lines(1)
-                            .text_size(px(12.5))
+                            .text_size(px(label_fs))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || {
                                 if selected.get() {
@@ -297,7 +306,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                     )
                     .children(option.count.map(|c| {
                         text(c.to_string())
-                            .text_size(px(11.5))
+                            .text_size(px(count_fs))
                             .text_color(colors::faint())
                             .tabular_nums()
                     }))
@@ -307,7 +316,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
     view()
         .h(px(height))
         .flex_row()
-        .p(px(3.0))
+        .p(px(pad))
         .rounded(px(height / 2.0))
         .bg(colors::inset())
         .adaptive_shadow(track_light.iter().copied(), track_dark.iter().copied())
@@ -319,11 +328,11 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
         .child(
             view()
                 .absolute()
-                .top(px(3.0))
-                .left(px(3.0))
-                .bottom(px(3.0))
+                .top(px(pad))
+                .left(px(pad))
+                .bottom(px(pad))
                 .w(move || px(seg_width.get().max(0.0)))
-                .rounded(px((height - 6.0) / 2.0))
+                .rounded(px(((height - pad * 2.0) / 2.0).max(0.0)))
                 .finish(Finish::Pill)
                 .border_1()
                 .pointer_events(PointerEvents::None)

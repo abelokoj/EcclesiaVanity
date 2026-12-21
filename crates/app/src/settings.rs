@@ -35,6 +35,22 @@ pub const DEFAULT_SIDEBAR_WIDTH: u16 = 384;
 pub const MAX_SIDEBAR_WIDTH: u16 = 560;
 /// Width increment/decrement step when shrinking or widening the left sidebar.
 pub const SIDEBAR_WIDTH_STEP: u16 = 44;
+/// Default overall app UI scale percentage (`100%`).
+pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
+/// Minimum overall app UI scale percentage (`70%`).
+pub const MIN_UI_SCALE_PERCENT: u16 = 70;
+/// Maximum overall app UI scale percentage (`200%`).
+pub const MAX_UI_SCALE_PERCENT: u16 = 200;
+/// Step size in percentage points when stepping overall app UI scale with `-` / `+`.
+pub const UI_SCALE_STEP_PERCENT: u16 = 5;
+/// Default overall app font scale percentage (`100%`).
+pub const DEFAULT_FONT_SCALE_PERCENT: u16 = 100;
+/// Minimum overall app font scale percentage (`70%`).
+pub const MIN_FONT_SCALE_PERCENT: u16 = 70;
+/// Maximum overall app font scale percentage (`200%`).
+pub const MAX_FONT_SCALE_PERCENT: u16 = 200;
+/// Step size in percentage points when stepping overall app font scale with `-` / `+`.
+pub const FONT_SCALE_STEP_PERCENT: u16 = 5;
 /// Maximum number of named saved run presets persisted in settings.
 pub const MAX_SAVED_RUNS: usize = 50;
 /// Maximum character length for a saved run preset name.
@@ -297,6 +313,30 @@ pub const fn clamp_sidebar_width(width: u16) -> u16 {
     }
 }
 
+/// Clamps an overall app UI scale percentage into [`MIN_UI_SCALE_PERCENT`]..=[`MAX_UI_SCALE_PERCENT`].
+#[must_use]
+pub const fn clamp_ui_scale_percent(percent: u16) -> u16 {
+    if percent < MIN_UI_SCALE_PERCENT {
+        MIN_UI_SCALE_PERCENT
+    } else if percent > MAX_UI_SCALE_PERCENT {
+        MAX_UI_SCALE_PERCENT
+    } else {
+        percent
+    }
+}
+
+/// Clamps an overall app font scale percentage into [`MIN_FONT_SCALE_PERCENT`]..=[`MAX_FONT_SCALE_PERCENT`].
+#[must_use]
+pub const fn clamp_font_scale_percent(percent: u16) -> u16 {
+    if percent < MIN_FONT_SCALE_PERCENT {
+        MIN_FONT_SCALE_PERCENT
+    } else if percent > MAX_FONT_SCALE_PERCENT {
+        MAX_FONT_SCALE_PERCENT
+    } else {
+        percent
+    }
+}
+
 /// Persisted user preferences for privacy protections, theme, and application icon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -315,8 +355,20 @@ pub struct AppSettings {
     pub header_style: HeaderStyle,
     /// Legacy dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: bool,
-    /// Selected desktop application icon family (follows Day/Night mode automatically).
+    /// Selected desktop application icon family.
     pub app_icon: AppIconStyle,
+    /// When `true`, automatically switches the app icon between Dark and Light artwork whenever
+    /// the app theme switches between Dark and Light mode. Disabled (`false`) by default.
+    pub app_icon_follow_theme: bool,
+    /// Preferred Dark (`true`) or Light (`false`) app icon artwork used when
+    /// `app_icon_follow_theme` is `false`.
+    pub app_icon_dark_variant: bool,
+    /// Overall application UI scale percentage (`70..=200`, default `100`), scaling chrome,
+    /// spacing, controls, icons, and fonts together.
+    pub ui_scale_percent: u16,
+    /// Overall application font scale percentage (`70..=200`, default `100`), scaling all text
+    /// sizes independently on top of `ui_scale_percent`.
+    pub font_scale_percent: u16,
     /// Global default section count for anti-clipboard-monitor split secret copying (`1`, `3`, `4`, `5`, or `6`).
     pub split_copy_parts: u8,
     /// Selected live search animation displayed while grinding is active.
@@ -348,6 +400,10 @@ impl Default for AppSettings {
             header_style: HeaderStyle::default(),
             dark_mode: true,
             app_icon: AppIconStyle::default(),
+            app_icon_follow_theme: false,
+            app_icon_dark_variant: true,
+            ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
+            font_scale_percent: DEFAULT_FONT_SCALE_PERCENT,
             split_copy_parts: DEFAULT_SPLIT_PARTS,
             search_anim: SearchAnimStyle::default(),
             search_anim_colors: SearchAnimPalette::default(),
@@ -395,6 +451,8 @@ impl AppSettings {
         settings.split_copy_parts = normalize_split_parts(settings.split_copy_parts);
         settings.clipboard_clear_secs = clamp_clipboard_clear_secs(settings.clipboard_clear_secs);
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
+        settings.ui_scale_percent = clamp_ui_scale_percent(settings.ui_scale_percent);
+        settings.font_scale_percent = clamp_font_scale_percent(settings.font_scale_percent);
         settings.gpu_duty_percent = settings.gpu_duty_percent.clamp(25, 100);
         settings.search_anim_colors = settings.search_anim_colors.normalized();
         settings
@@ -434,6 +492,10 @@ mod tests {
         assert_eq!(defaults.header_style, HeaderStyle::SlimCaptionBrand);
         assert!(defaults.dark_mode);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
+        assert!(!defaults.app_icon_follow_theme);
+        assert!(defaults.app_icon_dark_variant);
+        assert_eq!(defaults.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
+        assert_eq!(defaults.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
         assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
         assert_eq!(defaults.search_anim_colors, SearchAnimPalette::default());
@@ -485,6 +547,10 @@ mod tests {
             header_style: HeaderStyle::FullHeightSplit,
             dark_mode: false,
             app_icon: AppIconStyle::RubyShield,
+            app_icon_follow_theme: true,
+            app_icon_dark_variant: false,
+            ui_scale_percent: 125,
+            font_scale_percent: 115,
             split_copy_parts: 6,
             search_anim: SearchAnimStyle::OrbitalPrism,
             search_anim_colors: SearchAnimPalette {
@@ -525,5 +591,20 @@ mod tests {
         let migrated = AppSettings::load_from(&legacy);
         assert_eq!(migrated.theme, AppTheme::Paper);
         assert!(!migrated.dark_mode);
+        assert!(!migrated.app_icon_follow_theme);
+        assert!(migrated.app_icon_dark_variant);
+        assert_eq!(migrated.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
+        assert_eq!(migrated.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
+
+        // Out-of-range UI and font scale percentages clamp cleanly into safe bounds (70..=200).
+        let extreme = dir.path().join("extreme.json");
+        fs::write(
+            &extreme,
+            r#"{"ui_scale_percent": 15, "font_scale_percent": 450}"#,
+        )
+        .expect("write extreme");
+        let clamped = AppSettings::load_from(&extreme);
+        assert_eq!(clamped.ui_scale_percent, MIN_UI_SCALE_PERCENT);
+        assert_eq!(clamped.font_scale_percent, MAX_FONT_SCALE_PERCENT);
     }
 }

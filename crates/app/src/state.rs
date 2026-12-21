@@ -38,9 +38,12 @@ use crate::{
     os_hardening, privacy_shield,
     secret_split::{SecretSection, next_split_parts, normalize_split_parts},
     settings::{
-        AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS,
-        MIN_CLIPBOARD_CLEAR_SECS, RunPresetConfig, SIDEBAR_WIDTH_STEP, SavedGpuTarget,
-        SavedPairRule, SavedRunPreset, clamp_clipboard_clear_secs, clamp_sidebar_width,
+        AppSettings, DEFAULT_FONT_SCALE_PERCENT, DEFAULT_UI_SCALE_PERCENT,
+        MAX_CLIPBOARD_CLEAR_SECS, MAX_FONT_SCALE_PERCENT, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS,
+        MAX_UI_SCALE_PERCENT, MIN_CLIPBOARD_CLEAR_SECS, MIN_FONT_SCALE_PERCENT,
+        MIN_UI_SCALE_PERCENT, RunPresetConfig, SIDEBAR_WIDTH_STEP, SavedGpuTarget, SavedPairRule,
+        SavedRunPreset, clamp_clipboard_clear_secs, clamp_font_scale_percent, clamp_sidebar_width,
+        clamp_ui_scale_percent,
     },
     ui::{
         search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
@@ -436,8 +439,22 @@ pub struct AppController {
     last_light_theme: Signal<AppTheme>,
     /// Dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: Signal<bool>,
-    /// Selected desktop application icon family (follows Day/Night mode automatically).
+    /// Selected desktop application icon family.
     pub app_icon: Signal<AppIconStyle>,
+    /// When `true`, automatically switches the app icon between Dark and Light artwork when
+    /// switching themes. Off (`false`) by default.
+    pub app_icon_follow_theme: Signal<bool>,
+    /// Explicit Dark (`true`) or Light (`false`) app icon artwork used when
+    /// `app_icon_follow_theme` is `false`.
+    pub app_icon_dark_variant: Signal<bool>,
+    /// Overall application UI scale percentage (`70..=200`, scales chrome + fonts together).
+    pub ui_scale_percent: Signal<u16>,
+    /// Editable percentage input buffer for overall app UI scale.
+    pub ui_scale_text: Signal<String>,
+    /// Overall application font scale percentage (`70..=200`, scales text on top of UI scale).
+    pub font_scale_percent: Signal<u16>,
+    /// Editable percentage input buffer for overall app font scale.
+    pub font_scale_text: Signal<String>,
     /// Active live search animation style.
     pub search_anim: Signal<SearchAnimStyle>,
     /// User-configurable Before / Current / After scan-zone animation colors.
@@ -553,10 +570,18 @@ impl AppController {
         let has_gpu = !devices.is_empty();
         let initial_theme = saved.theme;
         let initial_dark = initial_theme.is_dark();
+        let initial_ui_scale = clamp_ui_scale_percent(saved.ui_scale_percent);
+        let initial_font_scale = clamp_font_scale_percent(saved.font_scale_percent);
+        let initial_icon_dark = if saved.app_icon_follow_theme {
+            initial_dark
+        } else {
+            saved.app_icon_dark_variant
+        };
         theme::set_active_theme(initial_theme);
+        theme::set_active_scales(initial_ui_scale, initial_font_scale);
         let shield_report =
             privacy_shield::apply_screen_capture_protection(saved.prevent_screen_capture);
-        app_icon::set_active_icon_quiet(saved.app_icon, initial_dark);
+        app_icon::set_active_icon_quiet(saved.app_icon, initial_icon_dark);
         let initial_status = if has_gpu {
             format!(
                 "Ready - {} OpenCL GPU(s) detected | Privacy Shield {}",
@@ -660,6 +685,12 @@ impl AppController {
             }),
             dark_mode: signal(initial_dark),
             app_icon: signal(saved.app_icon),
+            app_icon_follow_theme: signal(saved.app_icon_follow_theme),
+            app_icon_dark_variant: signal(saved.app_icon_dark_variant),
+            ui_scale_percent: signal(initial_ui_scale),
+            ui_scale_text: signal(initial_ui_scale.to_string()),
+            font_scale_percent: signal(initial_font_scale),
+            font_scale_text: signal(initial_font_scale.to_string()),
             search_anim: signal(saved.search_anim),
             anim_before_text: signal(initial_anim_colors.before.clone()),
             anim_current_text: signal(initial_anim_colors.current.clone()),
@@ -748,11 +779,15 @@ impl AppController {
     /// - `Ctrl/Cmd+Enter`: Start or Force-Stop search
     /// - `Ctrl/Cmd+L`: Privacy Lock (mask secrets, wipe clipboard, lock encrypted vault, shield ON)
     /// - `Ctrl/Cmd+,`: Toggle dedicated Settings drawer
+    /// - `Ctrl/Cmd+=` / `Ctrl/Cmd+-` / `Ctrl/Cmd+0`: Increase, decrease, or reset overall UI scale
     /// - `Escape`: Close Settings drawer or cancel destructive clear-vault confirmation
     pub fn install_global_shortcuts(&self) {
         let c_start = self.clone();
         let c_lock = self.clone();
         let c_settings = self.clone();
+        let c_zoom_in = self.clone();
+        let c_zoom_out = self.clone();
+        let c_zoom_reset = self.clone();
         let c_esc = self.clone();
         self.owner.run(move || {
             on_key("mod+enter", move |_| {
@@ -767,6 +802,15 @@ impl AppController {
             });
             on_key("mod+,", move |_| {
                 c_settings.toggle_settings();
+            });
+            on_key("mod+plus", move |_| {
+                c_zoom_in.step_ui_scale(crate::settings::UI_SCALE_STEP_PERCENT as i16);
+            });
+            on_key("mod+minus", move |_| {
+                c_zoom_out.step_ui_scale(-(crate::settings::UI_SCALE_STEP_PERCENT as i16));
+            });
+            on_key("mod+0", move |_| {
+                c_zoom_reset.reset_ui_scale();
             });
             on_key("escape", move |_| {
                 if c_esc.settings_open.get_untracked() {
@@ -833,6 +877,10 @@ impl AppController {
             header_style: self.header_style.get_untracked(),
             dark_mode: self.theme.get_untracked().is_dark(),
             app_icon: self.app_icon.get_untracked(),
+            app_icon_follow_theme: self.app_icon_follow_theme.get_untracked(),
+            app_icon_dark_variant: self.app_icon_dark_variant.get_untracked(),
+            ui_scale_percent: clamp_ui_scale_percent(self.ui_scale_percent.get_untracked()),
+            font_scale_percent: clamp_font_scale_percent(self.font_scale_percent.get_untracked()),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
             search_anim: self.search_anim.get_untracked(),
             search_anim_colors: self.search_anim_colors.get_untracked().normalized(),
@@ -1565,16 +1613,40 @@ impl AppController {
         }
     }
 
+    /// Returns whether the active app icon should render its Dark artwork (`true`) or Light artwork
+    /// (`false`), respecting `app_icon_follow_theme`.
+    #[must_use]
+    pub fn effective_icon_dark(&self) -> bool {
+        if self.app_icon_follow_theme.get() {
+            self.dark_mode.get()
+        } else {
+            self.app_icon_dark_variant.get()
+        }
+    }
+
+    /// Untracked variant of [`Self::effective_icon_dark`] for imperative OS icon sync actions.
+    #[must_use]
+    pub fn effective_icon_dark_untracked(&self) -> bool {
+        if self.app_icon_follow_theme.get_untracked() {
+            self.dark_mode.get_untracked()
+        } else {
+            self.app_icon_dark_variant.get_untracked()
+        }
+    }
+
     /// Switches to any of the six curated themes live, updates NSH tokens and color scheme,
-    /// adapts the OS app icon (window, Start Menu, Desktop, Pinned Taskbar) to the theme's
-    /// Day/Night artwork, and saves preferences.
+    /// optionally adapts the OS app icon when `app_icon_follow_theme` is enabled, and saves
+    /// preferences.
     pub fn set_theme(&self, next: AppTheme) {
         let next_dark = next.is_dark();
         theme::set_active_theme(next);
         set_color_scheme(next.appearance());
         set_tokens(next.tokens());
         let icon = self.app_icon.get_untracked();
-        app_icon::apply_style_os_wide(icon, next_dark, true);
+        let follow_icon = self.app_icon_follow_theme.get_untracked();
+        if follow_icon {
+            app_icon::apply_style_os_wide(icon, next_dark, true);
+        }
         batch(|| {
             if next_dark {
                 self.last_dark_theme.set(next);
@@ -1583,12 +1655,20 @@ impl AppController {
             }
             self.dark_mode.set(next_dark);
             self.theme.set(next);
-            self.status_message.set(format!(
-                "Theme switched to {} ({} mode, {} icon updated)",
-                next.label(),
-                if next_dark { "Dark" } else { "Light" },
-                icon.short_label()
-            ));
+            self.status_message.set(if follow_icon {
+                format!(
+                    "Theme switched to {} ({} mode, {} icon updated)",
+                    next.label(),
+                    if next_dark { "Dark" } else { "Light" },
+                    icon.short_label()
+                )
+            } else {
+                format!(
+                    "Theme switched to {} ({} mode)",
+                    next.label(),
+                    if next_dark { "Dark" } else { "Light" }
+                )
+            });
         });
         self.persist_settings();
     }
@@ -1653,14 +1733,196 @@ impl AppController {
     /// Selects a new application icon family, immediately hot-swaps all open OS window icons,
     /// refreshes Start Menu, Desktop, and Pinned Taskbar shortcuts, and persists the choice.
     pub fn set_app_icon(&self, style: AppIconStyle) {
-        let dark = self.dark_mode.get_untracked();
+        let dark = self.effective_icon_dark_untracked();
         self.app_icon.set(style);
         app_icon::apply_style_os_wide(style, dark, true);
         self.status_message.set(format!(
-            "App icon set to {} ({} mode)",
+            "App icon set to {} ({} variant)",
             style.label(),
             if dark { "Dark" } else { "Light" }
         ));
+        self.persist_settings();
+    }
+
+    /// Enables or disables automatic Dark/Light app icon switching when changing app themes.
+    pub fn set_app_icon_follow_theme(&self, follow: bool) {
+        let icon = self.app_icon.get_untracked();
+        let next_dark = if follow {
+            self.dark_mode.get_untracked()
+        } else {
+            self.app_icon_dark_variant.get_untracked()
+        };
+        app_icon::apply_style_os_wide(icon, next_dark, true);
+        batch(|| {
+            self.app_icon_follow_theme.set(follow);
+            self.status_message.set(if follow {
+                format!(
+                    "App icon auto-switch enabled ({} {} active)",
+                    icon.short_label(),
+                    if next_dark { "Dark" } else { "Light" }
+                )
+            } else {
+                format!(
+                    "App icon auto-switch disabled (stays {} regardless of theme)",
+                    if next_dark { "Dark" } else { "Light" }
+                )
+            });
+        });
+        self.persist_settings();
+    }
+
+    /// Manually selects the Dark (`true`) or Light (`false`) app icon artwork when auto-switch
+    /// with app theme is disabled.
+    pub fn set_app_icon_dark_variant(&self, dark: bool) {
+        let icon = self.app_icon.get_untracked();
+        let follow = self.app_icon_follow_theme.get_untracked();
+        self.app_icon_dark_variant.set(dark);
+        if !follow {
+            app_icon::apply_style_os_wide(icon, dark, true);
+            self.status_message.set(format!(
+                "App icon set to {} ({} variant)",
+                icon.label(),
+                if dark { "Dark" } else { "Light" }
+            ));
+        }
+        self.persist_settings();
+    }
+
+    // -------------------------------------------------------------------------
+    // Overall App UI Scale (%) & Overall App Font Scale (%)
+    // -------------------------------------------------------------------------
+
+    /// Sets the overall application UI scale percentage (`70..=200`), scaling chrome, controls,
+    /// spacing, icons, and fonts proportionally, and persists the preference.
+    pub fn set_ui_scale_percent(&self, percent: u16) {
+        let clamped = clamp_ui_scale_percent(percent);
+        let font_pct = clamp_font_scale_percent(self.font_scale_percent.get_untracked());
+        theme::set_active_scales(clamped, font_pct);
+        let eff_text = theme::effective_text_percent(clamped, font_pct);
+        batch(|| {
+            self.ui_scale_percent.set(clamped);
+            self.ui_scale_text.set(clamped.to_string());
+            self.error_message.set(None);
+            self.status_message.set(format!(
+                "Overall app UI scale set to {clamped}% (effective text: {eff_text}%)"
+            ));
+        });
+        self.persist_settings();
+    }
+
+    /// Steps the overall application UI scale by `delta` percentage points (e.g. `-5` or `+5`).
+    pub fn step_ui_scale(&self, delta: i16) {
+        let cur = i32::from(self.ui_scale_percent.get_untracked());
+        let next = (cur + i32::from(delta)).clamp(
+            i32::from(MIN_UI_SCALE_PERCENT),
+            i32::from(MAX_UI_SCALE_PERCENT),
+        ) as u16;
+        self.set_ui_scale_percent(next);
+    }
+
+    /// Parses and applies a user-entered overall UI scale percentage (accepting `"125"` or `"125%"`).
+    pub fn apply_ui_scale_raw(&self, raw: &str) {
+        match parse_scale_percent_input(raw) {
+            Some(parsed) => {
+                let clamped = clamp_ui_scale_percent(parsed);
+                self.set_ui_scale_percent(clamped);
+                if clamped != parsed {
+                    self.status_message.set(format!(
+                        "Overall app UI scale clamped to {clamped}% (range {MIN_UI_SCALE_PERCENT}%-{MAX_UI_SCALE_PERCENT}%)"
+                    ));
+                }
+            }
+            None => {
+                self.status_message.set(format!(
+                    "Enter a UI scale percentage between {MIN_UI_SCALE_PERCENT}% and {MAX_UI_SCALE_PERCENT}%"
+                ));
+            }
+        }
+    }
+
+    /// Applies the current editable `ui_scale_text` value to the live overall app UI scale.
+    pub fn apply_ui_scale_text(&self) {
+        let raw = self.ui_scale_text.get_untracked();
+        self.apply_ui_scale_raw(&raw);
+    }
+
+    /// Resets the overall application UI scale back to `100%`.
+    pub fn reset_ui_scale(&self) {
+        self.set_ui_scale_percent(DEFAULT_UI_SCALE_PERCENT);
+    }
+
+    /// Sets the overall application font scale percentage (`70..=200`), scaling all text sizes
+    /// independently on top of the overall UI scale, and persists the preference.
+    pub fn set_font_scale_percent(&self, percent: u16) {
+        let clamped = clamp_font_scale_percent(percent);
+        let ui_pct = clamp_ui_scale_percent(self.ui_scale_percent.get_untracked());
+        theme::set_active_scales(ui_pct, clamped);
+        let eff_text = theme::effective_text_percent(ui_pct, clamped);
+        batch(|| {
+            self.font_scale_percent.set(clamped);
+            self.font_scale_text.set(clamped.to_string());
+            self.error_message.set(None);
+            self.status_message.set(format!(
+                "Overall app font scale set to {clamped}% (effective text: {eff_text}%)"
+            ));
+        });
+        self.persist_settings();
+    }
+
+    /// Steps the overall application font scale by `delta` percentage points (e.g. `-5` or `+5`).
+    pub fn step_font_scale(&self, delta: i16) {
+        let cur = i32::from(self.font_scale_percent.get_untracked());
+        let next = (cur + i32::from(delta)).clamp(
+            i32::from(MIN_FONT_SCALE_PERCENT),
+            i32::from(MAX_FONT_SCALE_PERCENT),
+        ) as u16;
+        self.set_font_scale_percent(next);
+    }
+
+    /// Parses and applies a user-entered overall font scale percentage (accepting `"115"` or `"115%"`).
+    pub fn apply_font_scale_raw(&self, raw: &str) {
+        match parse_scale_percent_input(raw) {
+            Some(parsed) => {
+                let clamped = clamp_font_scale_percent(parsed);
+                self.set_font_scale_percent(clamped);
+                if clamped != parsed {
+                    self.status_message.set(format!(
+                        "Overall app font scale clamped to {clamped}% (range {MIN_FONT_SCALE_PERCENT}%-{MAX_FONT_SCALE_PERCENT}%)"
+                    ));
+                }
+            }
+            None => {
+                self.status_message.set(format!(
+                    "Enter a font scale percentage between {MIN_FONT_SCALE_PERCENT}% and {MAX_FONT_SCALE_PERCENT}%"
+                ));
+            }
+        }
+    }
+
+    /// Applies the current editable `font_scale_text` value to the live overall app font scale.
+    pub fn apply_font_scale_text(&self) {
+        let raw = self.font_scale_text.get_untracked();
+        self.apply_font_scale_raw(&raw);
+    }
+
+    /// Resets the overall application font scale back to `100%`.
+    pub fn reset_font_scale(&self) {
+        self.set_font_scale_percent(DEFAULT_FONT_SCALE_PERCENT);
+    }
+
+    /// Resets both overall app UI scale and overall app font scale back to `100%`.
+    pub fn reset_display_scales(&self) {
+        theme::set_active_scales(DEFAULT_UI_SCALE_PERCENT, DEFAULT_FONT_SCALE_PERCENT);
+        batch(|| {
+            self.ui_scale_percent.set(DEFAULT_UI_SCALE_PERCENT);
+            self.ui_scale_text.set(DEFAULT_UI_SCALE_PERCENT.to_string());
+            self.font_scale_percent.set(DEFAULT_FONT_SCALE_PERCENT);
+            self.font_scale_text
+                .set(DEFAULT_FONT_SCALE_PERCENT.to_string());
+            self.error_message.set(None);
+            self.status_message
+                .set("UI scale and font scale reset to 100%".to_owned());
+        });
         self.persist_settings();
     }
 
@@ -3089,6 +3351,24 @@ fn utc_hms_now() -> String {
     let mm = (day_secs % 3_600) / 60;
     let ss = day_secs % 60;
     format!("{hh:02}:{mm:02}:{ss:02} UTC")
+}
+
+/// Parses a user-entered percentage string (such as `"125"`, `" 125% "`, or `"112.5%"`) into a
+/// rounded whole percentage.
+#[must_use]
+pub fn parse_scale_percent_input(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(int_val) = trimmed.parse::<u16>() {
+        return Some(int_val);
+    }
+    let float_val = trimmed.parse::<f32>().ok()?;
+    if !float_val.is_finite() || float_val < 0.0 || float_val > f32::from(u16::MAX) {
+        return None;
+    }
+    Some(float_val.round() as u16)
 }
 
 /// Resolves the SQLite vault database path inside NSH's platform application support directory.

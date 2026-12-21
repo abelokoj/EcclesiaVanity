@@ -32,3 +32,32 @@ pub use vanity::{
     PrefixSuffixRule, RegexEngine, VanitySpec,
 };
 pub use wallet::{GenerationMode, RunMode, Wallet};
+
+/// Semantic version string (`MAJOR.MINOR.PATCH[-PRERELEASE]`) from workspace `Cargo.toml`.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// ISO-8601 UTC release/build date (`YYYY-MM-DD`) stamped at compile time.
+pub const RELEASE_DATE: &str = env!("ECCLESIA_BUILD_DATE");
+
+/// User-facing Option A version + ISO release date display string (e.g. `v0.1.0-beta.1 (2026-12-21)`).
+pub const FULL_VERSION: &str = concat!(
+    "v",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("ECCLESIA_BUILD_DATE"),
+    ")"
+);
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn full_version_includes_semver_and_iso_release_date() {
+        assert!(!APP_VERSION.is_empty());
+        assert_eq!(RELEASE_DATE.len(), 10);
+        assert_eq!(&RELEASE_DATE[4..5], "-");
+        assert_eq!(&RELEASE_DATE[7..8], "-");
+        assert_eq!(FULL_VERSION, format!("v{APP_VERSION} ({RELEASE_DATE})"));
+    }
+}

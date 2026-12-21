@@ -9,7 +9,7 @@ use nsh_core::{
 use super::{
     controls::press,
     icons::{IconName, Tint, icon},
-    theme::{Finish, Finished, Tone, colors, radius},
+    theme::{Finish, Finished, Tone, colors, cs, fs, radius, s},
 };
 
 type Label = Reactive<SharedString>;
@@ -83,9 +83,10 @@ impl IconTile {
 
 impl IntoElement for IconTile {
     fn into_element(self) -> AnyElement {
-        let sz = self.size;
+        let sz = s(self.size);
         self.root
             .size(px(sz))
+            .flex_shrink_0()
             .rounded(px(sz * 0.3))
             .border_curve(BorderCurve::Continuous)
             .border_1()
@@ -174,10 +175,10 @@ impl IntoElement for Card {
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .px(px(10.0))
-                .pt(px(9.0))
-                .pb(px(9.0))
+                .gap(px(s(8.0)))
+                .px(px(s(10.0)))
+                .pt(px(s(9.0)))
+                .pb(px(s(9.0)))
                 .children(
                     self.icon
                         .map(|ic| IconTile::new(ic).size(30.0).tint(icon_tint)),
@@ -186,16 +187,16 @@ impl IntoElement for Card {
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(1.0))
+                        .gap(px(s(1.0)))
                         .child(
                             text(title)
-                                .text_size(px(14.5))
+                                .text_size(px(fs(14.5)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors::text()),
                         )
                         .children(self.subtitle.map(|subtitle| {
                             text(subtitle)
-                                .text_size(px(12.0))
+                                .text_size(px(fs(12.0)))
                                 .text_color(colors::muted())
                         })),
                 )
@@ -205,11 +206,11 @@ impl IntoElement for Card {
         let surface = self
             .root
             .bg(colors::surface())
-            .rounded(px(radius::CARD))
+            .rounded(px(s(radius::CARD)))
             .border_curve(BorderCurve::Continuous)
             .border_1()
             .border_color(colors::border())
-            .p(px(5.0))
+            .p(px(s(5.0)))
             .finish(Finish::Card)
             .children(header);
 
@@ -261,13 +262,13 @@ impl IntoElement for Inset {
     fn into_element(self) -> AnyElement {
         self.root
             .bg(colors::inset())
-            .rounded(px(radius::INSET))
+            .rounded(px(s(radius::INSET)))
             .border_curve(BorderCurve::Continuous)
             .border_1()
             .border_color(colors::line())
             .finish(Finish::Inset)
-            .p(px(self.padding))
-            .gap(px(self.gap))
+            .p(px(s(self.padding)))
+            .gap(px(s(self.gap)))
             .children(self.content)
             .into_element()
     }
@@ -296,9 +297,9 @@ impl IntoElement for Row {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(s(12.0)))
             .when(!self.first, |v| {
-                v.pt(px(8.0)).border_t_1().border_t_color(colors::line())
+                v.pt(px(s(8.0))).border_t_1().border_t_color(colors::line())
             })
             .children(self.content)
             .into_element()
@@ -343,24 +344,27 @@ impl IntoElement for Badge {
             }
         });
         let rim = fg.clone().map(|c| c.opacity(0.16));
+        let badge_h = cs(24.0);
         view()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .px(px(9.0))
-            .h(px(24.0))
-            .rounded(px(12.0))
+            .gap(px(s(5.0)))
+            .px(px(s(9.0)))
+            .h(px(badge_h))
+            .rounded(px(badge_h / 2.0))
             .border_1()
             .border_color(rim)
             .bg(tone.map(Tone::tint))
             .finish_shadow(Finish::Chip)
-            .children(
-                self.icon
-                    .map(|ic| icon().name(ic).size(13.0).tint(fg.clone().map(Tint::from))),
-            )
+            .children(self.icon.map(|ic| {
+                icon()
+                    .name(ic)
+                    .size(s(13.0))
+                    .tint(fg.clone().map(Tint::from))
+            }))
             .child(
                 text(self.label)
-                    .text_size(px(11.5))
+                    .text_size(px(fs(11.5)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(fg),
             )
@@ -399,22 +403,22 @@ impl IntoElement for Stat {
             .flex_1()
             .min_w(px(0.0))
             .flex_col()
-            .gap(px(2.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(radius::CONTROL))
+            .gap(px(s(2.0)))
+            .px(px(s(10.0)))
+            .py(px(s(6.0)))
+            .rounded(px(s(radius::CONTROL)))
             .bg(colors::surface())
             .border_1()
             .border_color(colors::line())
             .child(
                 text(self.label)
-                    .text_size(px(10.5))
+                    .text_size(px(fs(10.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors::faint()),
             )
             .child(
                 text(self.value)
-                    .text_size(px(14.5))
+                    .text_size(px(fs(14.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(self.tone.map(|t| t.map_or(colors::text(), Tone::color)))
                     .tabular_nums(),
@@ -562,10 +566,10 @@ impl IntoElement for Button {
             Reactive::Bound(v) => computed(move || ButtonLook::of(v())).into_reactive(),
         };
         let fg = look.clone().map(|l| l.fg);
-        let height = if self.compact { 30.0 } else { 36.0 };
-        let hpad = if self.compact { 10.0 } else { 14.0 };
-        let font_sz = if self.compact { 12.0 } else { 13.0 };
-        let icon_sz = if self.compact { 13.5 } else { 15.0 };
+        let height = cs(if self.compact { 30.0 } else { 36.0 });
+        let hpad = s(if self.compact { 10.0 } else { 14.0 });
+        let font_sz = fs(if self.compact { 12.0 } else { 13.0 });
+        let icon_sz = s(if self.compact { 13.5 } else { 15.0 });
 
         press()
             .disabled(self.disabled)
@@ -577,12 +581,12 @@ impl IntoElement for Button {
                     view()
                         .h(px(height))
                         .px(px(hpad))
-                        .rounded(px(radius::CONTROL))
+                        .rounded(px(s(radius::CONTROL)))
                         .border_curve(BorderCurve::Continuous)
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.0)),
+                        .gap(px(s(6.0))),
                     &look,
                 )
                 .children(self.icon.map(|ic| {
@@ -625,17 +629,18 @@ impl Meter {
 
 impl IntoElement for Meter {
     fn into_element(self) -> AnyElement {
+        let mh = s(5.0).max(2.0);
         view()
-            .h(px(5.0))
-            .rounded(px(2.5))
+            .h(px(mh))
+            .rounded(px(mh / 2.0))
             .bg(colors::track())
             .child(
                 view()
                     .w(self
                         .value
                         .map(|v| Length::from(relative(v.clamp(0.0, 1.0)))))
-                    .h(px(5.0))
-                    .rounded(px(2.5))
+                    .h(px(mh))
+                    .rounded(px(mh / 2.0))
                     .bg(self.tone.map(Tone::color)),
             )
             .into_element()
@@ -645,7 +650,7 @@ impl IntoElement for Meter {
 /// Clean field caption label inside cards.
 pub(crate) fn field_label(label: &'static str) -> impl IntoElement {
     text(label)
-        .text_size(px(11.5))
+        .text_size(px(fs(11.5)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(colors::muted())
 }
@@ -661,14 +666,14 @@ pub(crate) fn styled_input(
         .on_change(move |v: &str| value.set(v.to_owned()))
         .disabled(move || disabled.get())
         .placeholder(placeholder)
-        .h(px(34.0))
-        .px(px(10.0))
+        .h(px(cs(34.0)))
+        .px(px(s(10.0)))
         .border_1()
         .border_color(colors::border())
-        .rounded(px(radius::CONTROL))
+        .rounded(px(s(radius::CONTROL)))
         .border_curve(BorderCurve::Continuous)
         .bg(colors::surface())
-        .text_size(px(13.0))
+        .text_size(px(fs(13.0)))
         .text_color(colors::text())
 }
 

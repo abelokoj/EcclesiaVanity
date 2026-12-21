@@ -1,0 +1,200 @@
+name: Release
+
+# Option A SemVer + ISO-8601 Release Date Convention:
+# - Git Tag:           v0.1.0-beta.1          (pure SemVer 2.0.0, URL-safe)
+# - Release Title:     Ecclesia Vanity v0.1.0-beta.1 (2026-12-21)
+# - Installer / Asset: EcclesiaVanity-v0.1.0-beta.1-2026-12-21-<platform>.<ext>
+# - App / CLI Version: v0.1.0-beta.1 (2026-12-21)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_date:
+        description: "Optional ISO release date override (YYYY-MM-DD, defaults to today UTC)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve Version & Release Date
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      semver: ${{ steps.info.outputs.semver }}
+      release_date: ${{ steps.info.outputs.release_date }}
+      is_prerelease: ${{ steps.info.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: info
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VER=$(grep -m1 -E '^\s*version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="v${VER}"
+          fi
+          SEMVER="${TAG#v}"
+
+          if [[ -n "${{ inputs.release_date }}" ]]; then
+            DATE="${{ inputs.release_date }}"
+          else
+            DATE=$(date -u +%Y-%m-%d)
+          fi
+
+          if [[ "${SEMVER}" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "release_date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows x64 Installer & Portable
+    needs: meta
+    runs-on: windows-latest
+    env:
+      ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p ecclesia-vanity-cli -p ecclesia-vanity-app
+      - name: Verify CLI version string
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $cli = Join-Path $meta.target_directory 'release\ecclesia-vanity-cli.exe'
+          & $cli --version
+      - name: Package Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File platforms\windows\build-installer.ps1 -Date "${{ needs.meta.outputs.release_date }}"
+      - name: Package Windows portable archive
+        shell: pwsh
+        run: |
+          $stage = "release-stage-win"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item platforms\windows\dist\ecclesia-vanity.exe $stage\
+          Copy-Item platforms\windows\dist\ecclesia-vanity-cli.exe $stage\
+          Copy-Item LICENSE, README.md, SECURITY.md, THIRD_PARTY_NOTICES.md $stage\
+          $zip = "dist\EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-win-x64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-windows
+          path: |
+            dist/EcclesiaVanity-v*.exe
+            dist/EcclesiaVanity-v*.zip
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: meta
+    runs-on: macos-latest
+    env:
+      ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p ecclesia-vanity-cli -p ecclesia-vanity-app
+      - name: Package macOS tarball
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/ecclesia-vanity" stage/
+          cp "target/${{ matrix.target }}/release/ecclesia-vanity-cli" stage/
+          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
+          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-macos-${{ matrix.arch }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos-${{ matrix.arch }}
+          path: dist/EcclesiaVanity-v*.tar.gz
+
+  build-linux:
+    name: Build Linux x64
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GTK 4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgraphene-1.0-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p ecclesia-vanity-cli -p ecclesia-vanity-app
+      - name: Verify CLI version string
+        run: ./target/release/ecclesia-vanity-cli --version
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist stage
+          cp target/release/ecclesia-vanity stage/
+          cp target/release/ecclesia-vanity-cli stage/
+          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
+          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-linux-x64.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-linux
+          path: dist/EcclesiaVanity-v*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          DATE="${{ needs.meta.outputs.release_date }}"
+          TITLE="Ecclesia Vanity ${TAG} (${DATE})"
+          FLAGS=()
+          if [[ "${{ needs.meta.outputs.is_prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" release-assets/* \
+            --title "${TITLE}" \
+            --generate-notes \
+            "${FLAGS[@]}"

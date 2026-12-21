@@ -38,10 +38,14 @@ fn native(registry: &mut Registry) {
     registry.register::<Icon>();
 }
 
-fn hidden_titlebar_attrs(style: theme::HeaderStyle) -> WindowAttributes {
+fn hidden_titlebar_attrs(
+    style: theme::HeaderStyle,
+    _ui_scale_percent: u16,
+    _font_scale_percent: u16,
+) -> WindowAttributes {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
-    tb.height = Some(px(style.caption_height()));
+    tb.height = Some(px(style.scaled_caption_height()));
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(tb);
     attrs
@@ -59,6 +63,8 @@ pub fn App() -> impl IntoElement {
     ctrl.install_lifecycle_privacy_guard();
     ctrl.install_global_shortcuts();
     let header_sig = ctrl.header_style;
+    let ui_scale_sig = ctrl.ui_scale_percent;
+    let font_scale_sig = ctrl.font_scale_percent;
 
     let content = move || {
         // Apply OS window display affinity and active Day/Night app icon immediately and again on
@@ -77,7 +83,9 @@ pub fn App() -> impl IntoElement {
         .id("main")
         .title("Ecclesia Vanity")
         .default_size(size(px(1280.0), px(820.0)))
-        .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+        .attributes(move || {
+            hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
+        })
         .content(content)
 }
 
@@ -86,6 +94,7 @@ pub fn App() -> impl IntoElement {
 pub fn root() -> Root {
     let saved = AppSettings::load_from(&AppSettings::default_path());
     theme::set_active_theme(saved.theme);
+    theme::set_active_scales(saved.ui_scale_percent, saved.font_scale_percent);
     Root::of::<App>()
         .tokens(saved.theme.tokens())
         .app_id(APP_ID)
@@ -115,11 +124,15 @@ mod tests {
             AppSettings::default(),
         );
         let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
         app_window()
             .id("isolated-gallery")
             .title("Ecclesia Vanity")
             .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .attributes(move || {
+                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
+            })
             .content(move || ui::workbench(ctrl.clone()))
     }
 
@@ -131,7 +144,10 @@ mod tests {
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
         let prev_theme = theme::active_theme();
+        let prev_ui_scale = theme::active_ui_scale_percent();
+        let prev_font_scale = theme::active_font_scale_percent();
         theme::set_active_theme(theme::AppTheme::Graphite);
+        theme::set_active_scales(100, 100);
         let tokens = theme::AppTheme::Graphite.tokens();
         let mut cfg = EngineConfig::new(
             Root::of::<IsolatedGalleryHarness>()
@@ -167,6 +183,8 @@ mod tests {
         // Collapse and restore left sidebar via moved Toggle sidebar icon at (4).
         app.press("Toggle sidebar")
             .expect("collapses left sidebar to slim rail from (4)");
+        app.wait_for("Expand sidebar")
+            .expect("renders slim rail expand button");
         app.press("Expand sidebar")
             .expect("expands left sidebar back from slim rail");
         app.wait_for("Configuration")
@@ -216,8 +234,9 @@ mod tests {
 
         app.press("Ruby Shield").expect("selects Ruby Shield icon");
         assert_eq!(
-            app_icon::active_icon_variant().0,
-            app_icon::AppIconStyle::RubyShield
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true),
+            "default app icon variant starts in Dark artwork"
         );
         app.press("Glacier")
             .expect("switches to Glacier light theme");
@@ -237,7 +256,8 @@ mod tests {
         );
         assert_eq!(
             app_icon::active_icon_variant(),
-            (app_icon::AppIconStyle::RubyShield, false)
+            (app_icon::AppIconStyle::RubyShield, true),
+            "switching to a Light theme must NOT auto-change app icon when auto-switch toggle is OFF"
         );
         app.press("Parchment")
             .expect("switches to Parchment light theme");
@@ -257,6 +277,14 @@ mod tests {
         );
         assert_eq!(
             app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true),
+            "app icon must remain fixed across consecutive light themes while auto-switch is OFF"
+        );
+        // Manual Dark/Light icon variant picker works while auto-switch is OFF.
+        app.press("Light Icon")
+            .expect("manually switches app icon to Light artwork while auto-switch is OFF");
+        assert_eq!(
+            app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, false)
         );
         app.press("Obsidian")
@@ -264,7 +292,17 @@ mod tests {
         assert_eq!(theme::active_theme(), theme::AppTheme::Obsidian);
         assert_eq!(
             app_icon::active_icon_variant(),
-            (app_icon::AppIconStyle::RubyShield, true)
+            (app_icon::AppIconStyle::RubyShield, false),
+            "manually chosen Light icon stays fixed even after switching to a Dark theme"
+        );
+        // Enabling the auto-switch toggle immediately aligns the icon with the active theme and
+        // tracks subsequent Dark <-> Light theme switches live.
+        app.press("Switch app icon with Light / Dark mode")
+            .expect("enables automatic Light/Dark app icon switching");
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true),
+            "enabling auto-switch immediately syncs icon to active Obsidian dark theme"
         );
         app.press("Ruby Forge")
             .expect("switches to Ruby Forge dark theme");
@@ -275,13 +313,59 @@ mod tests {
         );
         app.press("Paper").expect("switches to Paper light theme");
         assert_eq!(theme::active_theme(), theme::AppTheme::Paper);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, false),
+            "auto-switch ON updates icon to Light when switching to Paper"
+        );
         app.press("Graphite").expect("restores Graphite dark theme");
         assert_eq!(theme::active_theme(), theme::AppTheme::Graphite);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true)
+        );
+        // Turn auto-switch back OFF and restore Dark Icon + default Monolith icon.
+        app.press("Switch app icon with Light / Dark mode")
+            .expect("disables automatic Light/Dark app icon switching again");
+        app.press("Dark Icon")
+            .expect("restores manual Dark Icon artwork");
         app.press("0xC0DE").expect("restores default Monolith icon");
         assert_eq!(
-            app_icon::active_icon_variant().0,
-            app_icon::AppIconStyle::Monolith
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::Monolith, true)
         );
+
+        // Exercise Display & Font Scale card: custom % text inputs (UI scale + Font scale),
+        // quick presets, and Reset Scales (100%).
+        app.scroll("Theme & App Icon", px(460.0))
+            .expect("scrolls Settings drawer down to Display & Font Scale");
+        app.wait_for("Display & Font Scale")
+            .expect("renders Display & Font Scale card");
+        app.clear("Overall UI scale percent")
+            .expect("clears default 100% UI scale text");
+        app.type_text("Overall UI scale percent", "125")
+            .expect("types custom 125% overall app UI scale");
+        app.press("Apply UI")
+            .expect("applies custom 125% overall app UI scale");
+        assert_eq!(theme::active_ui_scale_percent(), 125);
+        app.wait_for("UI 125% | Text 125%")
+            .expect("displays active 125% UI scale and 125% effective text");
+        app.clear("Overall font scale percent")
+            .expect("clears default 100% font scale text");
+        app.type_text("Overall font scale percent", "120")
+            .expect("types custom 120% overall app font scale");
+        app.press("Apply Font")
+            .expect("applies custom 120% overall app font scale");
+        assert_eq!(theme::active_font_scale_percent(), 120);
+        app.wait_for("UI 125% | Text 150%")
+            .expect("composes 125% UI x 120% Font = 150% effective text");
+        app.press("Set UI scale 90%")
+            .expect("applies 90% quick UI scale preset");
+        assert_eq!(theme::active_ui_scale_percent(), 90);
+        app.press("Reset Scales (100%)")
+            .expect("resets both UI scale and font scale back to 100%");
+        assert_eq!(theme::active_ui_scale_percent(), 100);
+        assert_eq!(theme::active_font_scale_percent(), 100);
 
         // Animations tab inside dedicated Settings drawer.
         app.press("Animations")
@@ -355,6 +439,7 @@ mod tests {
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
+        theme::set_active_scales(prev_ui_scale, prev_font_scale);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 
@@ -482,7 +567,25 @@ mod tests {
         assert_eq!(pal.current, "#00ffcc");
         assert_eq!(pal.after, "crimson");
 
-        // Verify persisted settings capture split_copy_parts, theme, animation colors, clipboard delay, and sidebar state.
+        // Verify UI scale, font scale custom % inputs, and app icon auto-switch toggle persistence.
+        assert_eq!(ctrl.ui_scale_percent.get_untracked(), 100);
+        assert_eq!(ctrl.font_scale_percent.get_untracked(), 100);
+        assert!(!ctrl.app_icon_follow_theme.get_untracked());
+        assert!(ctrl.app_icon_dark_variant.get_untracked());
+        ctrl.apply_ui_scale_raw("135%");
+        assert_eq!(ctrl.ui_scale_percent.get_untracked(), 135);
+        ctrl.apply_ui_scale_raw("999");
+        assert_eq!(ctrl.ui_scale_percent.get_untracked(), 200);
+        ctrl.apply_ui_scale_raw("115");
+        assert_eq!(ctrl.ui_scale_percent.get_untracked(), 115);
+        ctrl.apply_font_scale_raw("90%");
+        assert_eq!(ctrl.font_scale_percent.get_untracked(), 90);
+        ctrl.set_app_icon_dark_variant(false);
+        assert!(!ctrl.effective_icon_dark_untracked());
+        ctrl.set_app_icon_follow_theme(true);
+        assert!(ctrl.app_icon_follow_theme.get_untracked());
+
+        // Verify persisted settings capture split_copy_parts, theme, scales, icon toggle, animation colors, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
@@ -490,6 +593,10 @@ mod tests {
         assert_eq!(reloaded.theme, theme::AppTheme::Parchment);
         assert_eq!(reloaded.header_style, theme::HeaderStyle::FullHeightSplit);
         assert!(!reloaded.dark_mode);
+        assert_eq!(reloaded.ui_scale_percent, 115);
+        assert_eq!(reloaded.font_scale_percent, 90);
+        assert!(reloaded.app_icon_follow_theme);
+        assert!(!reloaded.app_icon_dark_variant);
         assert_eq!(
             reloaded.search_anim,
             ui::search_anim::SearchAnimStyle::OrbitalPrism
@@ -519,6 +626,8 @@ mod tests {
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
         let prev_theme = theme::active_theme();
+        let prev_ui_scale = theme::active_ui_scale_percent();
+        let prev_font_scale = theme::active_font_scale_percent();
 
         let mut app = Headless::start(EngineConfig::new(windowed_root::<
             ControllerVerificationProbe,
@@ -529,6 +638,7 @@ mod tests {
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
+        theme::set_active_scales(prev_ui_scale, prev_font_scale);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 
@@ -561,11 +671,15 @@ mod tests {
         ctrl.set_pair_suffix(p0_id, String::new());
 
         let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
         app_window()
             .id("isolated-e2e")
             .title("Ecclesia Vanity Test")
             .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .attributes(move || {
+                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
+            })
             .content(move || ui::workbench(ctrl.clone()))
     }
 
@@ -672,7 +786,9 @@ mod tests {
             },
         );
         // Very hard 8-nibble target so the CPU search runs continuously until we force-stop it!
+        // Pin to 1 worker thread so the headless test runtime never gets starved under parallel CI.
         ctrl.use_gpu.set(false);
+        ctrl.cpu_threads_text.set("1".to_owned());
         ctrl.set_wallet_mode(state::WalletModeKind::PrivateKey);
         ctrl.set_run_storage_mode(state::RunStorageMode::DryRun);
         ctrl.limit_text.set("5".to_owned());
@@ -681,12 +797,16 @@ mod tests {
         ctrl.set_pair_suffix(p0_id, "cafe".to_owned());
 
         let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
         let phase_sig = ctrl.anim_phase;
         app_window()
             .id("midsearch-harness")
             .title("Ecclesia Vanity Mid-Search Test")
             .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .attributes(move || {
+                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
+            })
             .content(move || {
                 view()
                     .flex_1()
@@ -731,8 +851,12 @@ mod tests {
         // root Owner, neither the search poller nor the 30 fps animation ticker may be cancelled.
         app.press("Light")
             .expect("toggles Light theme while search is running");
+        app.wait_for("Dark")
+            .expect("titlebar flips to Dark button after mid-search Light toggle");
         app.press("Settings")
             .expect("opens Settings while search is running");
+        app.wait_for("Obsidian")
+            .expect("Settings drawer renders Obsidian theme tile mid-search");
         app.press("Obsidian")
             .expect("switches to Obsidian mid-search");
         app.press(theme::HeaderStyle::UnifiedStudio.label())
@@ -853,11 +977,15 @@ mod tests {
             .set("0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a".to_owned());
 
         let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
         app_window()
             .id("security-inspector-harness")
             .title("Ecclesia Vanity Security Test")
             .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .attributes(move || {
+                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
+            })
             .content(move || ui::workbench(ctrl.clone()))
     }
 

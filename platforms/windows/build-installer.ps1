@@ -1,31 +1,32 @@
 <#
 .SYNOPSIS
-Builds a versioned, non-overwriting Windows installer for Ecclesia Vanity in `dist/`.
+Builds a versioned, ISO-dated Windows installer for Ecclesia Vanity in `dist/`.
 
 .DESCRIPTION
-Produces archived installers named:
-    dist\EcclesiaVanity-v<yy-MM-dd>.<N>-v<version>-win-x64.exe
+Uses Option A SemVer + ISO-8601 release date naming:
+    dist\EcclesiaVanity-v<semver>-<YYYY-MM-DD>-win-x64.exe
 
-Every build increments the monotonic release number `<N>` based on existing installers in `dist/`
-and refuses to overwrite an existing installer file.
+If an installer with that exact SemVer and date already exists in `dist/` (for example during
+multiple local test builds on the same day), appends an incrementing build suffix `.2`, `.3`, ...
+and refuses to overwrite existing archived installers.
 
-.PARAMETER Release
-Optional explicit monotonic release number `<N>`. Auto-increments when omitted.
+.PARAMETER Date
+ISO-8601 release date stamp in `yyyy-MM-dd` format (default: `$env:ECCLESIA_RELEASE_DATE` or today's UTC date).
 
 .PARAMETER OutDir
 Output directory for archived installers (default: `dist`).
 
-.PARAMETER Date
-Build date stamp in `yy-MM-dd` format (default: today's local date).
+.PARAMETER BuildSuffix
+Optional explicit same-day build suffix (`0` = omit suffix unless filename already exists).
 
 .PARAMETER IsccPath
 Optional path to Inno Setup 6 `ISCC.exe`. Auto-detected when omitted.
 #>
 [CmdletBinding()]
 param(
-    [int] $Release = 0,
+    [string] $Date = '',
     [string] $OutDir = 'dist',
-    [string] $Date = (Get-Date -Format 'yy-MM-dd'),
+    [int] $BuildSuffix = 0,
     [string] $IsccPath = ''
 )
 
@@ -34,30 +35,49 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location $root
 try {
-    $versionMatch = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+    $versionMatch = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"' | Select-Object -First 1
     if (-not $versionMatch) {
-        throw 'Could not parse workspace version from Cargo.toml'
+        throw 'Could not parse SemVer workspace version from Cargo.toml'
     }
     $version = $versionMatch.Matches[0].Groups[1].Value
+
+    if ($version -match '^(\d+\.\d+\.\d+)') {
+        $numericVersion = "$($Matches[1]).0"
+    } else {
+        $numericVersion = '0.1.0.0'
+    }
+
+    if (-not $Date) {
+        if ($env:ECCLESIA_RELEASE_DATE -and ($env:ECCLESIA_RELEASE_DATE -match '^\d{4}-\d{2}-\d{2}$')) {
+            $Date = $env:ECCLESIA_RELEASE_DATE
+        } else {
+            $Date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+        }
+    }
+    if ($Date -notmatch '^\d{4}-\d{2}-\d{2}$') {
+        throw "Invalid -Date '$Date': expected ISO-8601 yyyy-MM-dd (e.g. 2026-12-21)"
+    }
 
     $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
     New-Item -ItemType Directory -Force -Path $outAbs | Out-Null
 
-    if ($Release -le 0) {
-        $maxExisting = 0
-        Get-ChildItem -Path $outAbs -File -Filter 'EcclesiaVanity-v*-win*-x64.*' -ErrorAction SilentlyContinue | ForEach-Object {
-            if ($_.Name -match '^EcclesiaVanity-v\d{2}-\d{2}-\d{2}\.(\d+)-v') {
-                $n = [int]$Matches[1]
-                if ($n -gt $maxExisting) { $maxExisting = $n }
-            }
+    if ($BuildSuffix -gt 0) {
+        $outputBase = "EcclesiaVanity-v$version-$Date.$BuildSuffix-win-x64"
+        $targetPath = Join-Path $outAbs "$outputBase.exe"
+        if (Test-Path -LiteralPath $targetPath) {
+            throw "Refusing to overwrite existing installer: $targetPath"
         }
-        $Release = $maxExisting + 1
-    }
-
-    $outputBase = "EcclesiaVanity-v$Date.$Release-v$version-win-x64"
-    $targetPath = Join-Path $outAbs "$outputBase.exe"
-    if (Test-Path -LiteralPath $targetPath) {
-        throw "Refusing to overwrite existing installer: $targetPath (pass a higher -Release number)"
+    } else {
+        $outputBase = "EcclesiaVanity-v$version-$Date-win-x64"
+        $targetPath = Join-Path $outAbs "$outputBase.exe"
+        if (Test-Path -LiteralPath $targetPath) {
+            $n = 2
+            while (Test-Path -LiteralPath (Join-Path $outAbs "EcclesiaVanity-v$version-$Date.$n-win-x64.exe")) {
+                $n++
+            }
+            $outputBase = "EcclesiaVanity-v$version-$Date.$n-win-x64"
+            $targetPath = Join-Path $outAbs "$outputBase.exe"
+        }
     }
 
     $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -93,7 +113,7 @@ try {
     }
 
     $issFile = Join-Path $root 'platforms\windows\ecclesia-vanity.iss'
-    & $IsccPath "/DAppVersion=$version" "/DOutDir=$outAbs" "/DOutputBase=$outputBase" $issFile
+    & $IsccPath "/DAppVersion=$version" "/DNumericVersion=$numericVersion" "/DReleaseDate=$Date" "/DOutDir=$outAbs" "/DOutputBase=$outputBase" $issFile
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
     }
@@ -101,7 +121,7 @@ try {
     $item = Get-Item -LiteralPath $targetPath
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $targetPath).Hash
     Write-Output ("Installer: {0}" -f $item.FullName)
-    Write-Output ("Release:   v{0}.{1} (app v{2})" -f $Date, $Release, $version)
+    Write-Output ("Version:   v{0} ({1})" -f $version, $Date)
     Write-Output ("Size:      {0:N2} MB ({1} bytes)" -f ($item.Length / 1MB), $item.Length)
     Write-Output ("SHA-256:   {0}" -f $hash)
 }

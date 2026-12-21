@@ -5,7 +5,7 @@
 //! lighting gradients, specular 1px inner highlights, lifted drop shadows (`Finish`), and native
 //! spring motion presets.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
 use nsh_base::tokens_of;
 use nsh_core::{
@@ -110,6 +110,21 @@ impl HeaderStyle {
             Self::FullHeightSplit => 50.0,
             Self::TwoLineBrand => 56.0,
             Self::SlimCaptionBrand => 32.0,
+        }
+    }
+
+    /// Scaled height of the merged top header bar accounting for active UI and font scaling.
+    #[must_use]
+    pub(crate) fn scaled_bar_height(self) -> f32 {
+        cs(self.bar_height())
+    }
+
+    /// Scaled height for native OS window caption buttons (Design D keeps its slim `32px` cap).
+    #[must_use]
+    pub(crate) fn scaled_caption_height(self) -> f32 {
+        match self {
+            Self::SlimCaptionBrand => self.caption_height(),
+            _ => self.scaled_bar_height(),
         }
     }
 }
@@ -560,6 +575,8 @@ const PARCHMENT: ThemePalette = ThemePalette {
 };
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_UI_SCALE_PCT: AtomicU16 = AtomicU16::new(100);
+static ACTIVE_FONT_SCALE_PCT: AtomicU16 = AtomicU16::new(100);
 
 /// Returns the currently active [`AppTheme`].
 #[must_use]
@@ -570,6 +587,69 @@ pub(crate) fn active_theme() -> AppTheme {
 /// Updates the globally active [`AppTheme`] used by all color roles and finishes.
 pub(crate) fn set_active_theme(theme: AppTheme) {
     ACTIVE_THEME.store(theme.to_u8(), Ordering::Release);
+}
+
+/// Returns the active overall app UI scale percentage (`70..=200`).
+#[must_use]
+pub(crate) fn active_ui_scale_percent() -> u16 {
+    ACTIVE_UI_SCALE_PCT.load(Ordering::Acquire).clamp(70, 200)
+}
+
+/// Returns the active overall app font scale percentage (`70..=200`).
+#[must_use]
+pub(crate) fn active_font_scale_percent() -> u16 {
+    ACTIVE_FONT_SCALE_PCT.load(Ordering::Acquire).clamp(70, 200)
+}
+
+/// Updates the globally active UI and font scale percentages (`70..=200`).
+pub(crate) fn set_active_scales(ui_percent: u16, font_percent: u16) {
+    ACTIVE_UI_SCALE_PCT.store(ui_percent.clamp(70, 200), Ordering::Release);
+    ACTIVE_FONT_SCALE_PCT.store(font_percent.clamp(70, 200), Ordering::Release);
+}
+
+/// Active overall UI multiplier (`0.70..=2.00`).
+#[inline]
+#[must_use]
+pub(crate) fn ui_scale() -> f32 {
+    f32::from(active_ui_scale_percent()) / 100.0
+}
+
+/// Active overall font multiplier (`0.70..=2.00`).
+#[inline]
+#[must_use]
+pub(crate) fn font_scale() -> f32 {
+    f32::from(active_font_scale_percent()) / 100.0
+}
+
+/// Combined effective text percentage (`round(ui_percent * font_percent / 100)`).
+#[inline]
+#[must_use]
+pub(crate) fn effective_text_percent(ui_percent: u16, font_percent: u16) -> u16 {
+    ((u32::from(ui_percent) * u32::from(font_percent) + 50) / 100) as u16
+}
+
+/// Scales a UI geometry value (width, height, gap, padding, icon size, corner radius) by the
+/// active overall UI scale percentage.
+#[inline]
+#[must_use]
+pub(crate) fn s(points: f32) -> f32 {
+    (points * ui_scale()).max(0.0)
+}
+
+/// Scales a text size by BOTH overall UI scale and overall font scale so increasing overall UI
+/// scales text proportionally while font scale adjusts text independently on top.
+#[inline]
+#[must_use]
+pub(crate) fn fs(points: f32) -> f32 {
+    (points * ui_scale() * font_scale()).max(6.0)
+}
+
+/// Scales the vertical height of text-bearing controls (buttons, inputs, badges, segmented bars,
+/// headers) so larger font scales never clip vertically inside fixed-height controls.
+#[inline]
+#[must_use]
+pub(crate) fn cs(points: f32) -> f32 {
+    (points * ui_scale() * font_scale().max(1.0)).max(0.0)
 }
 
 /// Semantic color roles resolved dynamically from the active [`AppTheme`].
@@ -1115,5 +1195,43 @@ mod tests {
             assert_eq!(colors::accent(), solid(theme.palette().accent));
         }
         set_active_theme(prev);
+    }
+
+    #[test]
+    fn ui_and_font_scale_helpers_compose_multiplicatively_and_protect_control_heights() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ui = active_ui_scale_percent();
+        let prev_font = active_font_scale_percent();
+
+        set_active_scales(100, 100);
+        assert!((s(20.0) - 20.0).abs() < 1e-4);
+        assert!((fs(12.0) - 12.0).abs() < 1e-4);
+        assert!((cs(34.0) - 34.0).abs() < 1e-4);
+
+        // Scaling overall UI to 125% scales geometry, text, and control heights together.
+        set_active_scales(125, 100);
+        assert!((s(20.0) - 25.0).abs() < 1e-4);
+        assert!((fs(12.0) - 15.0).abs() < 1e-4);
+        assert!((cs(34.0) - 42.5).abs() < 1e-4);
+
+        // Scaling font to 150% on top of 120% UI yields 180% effective text and keeps control heights tall.
+        set_active_scales(120, 150);
+        assert_eq!(effective_text_percent(120, 150), 180);
+        assert!((s(20.0) - 24.0).abs() < 1e-4);
+        assert!((fs(10.0) - 18.0).abs() < 1e-4);
+        assert!((cs(30.0) - 54.0).abs() < 1e-4);
+
+        // Shrinking font to 80% keeps UI chrome geometry at 100% while shrinking text cleanly.
+        set_active_scales(100, 80);
+        assert!((s(20.0) - 20.0).abs() < 1e-4);
+        assert!((fs(10.0) - 8.0).abs() < 1e-4);
+        assert!((cs(30.0) - 30.0).abs() < 1e-4);
+
+        // Design D keeps its slim 32px caption height even when overall UI scales up.
+        set_active_scales(150, 100);
+        assert!((HeaderStyle::SlimCaptionBrand.scaled_caption_height() - 32.0).abs() < 1e-4);
+        assert!((HeaderStyle::SlimCaptionBrand.scaled_bar_height() - 84.0).abs() < 1e-4);
+
+        set_active_scales(prev_ui, prev_font);
     }
 }

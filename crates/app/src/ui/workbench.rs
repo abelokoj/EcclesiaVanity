@@ -22,12 +22,14 @@ use crate::{
     os_hardening, privacy_shield,
     secret_split::{ALLOWED_SPLIT_PARTS, split_parts_short_label, split_secret},
     settings::{
-        DEFAULT_SIDEBAR_WIDTH, MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH,
-        MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
+        DEFAULT_FONT_SCALE_PERCENT, DEFAULT_SIDEBAR_WIDTH, DEFAULT_UI_SCALE_PERCENT,
+        FONT_SCALE_STEP_PERCENT, MAX_CLIPBOARD_CLEAR_SECS, MAX_FONT_SCALE_PERCENT,
+        MAX_SIDEBAR_WIDTH, MAX_UI_SCALE_PERCENT, MIN_CLIPBOARD_CLEAR_SECS, MIN_FONT_SCALE_PERCENT,
+        MIN_SIDEBAR_WIDTH, MIN_UI_SCALE_PERCENT, UI_SCALE_STEP_PERCENT,
     },
     state::{
         AppController, GpuTargetChoice, ResultsTab, RunStorageMode, ScrollSlot, SettingsTab,
-        WalletModeKind,
+        WalletModeKind, parse_scale_percent_input,
     },
 };
 
@@ -42,7 +44,10 @@ use super::{
         ANIM_COLOR_PRESETS, AnimColorSlot, SearchAnimStyle, search_animation_canvas,
         search_animation_preview,
     },
-    theme::{AppTheme, Finish, Finished, HeaderStyle, Tone, colors, radius, rgb_a},
+    theme::{
+        AppTheme, Finish, Finished, HeaderStyle, Tone, colors, cs, effective_text_percent, fs,
+        radius, rgb_a, s, ui_scale,
+    },
 };
 
 /// Fixed 2.0 cm (76pt at 96 DPI) dedicated empty window-drag buffer placed immediately to the
@@ -52,15 +57,24 @@ const FIXED_DRAG_BUFFER_PT: f32 = 76.0;
 /// Renders the complete desktop workbench: native merged titlebar (Design A, B, C, or D),
 /// resizable configuration sidebar, results workspace, and dedicated Settings drawer.
 ///
-/// Keying the body on `(ctrl.theme, ctrl.header_style)` repaints every surface, header layout,
-/// gradient, border, button, and canvas instantaneously when switching themes or header styles
-/// while preserving all reactive search runs, filters, Settings drawer state, and vault data
-/// inside [`AppController`].
+/// Keying the body on `(ctrl.theme, ctrl.header_style, ctrl.ui_scale_percent,
+/// ctrl.font_scale_percent)` repaints every surface, header layout, scale ratio, typography size,
+/// gradient, border, button, and canvas instantaneously while preserving all reactive search runs,
+/// filters, scroll positions, Settings drawer state, and vault data inside [`AppController`].
 pub(crate) fn workbench(ctrl: AppController) -> impl IntoElement {
     let theme_sig = ctrl.theme;
     let header_sig = ctrl.header_style;
+    let ui_scale_sig = ctrl.ui_scale_percent;
+    let font_scale_sig = ctrl.font_scale_percent;
     view().flex_1().flex_col().child(each(
-        move || vec![(theme_sig.get(), header_sig.get())],
+        move || {
+            vec![(
+                theme_sig.get(),
+                header_sig.get(),
+                ui_scale_sig.get(),
+                font_scale_sig.get(),
+            )]
+        },
         |key| *key,
         move |_, _| workbench_body(ctrl.clone()),
     ))
@@ -183,21 +197,25 @@ fn styled_tooltip(
     footer: Option<String>,
 ) -> nsh_base::TooltipElement {
     let mut inner = view()
-        .max_w(px(300.0))
+        .max_w(px(s(300.0)))
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(s(3.0)))
         .child(
             text(title)
-                .text_size(px(12.0))
+                .text_size(px(fs(12.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors::text()),
         )
-        .child(text(body).text_size(px(11.5)).text_color(colors::muted()));
+        .child(
+            text(body)
+                .text_size(px(fs(11.5)))
+                .text_color(colors::muted()),
+        );
 
     if let Some(foot) = footer {
         inner = inner.child(
             text(foot)
-                .text_size(px(11.0))
+                .text_size(px(fs(11.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors::accent()),
         );
@@ -209,9 +227,9 @@ fn styled_tooltip(
         .bg(colors::raised())
         .border_1()
         .border_color(colors::border())
-        .rounded(px(8.0))
-        .px(px(10.0))
-        .py(px(7.0))
+        .rounded(px(s(8.0)))
+        .px(px(s(10.0)))
+        .py(px(s(7.0)))
         .child(inner)
 }
 
@@ -231,15 +249,16 @@ where
     let fg = tint.into_reactive();
     let glyph_prop = Prop::from(glyph.into_reactive());
     let disabled_prop = Prop::from(disabled.into_reactive());
+    let btn_sz = cs(30.0);
     press()
         .disabled(disabled_prop)
         .label(Prop::from(acc_label.into_reactive().map(Some)))
         .on_press(on_press)
         .child(
             view()
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded(px(radius::CONTROL))
+                .w(px(btn_sz))
+                .h(px(btn_sz))
+                .rounded(px(s(radius::CONTROL)))
                 .border_curve(BorderCurve::Continuous)
                 .border_1()
                 .border_color(hl.clone().map(|on| {
@@ -259,7 +278,12 @@ where
                 .finish(Finish::Raised)
                 .items_center()
                 .justify_center()
-                .child(icon().name(glyph_prop).size(14.5).tint(fg.map(Tint::from))),
+                .child(
+                    icon()
+                        .name(glyph_prop)
+                        .size(s(14.5))
+                        .tint(fg.map(Tint::from)),
+                ),
         )
 }
 
@@ -282,7 +306,7 @@ fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> im
     let mut row = view()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(s(6.0)))
         .window_drag(false);
 
     if include_shield_button {
@@ -392,8 +416,8 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
     let c_hw = ctrl;
 
     view()
-        .h(px(30.0))
-        .px(px(10.0))
+        .h(px(cs(30.0)))
+        .px(px(s(10.0)))
         .rounded(px(999.0))
         .border_curve(BorderCurve::Continuous)
         .border_1()
@@ -401,7 +425,7 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
         .bg(colors::inset())
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(s(8.0)))
         .window_drag(false)
         .child(
             press()
@@ -417,14 +441,16 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(view().w(px(7.5)).h(px(7.5)).rounded(px(4.0)).bg(move || {
-                            if shield_sig.get() {
-                                colors::up()
-                            } else {
-                                colors::warn()
-                            }
-                        }))
+                        .gap(px(s(6.0)))
+                        .child(view().w(px(s(7.5))).h(px(s(7.5))).rounded(px(s(4.0))).bg(
+                            move || {
+                                if shield_sig.get() {
+                                    colors::up()
+                                } else {
+                                    colors::warn()
+                                }
+                            },
+                        ))
                         .child(
                             text(move || {
                                 if shield_sig.get() {
@@ -434,13 +460,13 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
                                 }
                             })
                             .number_of_lines(1)
-                            .text_size(px(11.5))
+                            .text_size(px(fs(11.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text()),
                         ),
                 ),
         )
-        .child(view().w(px(1.0)).h(px(14.0)).bg(colors::line()))
+        .child(view().w(px(1.0)).h(px(s(14.0))).bg(colors::line()))
         .child(
             press()
                 .label(Some(SharedString::from("Open hardware settings")))
@@ -456,7 +482,7 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
                         }
                     })
                     .number_of_lines(1)
-                    .text_size(px(11.5))
+                    .text_size(px(fs(11.5)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors::muted()),
                 ),
@@ -470,15 +496,15 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
     let c_badge = ctrl.clone();
     let c_hw = ctrl.clone();
     let is_compact = style == HeaderStyle::UnifiedStudio;
-    let icon_sz = if is_compact { 28.0 } else { 34.0 };
-    let icon_rad = if is_compact { 7.0 } else { 8.0 };
+    let icon_sz = s(if is_compact { 28.0 } else { 34.0 });
+    let icon_rad = s(if is_compact { 7.0 } else { 8.0 });
 
     let brand_group = if is_compact {
         // Design A: single-row brand + inline GPU/CPU pill.
         view()
             .flex_row()
             .items_center()
-            .gap(px(9.0))
+            .gap(px(s(9.0)))
             .window_drag(false)
             .child(
                 view()
@@ -492,7 +518,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                             c_brand_icon
                                 .app_icon
                                 .get()
-                                .data_uri(c_brand_icon.dark_mode.get())
+                                .data_uri(c_brand_icon.effective_icon_dark())
                         })
                         .w(px(icon_sz))
                         .h(px(icon_sz))
@@ -502,7 +528,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
             .child(
                 text("Ecclesia Vanity")
                     .number_of_lines(1)
-                    .text_size(px(14.5))
+                    .text_size(px(fs(14.5)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(colors::text()),
             )
@@ -512,9 +538,9 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                     .on_press(move || c_hw.open_settings(SettingsTab::Hardware))
                     .child(
                         view()
-                            .h(px(24.0))
-                            .max_w(px(235.0))
-                            .px(px(8.0))
+                            .h(px(cs(24.0)))
+                            .max_w(px(s(235.0)))
+                            .px(px(s(8.0)))
                             .rounded(px(999.0))
                             .border_curve(BorderCurve::Continuous)
                             .border_1()
@@ -522,17 +548,17 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                             .bg(colors::inset())
                             .flex_row()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(s(5.0)))
                             .child(
                                 icon()
                                     .name(IconName::Cpu)
-                                    .size(12.0)
+                                    .size(s(12.0))
                                     .tint(Tint::from(colors::accent())),
                             )
                             .child(
                                 text(move || c_badge.engine_badge())
                                     .number_of_lines(1)
-                                    .text_size(px(11.0))
+                                    .text_size(px(fs(11.0)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors::muted()),
                             ),
@@ -543,7 +569,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
         view()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(s(10.0)))
             .window_drag(false)
             .child(
                 view()
@@ -557,7 +583,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                             c_brand_icon
                                 .app_icon
                                 .get()
-                                .data_uri(c_brand_icon.dark_mode.get())
+                                .data_uri(c_brand_icon.effective_icon_dark())
                         })
                         .w(px(icon_sz))
                         .h(px(icon_sz))
@@ -567,29 +593,29 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
             .child(
                 view()
                     .flex_col()
-                    .gap(px(1.0))
+                    .gap(px(s(1.0)))
                     .child(
                         text("Ecclesia Vanity")
                             .number_of_lines(1)
-                            .text_size(px(15.5))
+                            .text_size(px(fs(15.5)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(colors::text()),
                     )
                     .child(
                         text(move || c_badge.engine_badge())
                             .number_of_lines(1)
-                            .text_size(px(11.5))
+                            .text_size(px(fs(11.5)))
                             .text_color(colors::muted()),
                     ),
             )
     };
 
     let mut bar = view()
-        .h(px(style.bar_height()))
+        .h(px(style.scaled_bar_height()))
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .pl(move || Length::from(px(desktop::title_bar().left.0 + 14.0)))
+        .pl(move || Length::from(px(desktop::title_bar().left.0 + s(14.0))))
         .pr(move || Length::from(desktop::title_bar().right))
         .border_b_1()
         .border_b_color(colors::border())
@@ -621,11 +647,11 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
     let c_tab = ctrl.clone();
 
     view()
-        .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+        .h(px(HeaderStyle::FullHeightSplit.scaled_bar_height()))
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .pl(px(14.0))
+        .pl(px(s(14.0)))
         .pr(move || Length::from(desktop::title_bar().right))
         .border_b_1()
         .border_b_color(colors::border())
@@ -636,7 +662,7 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(s(10.0)))
                 .window_drag(false)
                 .child(when(
                     move || collapsed.get(),
@@ -645,25 +671,27 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
                         view()
                             .flex_row()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(s(7.0)))
                             .child(
-                                image(move || c_ic.app_icon.get().data_uri(c_ic.dark_mode.get()))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .object_fit(ResizeMode::Contain),
+                                image(move || {
+                                    c_ic.app_icon.get().data_uri(c_ic.effective_icon_dark())
+                                })
+                                .w(px(s(24.0)))
+                                .h(px(s(24.0)))
+                                .rounded(px(s(6.0)))
+                                .object_fit(ResizeMode::Contain),
                             )
                             .child(
                                 text("Ecclesia Vanity")
                                     .number_of_lines(1)
-                                    .text_size(px(13.5))
+                                    .text_size(px(fs(13.5)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors::text()),
                             )
                     },
                 ))
                 .child(
-                    view().w(px(364.0)).child(
+                    view().w(px(cs(364.0))).child(
                         segmented()
                             .options(move || {
                                 vec![
@@ -804,16 +832,18 @@ fn sidebar_resize_divider(ctrl: AppController) -> impl IntoElement {
                         drag_start_w.replace(width_sig.get_untracked());
                     })
                     .on_drag_move(move |offset: &Points| {
+                        let scale = ui_scale().max(0.5);
                         let base = f32::from(drag_start_w.get());
-                        let next = (base + offset.0)
+                        let next = (base + offset.0 / scale)
                             .round()
                             .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
                             as u16;
                         c_m.set_sidebar_width(next, false);
                     })
                     .on_drag_end(move |offset: &Points| {
+                        let scale = ui_scale().max(0.5);
                         let base = f32::from(drag_start_w.get());
-                        let next = (base + offset.0)
+                        let next = (base + offset.0 / scale)
                             .round()
                             .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
                             as u16;
@@ -845,9 +875,9 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
     view()
         .w(move || {
             if collapsed.get() {
-                px(52.0)
+                px(s(52.0))
             } else {
-                px(f32::from(width.get()))
+                px(s(f32::from(width.get())))
             }
         })
         .flex_shrink_0()
@@ -875,7 +905,7 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                     rail = rail.child(
                         view()
                             .w_full()
-                            .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+                            .h(px(HeaderStyle::FullHeightSplit.scaled_bar_height()))
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
@@ -1042,12 +1072,12 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                 let top_header = if include_brand_top {
                     // Design B: 50px full-height sidebar top bar with [PanelLeft] at (4) + Brand.
                     view()
-                        .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+                        .h(px(HeaderStyle::FullHeightSplit.scaled_bar_height()))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .pl(move || Length::from(px(desktop::title_bar().left.0 + 10.0)))
+                        .gap(px(s(8.0)))
+                        .pl(move || Length::from(px(desktop::title_bar().left.0 + s(10.0))))
                         .pr_3()
                         .border_b_1()
                         .border_b_color(colors::border())
@@ -1077,14 +1107,14 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                 .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(s(8.0)))
                                 .window_drag(true)
                                 .child(
                                     view()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
+                                        .w(px(s(28.0)))
+                                        .h(px(s(28.0)))
                                         .flex_shrink_0()
-                                        .rounded(px(7.0))
+                                        .rounded(px(s(7.0)))
                                         .border_curve(BorderCurve::Continuous)
                                         .overflow_hidden()
                                         .child(
@@ -1092,10 +1122,10 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                 c_brand_icon
                                                     .app_icon
                                                     .get()
-                                                    .data_uri(c_brand_icon.dark_mode.get())
+                                                    .data_uri(c_brand_icon.effective_icon_dark())
                                             })
-                                            .w(px(28.0))
-                                            .h(px(28.0))
+                                            .w(px(s(28.0)))
+                                            .h(px(s(28.0)))
                                             .object_fit(ResizeMode::Contain),
                                         ),
                                 )
@@ -1104,18 +1134,18 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .flex_col()
-                                        .gap(px(1.0))
+                                        .gap(px(s(1.0)))
                                         .child(
                                             text("Ecclesia Vanity")
                                                 .number_of_lines(1)
-                                                .text_size(px(13.5))
+                                                .text_size(px(fs(13.5)))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(colors::text()),
                                         )
                                         .child(
                                             text(move || c_badge.engine_badge())
                                                 .number_of_lines(1)
-                                                .text_size(px(10.5))
+                                                .text_size(px(fs(10.5)))
                                                 .text_color(colors::muted()),
                                         ),
                                 ),
@@ -1156,14 +1186,14 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                 )
                                 .child(
                                     text("Configuration")
-                                        .text_size(px(12.5))
+                                        .text_size(px(fs(12.5)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(colors::text()),
                                 )
                                 .child(
                                     text(move || format!("{}px", width.get()))
                                         .app_class("font-mono")
-                                        .text_size(px(10.5))
+                                        .text_size(px(fs(10.5)))
                                         .text_color(colors::faint())
                                         .tabular_nums(),
                                 ),
@@ -1202,8 +1232,8 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                     .justify_between()
                                                     .gap_2()
                                                     .px_3()
-                                                    .py(px(9.0))
-                                                    .rounded(px(radius::CONTROL))
+                                                    .py(px(s(9.0)))
+                                                    .rounded(px(s(radius::CONTROL)))
                                                     .border_curve(BorderCurve::Continuous)
                                                     .border_1()
                                                     .border_color(colors::line())
@@ -1216,16 +1246,16 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                             .child(
                                                                 icon()
                                                                     .name(IconName::Settings)
-                                                                    .size(14.0)
+                                                                    .size(s(14.0))
                                                                     .tint(Tint::from(
                                                                         colors::accent(),
                                                                     )),
                                                             )
                                                             .child(
                                                                 text(
-                                                                    "Layouts, Themes, Privacy & Hardware",
+                                                                    "Layouts, Themes, Scale, Privacy & Hardware",
                                                                 )
-                                                                .text_size(px(11.5))
+                                                                .text_size(px(fs(11.5)))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(colors::muted()),
                                                             ),
@@ -1233,7 +1263,7 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                     .child(
                                                         icon()
                                                             .name(IconName::ChevronRight)
-                                                            .size(14.0)
+                                                            .size(s(14.0))
                                                             .tint(Tint::from(colors::faint())),
                                                     ),
                                             ),
@@ -1309,7 +1339,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                         ))
                         .child(
                             text("EIP-1014 deterministic salt grinding: smart accounts keep this vanity address even after upgrading signers to post-quantum NIST ML-DSA / SLH-DSA.")
-                                .text_size(px(10.8))
+                                .text_size(px(fs(10.8)))
                                 .text_color(colors::faint()),
                         )
                 }
@@ -1357,10 +1387,10 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .min_h(px(36.0))
+                                    .min_h(px(cs(36.0)))
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .rounded(px(radius::CONTROL))
+                                    .rounded(px(s(radius::CONTROL)))
                                     .border_curve(BorderCurve::Continuous)
                                     .border_1()
                                     .border_color(colors::border())
@@ -1394,7 +1424,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                         })
                                                 })
                                                 .number_of_lines(1)
-                                                .text_size(px(12.5))
+                                                .text_size(px(fs(12.5)))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(colors::text()),
                                             )
@@ -1402,14 +1432,14 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                 text(move || hd_path.get())
                                                     .number_of_lines(1)
                                                     .app_class("font-mono")
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(fs(11.0)))
                                                     .text_color(colors::accent()),
                                             ),
                                     )
                                     .child(
                                         icon()
                                             .name(IconName::ChevronDown)
-                                            .size(15.0)
+                                            .size(s(15.0))
                                             .tint(Tint::from(colors::muted())),
                                     ),
                             )
@@ -1437,7 +1467,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                             .gap_2()
                                             .child(
                                                 text(title.to_owned())
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(fs(12.5)))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(colors::text()),
                                             )
@@ -1446,14 +1476,14 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                 move || {
                                                     text(path_str.to_owned())
                                                         .app_class("font-mono")
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(fs(11.0)))
                                                         .text_color(colors::accent())
                                                 },
                                             )),
                                     )
                                     .child(
                                         text(wallets.to_owned())
-                                            .text_size(px(11.0))
+                                            .text_size(px(fs(11.0)))
                                             .text_color(colors::muted()),
                                     )
                             })
@@ -1471,7 +1501,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                 None => "Custom BIP-32 / BIP-44 derivation path".to_owned(),
                             }
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(fs(11.0)))
                         .text_color(colors::faint()),
                     )
                     .child(when(
@@ -1528,7 +1558,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                 format!("Active passphrases: {}{suffix}", list.len())
                             }
                         })
-                        .text_size(px(11.5))
+                        .text_size(px(fs(11.5)))
                         .text_color(colors::faint()),
                     )
             },
@@ -1600,7 +1630,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                     format!("OR Pair #{num}")
                                 }
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(fs(10.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::accent())
                         },
@@ -1625,14 +1655,14 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                             })
                                             .disabled(move || running.get())
                                             .placeholder("0x000, 0xdead")
-                                            .h(px(34.0))
+                                            .h(px(cs(34.0)))
                                             .px(px(10.0))
                                             .border_1()
                                             .border_color(colors::border())
-                                            .rounded(px(radius::CONTROL))
+                                            .rounded(px(s(radius::CONTROL)))
                                             .border_curve(BorderCurve::Continuous)
                                             .bg(colors::surface())
-                                            .text_size(px(13.0))
+                                            .text_size(px(fs(13.0)))
                                             .text_color(colors::text()),
                                     ),
                             )
@@ -1651,14 +1681,14 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                             })
                                             .disabled(move || running.get())
                                             .placeholder("cafe, beef")
-                                            .h(px(34.0))
+                                            .h(px(cs(34.0)))
                                             .px(px(10.0))
                                             .border_1()
                                             .border_color(colors::border())
-                                            .rounded(px(radius::CONTROL))
+                                            .rounded(px(s(radius::CONTROL)))
                                             .border_curve(BorderCurve::Continuous)
                                             .bg(colors::surface())
-                                            .text_size(px(13.0))
+                                            .text_size(px(fs(13.0)))
                                             .text_color(colors::text()),
                                     ),
                             )
@@ -1683,7 +1713,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
             text(
                 "Within a row: any prefix matches any suffix. Extra rows match independently (OR).",
             )
-            .text_size(px(10.8))
+            .text_size(px(fs(10.8)))
             .text_color(colors::faint()),
         )
         .child(field_label("Contains (comma-separated hex)"))
@@ -1693,7 +1723,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     text("Match all contains substrings (strict)")
                         .flex_1()
-                        .text_size(px(12.5))
+                        .text_size(px(fs(12.5)))
                         .text_color(colors::text()),
                 )
                 .child(
@@ -1714,12 +1744,12 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                         .gap(px(1.0))
                         .child(
                             text("Case-sensitive EIP-55 prefix / suffix / contains")
-                                .text_size(px(12.0))
+                                .text_size(px(fs(12.0)))
                                 .text_color(colors::text()),
                         )
                         .child(
                             text("Matches exact mixed-case EIP-55 checksum letters (2^alpha harder)")
-                                .text_size(px(10.5))
+                                .text_size(px(fs(10.5)))
                                 .text_color(colors::faint()),
                         ),
                 )
@@ -1777,7 +1807,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 )
                 .child(
                     text(move || regex_engine.get().detail())
-                        .text_size(px(10.8))
+                        .text_size(px(fs(10.8)))
                         .text_color(colors::faint()),
                 )
                 .child(view().flex_col().gap_2().child(each(
@@ -1801,14 +1831,14 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                         })
                                         .disabled(move || running.get())
                                         .placeholder("^0x00.*cafe$ or ^0x([0-9a-f]{4}).*\\1$")
-                                        .h(px(34.0))
+                                        .h(px(cs(34.0)))
                                         .px(px(10.0))
                                         .border_1()
                                         .border_color(colors::border())
-                                        .rounded(px(radius::CONTROL))
+                                        .rounded(px(s(radius::CONTROL)))
                                         .border_curve(BorderCurve::Continuous)
                                         .bg(colors::surface())
-                                        .text_size(px(13.0))
+                                        .text_size(px(fs(13.0)))
                                         .text_color(colors::text()),
                                 ),
                             )
@@ -1833,7 +1863,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                         .child(
                             text("Case-sensitive EIP-55 checksum regex")
                                 .flex_1()
-                                .text_size(px(12.0))
+                                .text_size(px(fs(12.0)))
                                 .text_color(colors::text()),
                         )
                         .child(
@@ -1851,7 +1881,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                             .child(
                                 text("Match ALL regex patterns (AND)")
                                     .flex_1()
-                                    .text_size(px(12.0))
+                                    .text_size(px(fs(12.0)))
                                     .text_color(colors::text()),
                             )
                             .child(
@@ -1917,7 +1947,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                             "Dry-Run: pure throughput benchmark without retaining or saving matches."
                         }
                     })
-                    .text_size(px(10.6))
+                    .text_size(px(fs(10.6)))
                     .text_color(colors::faint()),
                 ),
         )
@@ -1985,7 +2015,7 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                         None => "Start a search to capture your last run".to_owned(),
                     })
                     .app_class("font-mono")
-                    .text_size(px(11.0))
+                    .text_size(px(fs(11.0)))
                     .text_color(move || {
                         if last_run.get().is_some() {
                             colors::text()
@@ -2007,14 +2037,14 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                             .on_change(move |v: &str| name_sig.set(v.to_owned()))
                             .placeholder("Name for last run (e.g. 0xdead 24w)")
                             .label("Preset name for last run")
-                            .h(px(34.0))
+                            .h(px(cs(34.0)))
                             .px(px(10.0))
                             .border_1()
                             .border_color(colors::border())
-                            .rounded(px(radius::CONTROL))
+                            .rounded(px(s(radius::CONTROL)))
                             .border_curve(BorderCurve::Continuous)
                             .bg(colors::surface())
-                            .text_size(px(12.5))
+                            .text_size(px(fs(12.5)))
                             .text_color(colors::text()),
                     ),
                 )
@@ -2043,12 +2073,12 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                         ))
                         .child(
                             text("Include passphrases when saving")
-                                .text_size(px(11.5))
+                                .text_size(px(fs(11.5)))
                                 .text_color(colors::text()),
                         )
                         .child(
                             text("Off by default for local disk privacy")
-                                .text_size(px(10.5))
+                                .text_size(px(fs(10.5)))
                                 .text_color(colors::faint()),
                         ),
                 )
@@ -2100,7 +2130,7 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                         .child(
                                             text(move || preset_sig.get().name)
                                                 .number_of_lines(1)
-                                                .text_size(px(12.0))
+                                                .text_size(px(fs(12.0)))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(colors::text()),
                                         )
@@ -2108,7 +2138,7 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                             text(move || preset_sig.get().config.summary())
                                                 .number_of_lines(1)
                                                 .app_class("font-mono")
-                                                .text_size(px(10.5))
+                                                .text_size(px(fs(10.5)))
                                                 .text_color(colors::muted()),
                                         ),
                                 )
@@ -2129,7 +2159,7 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                                 .on_press(move || c_l.load_saved_run(id))
                                                 .child(
                                                     view()
-                                                        .h(px(26.0))
+                                                        .h(px(cs(26.0)))
                                                         .px(px(8.0))
                                                         .rounded(px(7.0))
                                                         .border_curve(BorderCurve::Continuous)
@@ -2143,12 +2173,12 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                                         .child(
                                                             icon()
                                                                 .name(IconName::Play)
-                                                                .size(11.0)
+                                                                .size(s(11.0))
                                                                 .tint(Tint::from(colors::accent())),
                                                         )
                                                         .child(
                                                             text("Load")
-                                                                .text_size(px(11.0))
+                                                                .text_size(px(fs(11.0)))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(colors::text()),
                                                         ),
@@ -2234,7 +2264,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                             view()
                                 .px(px(10.0))
                                 .py(px(8.0))
-                                .rounded(px(radius::CONTROL))
+                                .rounded(px(s(radius::CONTROL)))
                                 .border_curve(BorderCurve::Continuous)
                                 .border_1()
                                 .border_color(move || {
@@ -2258,7 +2288,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                                         target.set(GpuTargetChoice::Single(idx));
                                     }
                                 })
-                                .child(text(summary).text_size(px(11.5)).text_color(colors::text()))
+                                .child(text(summary).text_size(px(fs(11.5))).text_color(colors::text()))
                         },
                     ))
                     .child(field_label("GPU Thermal Duty Limit (Laptop Cooling)"))
@@ -2289,7 +2319,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                     )
                     .child(
                         text("Inserts responsive cool-down pauses between OpenCL batches while keeping Force-Stop instant.")
-                            .text_size(px(10.6))
+                            .text_size(px(fs(10.6)))
                             .text_color(colors::faint()),
                     )
                     .child(field_label("GPU Batch Override (blank = auto)"))
@@ -2357,13 +2387,13 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .gap(px(2.0))
                         .child(
                             text("Prevent Screenshots & Capture")
-                                .text_size(px(12.5))
+                                .text_size(px(fs(12.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text()),
                         )
                         .child(
                             text(privacy_shield::platform_support_note())
-                                .text_size(px(11.0))
+                                .text_size(px(fs(11.0)))
                                 .text_color(colors::muted()),
                         ),
                 )
@@ -2386,7 +2416,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .gap(px(2.0))
                         .child(
                             text(move || format!("Auto-Clear Clipboard ({}s)", clip_secs.get()))
-                                .text_size(px(12.5))
+                                .text_size(px(fs(12.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text()),
                         )
@@ -2397,7 +2427,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     "Clears copied seeds and private keys automatically".to_owned()
                                 }
                             })
-                            .text_size(px(11.0))
+                            .text_size(px(fs(11.0)))
                             .text_color(colors::muted()),
                         ),
                 )
@@ -2423,7 +2453,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                             .on_press(move || c_p.set_clipboard_clear_secs(secs))
                             .child(
                                 view()
-                                    .h(px(26.0))
+                                    .h(px(cs(26.0)))
                                     .px(px(7.0))
                                     .rounded(px(6.0))
                                     .border_curve(BorderCurve::Continuous)
@@ -2447,7 +2477,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     .child(
                                         text(format!("{secs}s"))
                                             .app_class("font-mono")
-                                            .text_size(px(11.0))
+                                            .text_size(px(fs(11.0)))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || {
                                                 if clip_secs.get() == secs {
@@ -2485,14 +2515,14 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                             })
                                             .placeholder("30")
                                             .w(px(68.0))
-                                            .h(px(28.0))
+                                            .h(px(cs(28.0)))
                                             .px(px(8.0))
                                             .border_1()
                                             .border_color(colors::border())
                                             .rounded(px(6.0))
                                             .border_curve(BorderCurve::Continuous)
                                             .bg(colors::surface())
-                                            .text_size(px(12.0))
+                                            .text_size(px(fs(12.0)))
                                             .text_color(colors::text()),
                                     ),
                             )
@@ -2517,7 +2547,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     clip_secs.get()
                                 )
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(fs(10.5)))
                             .text_color(colors::danger())
                         },
                     ))
@@ -2533,13 +2563,13 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .gap(px(2.0))
                         .child(
                             text("Auto-Mask on Window Unfocus")
-                                .text_size(px(12.5))
+                                .text_size(px(fs(12.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text()),
                         )
                         .child(
                             text("Hides globally and individually revealed secrets on blur")
-                                .text_size(px(11.0))
+                                .text_size(px(fs(11.0)))
                                 .text_color(colors::muted()),
                         ),
                 )
@@ -2565,13 +2595,13 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .gap(px(2.0))
                         .child(
                             text("Sectioned Secret Copy (Global Default)")
-                                .text_size(px(12.5))
+                                .text_size(px(fs(12.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text()),
                         )
                         .child(
                             text("Split seeds/keys into P1..PN so you can copy parts out of order (override per item)")
-                                .text_size(px(11.0))
+                                .text_size(px(fs(11.0)))
                                 .text_color(colors::muted()),
                         ),
                 )
@@ -2632,13 +2662,13 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                 .gap(px(1.0))
                                 .child(
                                     text("Encrypted Vault at Rest (Argon2id + AES-256-GCM)")
-                                        .text_size(px(12.5))
+                                        .text_size(px(fs(12.5)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors::text()),
                                 )
                                 .child(
                                     text("Post-quantum-aligned 256-bit AEAD encryption for SQLite secrets + WAL scrub")
-                                        .text_size(px(10.8))
+                                        .text_size(px(fs(10.8)))
                                         .text_color(colors::muted()),
                                 ),
                         )
@@ -2678,14 +2708,14 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     .auto_correct(false)
                                     .placeholder("New vault master password (>= 8 chars)")
                                     .label("New vault master password")
-                                    .h(px(34.0))
+                                    .h(px(cs(34.0)))
                                     .px(px(10.0))
                                     .border_1()
                                     .border_color(colors::border())
-                                    .rounded(px(radius::CONTROL))
+                                    .rounded(px(s(radius::CONTROL)))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(colors::surface())
-                                    .text_size(px(12.5))
+                                    .text_size(px(fs(12.5)))
                                     .text_color(colors::text()),
                             )
                             .child(
@@ -2696,14 +2726,14 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     .auto_correct(false)
                                     .placeholder("Confirm vault master password")
                                     .label("Confirm vault master password")
-                                    .h(px(34.0))
+                                    .h(px(cs(34.0)))
                                     .px(px(10.0))
                                     .border_1()
                                     .border_color(colors::border())
-                                    .rounded(px(radius::CONTROL))
+                                    .rounded(px(s(radius::CONTROL)))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(colors::surface())
-                                    .text_size(px(12.5))
+                                    .text_size(px(fs(12.5)))
                                     .text_color(colors::text()),
                             )
                             .child(
@@ -2733,14 +2763,14 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                         .auto_correct(false)
                                         .placeholder("Enter vault master password")
                                         .label("Unlock vault password")
-                                        .h(px(34.0))
+                                        .h(px(cs(34.0)))
                                         .px(px(10.0))
                                         .border_1()
                                         .border_color(colors::border())
-                                        .rounded(px(radius::CONTROL))
+                                        .rounded(px(s(radius::CONTROL)))
                                         .border_curve(BorderCurve::Continuous)
                                         .bg(colors::surface())
-                                        .text_size(px(12.5))
+                                        .text_size(px(fs(12.5)))
                                         .text_color(colors::text()),
                                 ),
                             )
@@ -2796,19 +2826,19 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .auto_correct(false)
                         .placeholder("Optional dice rolls, hex, or hardware noise...")
                         .label("Extra user entropy")
-                        .h(px(34.0))
+                        .h(px(cs(34.0)))
                         .px(px(10.0))
                         .border_1()
                         .border_color(colors::border())
-                        .rounded(px(radius::CONTROL))
+                        .rounded(px(s(radius::CONTROL)))
                         .border_curve(BorderCurve::Continuous)
                         .bg(colors::surface())
-                        .text_size(px(12.5))
+                        .text_size(px(fs(12.5)))
                         .text_color(colors::text()),
                 )
                 .child(
                     text("Mixed with OS CSPRNG via HKDF-SHA512 (never weakens OS RNG, never saved to disk, wiped on Lock).")
-                        .text_size(px(10.6))
+                        .text_size(px(fs(10.6)))
                         .text_color(colors::faint()),
                 ),
         )
@@ -2823,12 +2853,12 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                 .child(field_label("Active OS & Forensic Hardening"))
                 .child(
                     text(os_hardening::clipboard_hardening_note())
-                        .text_size(px(10.8))
+                        .text_size(px(fs(10.8)))
                         .text_color(colors::muted()),
                 )
                 .child(
                     text(os_hardening::memory_hardening_note())
-                        .text_size(px(10.8))
+                        .text_size(px(fs(10.8)))
                         .text_color(colors::muted()),
                 ),
         )
@@ -2849,7 +2879,7 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
         .gap(px(5.0))
         .px(px(6.0))
         .py(px(7.0))
-        .rounded(px(radius::CONTROL))
+        .rounded(px(s(radius::CONTROL)))
         .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || {
@@ -2904,7 +2934,7 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
         .child(
             text(theme.label())
                 .number_of_lines(1)
-                .text_size(px(11.0))
+                .text_size(px(fs(11.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if active_theme_sig.get() == theme {
@@ -3019,7 +3049,7 @@ fn anim_color_slot_row(
                         }))
                         .child(
                             text(title)
-                                .text_size(px(11.5))
+                                .text_size(px(fs(11.5)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors::text()),
                         ),
@@ -3030,7 +3060,7 @@ fn anim_color_slot_row(
                         .on_change(move |v: &str| c_text.set_anim_color_text(slot, v.to_owned()))
                         .placeholder("#RRGGBB")
                         .w(px(78.0))
-                        .h(px(24.0))
+                        .h(px(cs(24.0)))
                         .px(px(6.0))
                         .border_1()
                         .border_color(colors::border())
@@ -3038,7 +3068,7 @@ fn anim_color_slot_row(
                         .border_curve(BorderCurve::Continuous)
                         .bg(colors::inset())
                         .app_class("font-mono")
-                        .text_size(px(11.0))
+                        .text_size(px(fs(11.0)))
                         .text_color(colors::text()),
                 ),
         )
@@ -3240,7 +3270,7 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
         .flex_col()
         .gap(px(5.0))
         .p(px(8.0))
-        .rounded(px(radius::CONTROL))
+        .rounded(px(s(radius::CONTROL)))
         .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || {
@@ -3297,7 +3327,7 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
                 .child(
                     text(style.label())
                         .number_of_lines(1)
-                        .text_size(px(11.5))
+                        .text_size(px(fs(11.5)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || {
                             if active_sig.get() == style {
@@ -3311,12 +3341,12 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
         .child(
             text(cap_badge)
                 .app_class("font-mono")
-                .text_size(px(10.0))
+                .text_size(px(fs(10.0)))
                 .text_color(colors::accent()),
         )
         .child(
             text(style.summary())
-                .text_size(px(10.5))
+                .text_size(px(fs(10.5)))
                 .text_color(colors::faint()),
         )
 }
@@ -3368,7 +3398,7 @@ fn header_layout_card(ctrl: AppController) -> impl IntoElement {
                             text(move || {
                                 format!("Sidebar Width ({}px)", width_sig.get())
                             })
-                            .text_size(px(12.0))
+                            .text_size(px(fs(12.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors::text()),
                         )
@@ -3376,7 +3406,7 @@ fn header_layout_card(ctrl: AppController) -> impl IntoElement {
                             text(
                                 "Drag the vertical border between sidebar and results to resize smoothly",
                             )
-                            .text_size(px(11.0))
+                            .text_size(px(fs(11.0)))
                             .text_color(colors::muted()),
                         ),
                 )
@@ -3391,10 +3421,366 @@ fn header_layout_card(ctrl: AppController) -> impl IntoElement {
         )
 }
 
+fn display_scale_card(ctrl: AppController) -> impl IntoElement {
+    let ui_pct = ctrl.ui_scale_percent;
+    let ui_text = ctrl.ui_scale_text;
+    let font_pct = ctrl.font_scale_percent;
+    let font_text = ctrl.font_scale_text;
+
+    let c_ui_dec = ctrl.clone();
+    let c_ui_inc = ctrl.clone();
+    let c_ui_sub = ctrl.clone();
+    let c_ui_apply = ctrl.clone();
+    let c_ui_preset = ctrl.clone();
+
+    let c_font_dec = ctrl.clone();
+    let c_font_inc = ctrl.clone();
+    let c_font_sub = ctrl.clone();
+    let c_font_apply = ctrl.clone();
+    let c_font_preset = ctrl.clone();
+
+    let c_reset_all = ctrl;
+
+    let mut ui_presets = view().flex_row().flex_wrap().items_center().gap(px(s(4.0)));
+    for pct in [80u16, 90, 100, 110, 125, 150] {
+        let c_p = c_ui_preset.clone();
+        ui_presets = ui_presets.child(
+            press()
+                .label(Some(SharedString::from(format!("Set UI scale {pct}%"))))
+                .on_press(move || c_p.set_ui_scale_percent(pct))
+                .child(
+                    view()
+                        .h(px(cs(26.0)))
+                        .px(px(s(8.0)))
+                        .rounded(px(s(6.0)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(move || {
+                            if ui_pct.get() == pct {
+                                colors::accent()
+                            } else {
+                                colors::border()
+                            }
+                        })
+                        .bg(move || {
+                            if ui_pct.get() == pct {
+                                colors::raised()
+                            } else {
+                                colors::surface()
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(format!("{pct}%"))
+                                .app_class("font-mono")
+                                .text_size(px(fs(11.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if ui_pct.get() == pct {
+                                        colors::accent()
+                                    } else {
+                                        colors::muted()
+                                    }
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    let mut font_presets = view().flex_row().flex_wrap().items_center().gap(px(s(4.0)));
+    for pct in [85u16, 100, 115, 125, 150] {
+        let c_p = c_font_preset.clone();
+        font_presets = font_presets.child(
+            press()
+                .label(Some(SharedString::from(format!("Set font scale {pct}%"))))
+                .on_press(move || c_p.set_font_scale_percent(pct))
+                .child(
+                    view()
+                        .h(px(cs(26.0)))
+                        .px(px(s(8.0)))
+                        .rounded(px(s(6.0)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(move || {
+                            if font_pct.get() == pct {
+                                colors::accent()
+                            } else {
+                                colors::border()
+                            }
+                        })
+                        .bg(move || {
+                            if font_pct.get() == pct {
+                                colors::raised()
+                            } else {
+                                colors::surface()
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(format!("{pct}%"))
+                                .app_class("font-mono")
+                                .text_size(px(fs(11.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if font_pct.get() == pct {
+                                        colors::accent()
+                                    } else {
+                                        colors::muted()
+                                    }
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    Card::new()
+        .icon(IconName::Settings)
+        .icon_tint(colors::accent())
+        .title("Display & Font Scale")
+        .subtitle(
+            "Scale the overall app UI (including fonts) or tune overall font size independently",
+        )
+        .right(
+            Badge::new(move || {
+                let u = ui_pct.get();
+                let f = font_pct.get();
+                format!("UI {u}% | Text {}%", effective_text_percent(u, f))
+            })
+            .tone(Tone::Accent),
+        )
+        .child(
+            // Overall App UI Scale (%)
+            view()
+                .flex_col()
+                .gap(px(s(6.0)))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(s(1.0)))
+                        .child(
+                            text(move || format!("Overall App UI Scale ({}%)", ui_pct.get()))
+                                .text_size(px(fs(12.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text(
+                                "Scales controls, layout chrome, spacing, icons, and fonts proportionally (70%-200%)",
+                            )
+                            .text_size(px(fs(11.0)))
+                            .text_color(colors::muted()),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(s(6.0)))
+                        .child(compact_icon_button(
+                            IconName::Minus,
+                            colors::text(),
+                            false,
+                            move || ui_pct.get() <= MIN_UI_SCALE_PERCENT,
+                            "Decrease UI scale",
+                            move || c_ui_dec.step_ui_scale(-(UI_SCALE_STEP_PERCENT as i16)),
+                        ))
+                        .child(
+                            input()
+                                .value(move || ui_text.get())
+                                .on_change(move |v: &str| ui_text.set(v.to_owned()))
+                                .on_submit(move |v: &str| c_ui_sub.apply_ui_scale_raw(v))
+                                .placeholder("100")
+                                .label("Overall UI scale percent")
+                                .w(px(s(76.0)))
+                                .h(px(cs(30.0)))
+                                .px(px(s(8.0)))
+                                .border_1()
+                                .border_color(colors::border())
+                                .rounded(px(s(radius::CONTROL)))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(colors::surface())
+                                .app_class("font-mono")
+                                .text_size(px(fs(12.5)))
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text("%")
+                                .app_class("font-mono")
+                                .text_size(px(fs(12.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            Button::new("Apply UI", move || c_ui_apply.apply_ui_scale_text())
+                                .compact()
+                                .variant(ButtonVariant::Secondary),
+                        )
+                        .child(compact_icon_button(
+                            IconName::Plus,
+                            colors::text(),
+                            false,
+                            move || ui_pct.get() >= MAX_UI_SCALE_PERCENT,
+                            "Increase UI scale",
+                            move || c_ui_inc.step_ui_scale(UI_SCALE_STEP_PERCENT as i16),
+                        )),
+                )
+                .child(ui_presets)
+                .child(when(
+                    move || {
+                        let raw = ui_text.get();
+                        match parse_scale_percent_input(&raw) {
+                            Some(n) => !(MIN_UI_SCALE_PERCENT..=MAX_UI_SCALE_PERCENT).contains(&n),
+                            None => true,
+                        }
+                    },
+                    move || {
+                        text(format!(
+                            "Enter {MIN_UI_SCALE_PERCENT}-{MAX_UI_SCALE_PERCENT}% and press Enter or Apply UI"
+                        ))
+                        .text_size(px(fs(10.5)))
+                        .text_color(colors::warn())
+                    },
+                )),
+        )
+        .child(
+            // Overall App Font Scale (%)
+            view()
+                .pt(px(s(8.0)))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap(px(s(6.0)))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(s(1.0)))
+                        .child(
+                            text(move || format!("Overall App Font Scale ({}%)", font_pct.get()))
+                                .text_size(px(fs(12.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text(
+                                "Adjusts all text sizes independently on top of the overall UI scale (70%-200%)",
+                            )
+                            .text_size(px(fs(11.0)))
+                            .text_color(colors::muted()),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(s(6.0)))
+                        .child(compact_icon_button(
+                            IconName::Minus,
+                            colors::text(),
+                            false,
+                            move || font_pct.get() <= MIN_FONT_SCALE_PERCENT,
+                            "Decrease font scale",
+                            move || c_font_dec.step_font_scale(-(FONT_SCALE_STEP_PERCENT as i16)),
+                        ))
+                        .child(
+                            input()
+                                .value(move || font_text.get())
+                                .on_change(move |v: &str| font_text.set(v.to_owned()))
+                                .on_submit(move |v: &str| c_font_sub.apply_font_scale_raw(v))
+                                .placeholder("100")
+                                .label("Overall font scale percent")
+                                .w(px(s(76.0)))
+                                .h(px(cs(30.0)))
+                                .px(px(s(8.0)))
+                                .border_1()
+                                .border_color(colors::border())
+                                .rounded(px(s(radius::CONTROL)))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(colors::surface())
+                                .app_class("font-mono")
+                                .text_size(px(fs(12.5)))
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text("%")
+                                .app_class("font-mono")
+                                .text_size(px(fs(12.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            Button::new("Apply Font", move || c_font_apply.apply_font_scale_text())
+                                .compact()
+                                .variant(ButtonVariant::Secondary),
+                        )
+                        .child(compact_icon_button(
+                            IconName::Plus,
+                            colors::text(),
+                            false,
+                            move || font_pct.get() >= MAX_FONT_SCALE_PERCENT,
+                            "Increase font scale",
+                            move || c_font_inc.step_font_scale(FONT_SCALE_STEP_PERCENT as i16),
+                        )),
+                )
+                .child(font_presets)
+                .child(when(
+                    move || {
+                        let raw = font_text.get();
+                        match parse_scale_percent_input(&raw) {
+                            Some(n) => {
+                                !(MIN_FONT_SCALE_PERCENT..=MAX_FONT_SCALE_PERCENT).contains(&n)
+                            }
+                            None => true,
+                        }
+                    },
+                    move || {
+                        text(format!(
+                            "Enter {MIN_FONT_SCALE_PERCENT}-{MAX_FONT_SCALE_PERCENT}% and press Enter or Apply Font"
+                        ))
+                        .text_size(px(fs(10.5)))
+                        .text_color(colors::warn())
+                    },
+                )),
+        )
+        .child(
+            Row::new(false)
+                .child(
+                    text(move || {
+                        let u = ui_pct.get();
+                        let f = font_pct.get();
+                        format!(
+                            "Effective text size: {}% ({u}% UI x {f}% Font)",
+                            effective_text_percent(u, f)
+                        )
+                    })
+                    .flex_1()
+                    .text_size(px(fs(11.0)))
+                    .text_color(colors::faint()),
+                )
+                .child(
+                    Button::new("Reset Scales (100%)", move || {
+                        c_reset_all.reset_display_scales();
+                    })
+                    .compact()
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(move || {
+                        ui_pct.get() == DEFAULT_UI_SCALE_PERCENT
+                            && font_pct.get() == DEFAULT_FONT_SCALE_PERCENT
+                    }),
+                ),
+        )
+}
+
 fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
-    let dark_sig = ctrl.dark_mode;
     let theme_sig = ctrl.theme;
     let icon_sig = ctrl.app_icon;
+    let icon_follow_sig = ctrl.app_icon_follow_theme;
+    let icon_dark_sig = ctrl.app_icon_dark_variant;
+    let c_icon_follow = ctrl.clone();
+    let c_icon_variant = ctrl.clone();
 
     let mut dark_theme_row = view().flex_row().gap_2();
     for theme in AppTheme::ALL_DARK {
@@ -3411,15 +3797,16 @@ fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
 
     for (idx, style) in AppIconStyle::ALL.into_iter().enumerate() {
         let c_pick = ctrl.clone();
+        let c_img = ctrl.clone();
         let tile = view()
             .flex_1()
             .min_w(px(0.0))
             .flex_col()
             .items_center()
-            .gap(px(5.0))
-            .px(px(4.0))
-            .py(px(7.0))
-            .rounded(px(radius::CONTROL))
+            .gap(px(s(5.0)))
+            .px(px(s(4.0)))
+            .py(px(s(7.0)))
+            .rounded(px(s(radius::CONTROL)))
             .border_curve(BorderCurve::Continuous)
             .border_1()
             .border_color(move || {
@@ -3440,15 +3827,15 @@ fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
             .label(style.label())
             .on_press(move || c_pick.set_app_icon(style))
             .child(
-                image(move || style.data_uri(dark_sig.get()))
-                    .w(px(42.0))
-                    .h(px(42.0))
-                    .rounded(px(9.0))
+                image(move || style.data_uri(c_img.effective_icon_dark()))
+                    .w(px(s(42.0)))
+                    .h(px(s(42.0)))
+                    .rounded(px(s(9.0)))
                     .object_fit(ResizeMode::Contain),
             )
             .child(
                 text(style.short_label())
-                    .text_size(px(10.5))
+                    .text_size(px(fs(10.5)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if icon_sig.get() == style {
@@ -3478,13 +3865,65 @@ fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
         .child(light_theme_row)
         .child(
             view()
-                .pt(px(6.0))
+                .pt(px(s(6.0)))
                 .border_t_1()
                 .border_t_color(colors::line())
                 .flex_col()
                 .gap_2()
                 .child(field_label(
                     "App Icon Style (updates Start Menu & Pinned Taskbar)",
+                ))
+                .child(
+                    Row::new(true)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(s(2.0)))
+                                .child(
+                                    text("Switch app icon with Light / Dark mode")
+                                        .text_size(px(fs(12.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    text(move || {
+                                        if icon_follow_sig.get() {
+                                            "App icon automatically switches between Dark and Light artwork with your theme"
+                                        } else {
+                                            "Off: app icon stays fixed when switching themes (pick Dark or Light artwork below)"
+                                        }
+                                    })
+                                    .text_size(px(fs(11.0)))
+                                    .text_color(colors::muted()),
+                                ),
+                        )
+                        .child(
+                            toggle()
+                                .value(move || icon_follow_sig.get())
+                                .label(Some(SharedString::from(
+                                    "Switch app icon with Light / Dark mode",
+                                )))
+                                .on_change(move |&enabled: &bool| {
+                                    c_icon_follow.set_app_icon_follow_theme(enabled);
+                                }),
+                        ),
+                )
+                .child(when(
+                    move || !icon_follow_sig.get(),
+                    move || {
+                        let c_var = c_icon_variant.clone();
+                        segmented()
+                            .options(vec![
+                                Segment::new("Dark Icon"),
+                                Segment::new("Light Icon"),
+                            ])
+                            .selected(move || u32::from(!icon_dark_sig.get()))
+                            .on_change(move |&idx: &u32| {
+                                c_var.set_app_icon_dark_variant(idx == 0);
+                            })
+                    },
                 ))
                 .child(view().flex_col().gap_2().child(row_top).child(row_bot)),
         )
@@ -3513,7 +3952,7 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
             .gap(px(5.0))
             .px(px(6.0))
             .py(px(7.0))
-            .rounded(px(radius::CONTROL))
+            .rounded(px(s(radius::CONTROL)))
             .border_curve(BorderCurve::Continuous)
             .border_1()
             .border_color(move || {
@@ -3553,7 +3992,7 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
             )
             .child(
                 text(style.label())
-                    .text_size(px(11.5))
+                    .text_size(px(fs(11.5)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if anim_sig.get() == style {
@@ -3605,7 +4044,7 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     text("Auto-cycle animation each run")
                         .flex_1()
-                        .text_size(px(12.0))
+                        .text_size(px(fs(12.0)))
                         .text_color(colors::text()),
                 )
                 .child(
@@ -3699,8 +4138,8 @@ fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
         .child(
             // Dedicated Settings Sheet Panel
             view()
-                .w(px(508.0))
-                .max_w(percentage(0.92))
+                .w(px(s(508.0)))
+                .max_w(percentage(0.95))
                 .h_full()
                 .flex_col()
                 .border_l_1()
@@ -3720,41 +4159,59 @@ fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
                         .bg(colors::surface())
                         .child(
                             view()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
-                                .gap(px(10.0))
+                                .gap(px(s(10.0)))
                                 .child(
                                     IconTile::new(IconName::Settings)
                                         .size(30.0)
-                                        .tint(colors::accent()),
+                                        .tint(colors::accent())
+                                        .flex_shrink_0(),
                                 )
                                 .child(
                                     view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .flex_col()
-                                        .gap(px(1.0))
+                                        .gap(px(s(1.0)))
                                         .child(
-                                            text("Settings")
-                                                .text_size(px(15.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(colors::text()),
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    text("Settings")
+                                                        .text_size(px(fs(15.0)))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(colors::text()),
+                                                )
+                                                .child(
+                                                    Badge::new(ecclesia_vanity_core::FULL_VERSION)
+                                                        .tone(Tone::Info),
+                                                ),
                                         )
                                         .child(
                                             text(
-                                                "Header layouts, themes, animations, privacy & compute hardware",
+                                                "Layouts, themes, UI & font scale, animations, privacy & hardware",
                                             )
-                                            .text_size(px(11.5))
+                                            .text_size(px(fs(11.5)))
                                             .text_color(colors::muted()),
                                         ),
                                 ),
                         )
-                        .child(compact_icon_button(
-                            IconName::X,
-                            colors::text(),
-                            false,
-                            false,
-                            "Close settings",
-                            move || c_close.close_settings(),
-                        )),
+                        .child(
+                            view().flex_shrink_0().child(compact_icon_button(
+                                IconName::X,
+                                colors::text(),
+                                false,
+                                false,
+                                "Close settings",
+                                move || c_close.close_settings(),
+                            )),
+                        ),
                 )
                 .child(
                     // 4-category segmented bar
@@ -3800,7 +4257,8 @@ fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
                                 .gap_3()
                                 .p_4()
                                 .child(header_layout_card(c_layout.clone()))
-                                .child(theme_and_icon_card(c_layout.clone())),
+                                .child(theme_and_icon_card(c_layout.clone()))
+                                .child(display_scale_card(c_layout.clone())),
                             SettingsTab::Animations => view()
                                 .flex_col()
                                 .gap_3()
@@ -3849,7 +4307,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                         view()
                             .w(px(326.0))
                             .h(px(108.0))
-                            .rounded(px(radius::INSET))
+                            .rounded(px(s(radius::INSET)))
                             .border_curve(BorderCurve::Continuous)
                             .border_1()
                             .border_color(colors::border())
@@ -3881,7 +4339,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                     )
                                     .child(
                                         text(move || anim_style.get().label())
-                                            .text_size(px(13.0))
+                                            .text_size(px(fs(13.0)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(colors::text()),
                                     ),
@@ -3900,7 +4358,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                         lim
                                     )
                                 })
-                                .text_size(px(12.0))
+                                .text_size(px(fs(12.0)))
                                 .text_color(colors::muted())
                                 .tabular_nums(),
                             )
@@ -3922,7 +4380,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                             )
                                             .child(
                                                 text("Before")
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(fs(10.5)))
                                                     .text_color(colors::faint()),
                                             ),
                                     )
@@ -3938,7 +4396,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                             )
                                             .child(
                                                 text("Current")
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(fs(10.5)))
                                                     .text_color(colors::faint()),
                                             ),
                                     )
@@ -3956,7 +4414,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                             )
                                             .child(
                                                 text("After")
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(fs(10.5)))
                                                     .text_color(colors::faint()),
                                             ),
                                     ),
@@ -4006,7 +4464,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let c_inspector = ctrl.clone();
 
     let left_toolbar = if show_tabs {
-        view().w(px(372.0)).child(
+        view().w(px(cs(372.0))).child(
             segmented()
                 .options(move || {
                     vec![
@@ -4040,7 +4498,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                 ResultsTab::Vault => "SQLite Vault",
                 ResultsTab::Inspector => "Offline Inspector",
             })
-            .text_size(px(13.0))
+            .text_size(px(fs(13.0)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(colors::text()),
         )
@@ -4182,7 +4640,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                         .gap_2()
                         .child(
                             text(move || status.get())
-                                .text_size(px(12.0))
+                                .text_size(px(fs(12.0)))
                                 .text_color(colors::muted()),
                         )
                         .child(when(
@@ -4203,7 +4661,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                     move || error.get().is_some(),
                     move || {
                         text(move || error.get().unwrap_or_default())
-                            .text_size(px(12.0))
+                            .text_size(px(fs(12.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::danger())
                     },
@@ -4238,14 +4696,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                         .placeholder(
                                             "Filter vault by address, passphrase, or HD path...",
                                         )
-                                        .h(px(34.0))
+                                        .h(px(cs(34.0)))
                                         .px(px(12.0))
                                         .border_1()
                                         .border_color(colors::border())
-                                        .rounded(px(radius::CONTROL))
+                                        .rounded(px(s(radius::CONTROL)))
                                         .border_curve(BorderCurve::Continuous)
                                         .bg(colors::surface())
-                                        .text_size(px(12.5))
+                                        .text_size(px(fs(12.5)))
                                         .text_color(colors::text()),
                                 )
                             },
@@ -4266,14 +4724,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                         .auto_correct(false)
                                         .placeholder("Export password (>= 8 chars)...")
                                         .label("Export encryption password")
-                                        .h(px(34.0))
+                                        .h(px(cs(34.0)))
                                         .px(px(10.0))
                                         .border_1()
                                         .border_color(colors::border())
-                                        .rounded(px(radius::CONTROL))
+                                        .rounded(px(s(radius::CONTROL)))
                                         .border_curve(BorderCurve::Continuous)
                                         .bg(colors::surface())
-                                        .text_size(px(12.5))
+                                        .text_size(px(fs(12.5)))
                                         .text_color(colors::text()),
                                 ),
                         )
@@ -4331,7 +4789,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                     .flex_col()
                                                     .gap_2()
                                                     .p(px(10.0))
-                                                    .rounded(px(radius::CARD))
+                                                    .rounded(px(s(radius::CARD)))
                                                     .border_curve(BorderCurve::Continuous)
                                                     .border_1()
                                                     .border_color(colors::line())
@@ -4407,7 +4865,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                                                 ),
                                                                             }
                                                                         })
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(px(fs(11.5)))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -4418,7 +4876,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                                         text(format!(
                                                                             "{engine_sum}  |  {started_at}"
                                                                         ))
-                                                                        .text_size(px(11.0))
+                                                                        .text_size(px(fs(11.0)))
                                                                         .text_color(colors::faint())
                                                                         .tabular_nums(),
                                                                     )
@@ -4461,7 +4919,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                             })
                                                             .px(px(6.0))
                                                             .py(px(8.0))
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(fs(12.0)))
                                                             .text_color(colors::muted())
                                                         },
                                                     ))
@@ -4530,14 +4988,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                                 .auto_correct(false)
                                                                 .placeholder("Vault master password")
                                                                 .label("Vault unlock password")
-                                                                .h(px(36.0))
+                                                                .h(px(cs(36.0)))
                                                                 .px(px(12.0))
                                                                 .border_1()
                                                                 .border_color(colors::border())
-                                                                .rounded(px(radius::CONTROL))
+                                                                .rounded(px(s(radius::CONTROL)))
                                                                 .border_curve(BorderCurve::Continuous)
                                                                 .bg(colors::surface())
-                                                                .text_size(px(13.0))
+                                                                .text_size(px(fs(13.0)))
                                                                 .text_color(colors::text()),
                                                         )
                                                         .child(
@@ -4632,15 +5090,15 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                             .auto_correct(false)
                             .placeholder("abandon abandon ... about   OR   0x1ab42cc4...")
                             .label("Inspector mnemonic or private key")
-                            .h(px(36.0))
+                            .h(px(cs(36.0)))
                             .px(px(12.0))
                             .border_1()
                             .border_color(colors::border())
-                            .rounded(px(radius::CONTROL))
+                            .rounded(px(s(radius::CONTROL)))
                             .border_curve(BorderCurve::Continuous)
                             .bg(colors::surface())
                             .app_class("font-mono")
-                            .text_size(px(12.5))
+                            .text_size(px(fs(12.5)))
                             .text_color(colors::text()),
                     )
                     .child(
@@ -4663,14 +5121,14 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                                             .auto_correct(false)
                                             .placeholder("Optional passphrase")
                                             .label("Inspector passphrase")
-                                            .h(px(34.0))
+                                            .h(px(cs(34.0)))
                                             .px(px(10.0))
                                             .border_1()
                                             .border_color(colors::border())
-                                            .rounded(px(radius::CONTROL))
+                                            .rounded(px(s(radius::CONTROL)))
                                             .border_curve(BorderCurve::Continuous)
                                             .bg(colors::surface())
-                                            .text_size(px(12.5))
+                                            .text_size(px(fs(12.5)))
                                             .text_color(colors::text()),
                                     ),
                             )
@@ -4688,15 +5146,15 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                                             .auto_correct(false)
                                             .placeholder("m/44'/60'/0'/0/0")
                                             .label("Inspector HD path")
-                                            .h(px(34.0))
+                                            .h(px(cs(34.0)))
                                             .px(px(10.0))
                                             .border_1()
                                             .border_color(colors::border())
-                                            .rounded(px(radius::CONTROL))
+                                            .rounded(px(s(radius::CONTROL)))
                                             .border_curve(BorderCurve::Continuous)
                                             .bg(colors::surface())
                                             .app_class("font-mono")
-                                            .text_size(px(12.5))
+                                            .text_size(px(fs(12.5)))
                                             .text_color(colors::text()),
                                     ),
                             ),
@@ -4763,11 +5221,15 @@ fn empty_state(ic: IconName, title: &'static str, detail: &'static str) -> impl 
         .child(IconTile::new(ic).size(52.0).tint(colors::accent()))
         .child(
             text(title)
-                .text_size(px(16.0))
+                .text_size(px(fs(16.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors::text()),
         )
-        .child(text(detail).text_size(px(13.0)).text_color(colors::muted()))
+        .child(
+            text(detail)
+                .text_size(px(fs(13.0)))
+                .text_color(colors::muted()),
+        )
 }
 
 fn wallet_card(
@@ -4844,19 +5306,19 @@ fn wallet_card(
             .child(
                 // Left Gutter Index Rail (#1..#N per run)
                 view()
-                    .w(px(44.0))
+                    .w(px(cs(44.0)))
                     .items_center()
                     .justify_center()
-                    .px(px(4.0))
-                    .py(px(8.0))
+                    .px(px(s(4.0)))
+                    .py(px(s(8.0)))
                     .border_r_1()
                     .border_r_color(colors::line())
                     .bg(colors::inset())
-                    .rounded(px(radius::INSET))
+                    .rounded(px(s(radius::INSET)))
                     .child(
                         text(format!("#{display_index}"))
                             .app_class("font-mono")
-                            .text_size(px(12.5))
+                            .text_size(px(fs(12.5)))
                             .font_weight(FontWeight::BOLD)
                             .tabular_nums()
                             .text_color(if accent_index {
@@ -4890,7 +5352,7 @@ fn wallet_card(
                                     .child(
                                         text(checksum)
                                             .app_class("font-mono")
-                                            .text_size(px(13.5))
+                                            .text_size(px(fs(13.5)))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(colors::accent()),
                                     )
@@ -4907,7 +5369,7 @@ fn wallet_card(
                                         let t = time_tag.clone();
                                         move || {
                                             text(t.clone())
-                                                .text_size(px(11.0))
+                                                .text_size(px(fs(11.0)))
                                                 .text_color(colors::faint())
                                                 .tabular_nums()
                                         }
@@ -5038,7 +5500,7 @@ fn wallet_card(
                                     })
                                     .flex_1()
                                     .app_class("font-mono")
-                                    .text_size(px(12.0))
+                                    .text_size(px(fs(12.0)))
                                     .text_color(colors::code()),
                                 ),
                         ),
@@ -5059,7 +5521,7 @@ fn wallet_card(
                                     .gap(px(5.0))
                                     .child(
                                         text("Copy Secret:")
-                                            .text_size(px(11.0))
+                                            .text_size(px(fs(11.0)))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors::muted()),
                                     )
@@ -5129,7 +5591,7 @@ fn wallet_card(
                                                         })
                                                         .child(
                                                             view()
-                                                                .h(px(26.0))
+                                                                .h(px(cs(26.0)))
                                                                 .px(px(8.0))
                                                                 .rounded(px(7.0))
                                                                 .border_curve(
@@ -5176,7 +5638,7 @@ fn wallet_card(
                                                                 .child(
                                                                     text(chip_label)
                                                                         .app_class("font-mono")
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(px(fs(11.5)))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -5213,7 +5675,7 @@ fn wallet_card(
                                             })
                                             .child(
                                                 view()
-                                                    .h(px(26.0))
+                                                    .h(px(cs(26.0)))
                                                     .px(px(8.0))
                                                     .rounded(px(7.0))
                                                     .border_curve(BorderCurve::Continuous)
@@ -5243,7 +5705,7 @@ fn wallet_card(
                                                                 split_parts_short_label(p)
                                                             )
                                                         })
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(fs(11.0)))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(colors::muted()),
                                                     ),

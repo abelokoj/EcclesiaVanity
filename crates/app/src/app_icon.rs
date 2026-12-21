@@ -2,8 +2,9 @@
 //! Windows Shell icon hot-swapper.
 //!
 //! [`AppIconStyle::Monolith`] (`0xC0DE Monolith`) is the default application icon. Every selectable
-//! style ships paired Dark and Light artwork that automatically follows the app's active Day/Night
-//! appearance. Changing either the icon style or the Day/Night mode instantaneously updates:
+//! style ships paired Dark and Light artwork (manual selection by default, with an optional
+//! Settings toggle to auto-switch with Light/Dark app themes). Changing either the icon style or
+//! its active Dark/Light variant instantaneously updates:
 //! - In-app brand and picker previews (`data:image/png;base64,...`),
 //! - Live Windows title bars, `Alt+Tab`, System Menu, and running Taskbar buttons (`WM_SETICON`
 //!   and `SetClassLongPtrW`, clearing any stale `PKEY_AppUserModel_RelaunchIconResource`),
@@ -77,7 +78,7 @@ const ICON_08_DARK_ICO: &[u8] =
 const ICON_08_LIGHT_ICO: &[u8] =
     include_bytes!("../../../platforms/windows/Assets/app_icons/app-icon-08-light.ico");
 
-/// Selectable application icon style (each follows Day/Night mode automatically).
+/// Selectable application icon style (each ships paired Dark and Light variants).
 ///
 /// Embedded Windows `RT_GROUP_ICON` resource IDs (`1..=16`) stay synchronized with `build.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
