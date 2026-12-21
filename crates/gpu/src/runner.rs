@@ -375,6 +375,9 @@ fn run_mode2_on_device<F>(
 where
     F: Fn(Wallet) + Send + Sync,
 {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let session = DeviceSession::open(dev_idx)?;
     let num_items = match batch_override {
         Some(v) if v > 0 => align_up_u32(v.max(256), 64),
@@ -383,6 +386,9 @@ where
 
     let source = format!("{SECP256K1_CL}\n{KECCAK256_CL}\n{VANITY_MATCH_CL}\n{MODE2_PRIVKEY_CL}");
     let program = session.build_program(&source)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let init_kernel = program.create_kernel("init_privkey_points")?;
     let search_kernel = program.create_kernel("search_privkey_batch")?;
 
@@ -409,6 +415,9 @@ where
     init_kernel.set_arg_u32(3, num_items)?;
     session.enqueue_nd_range(&init_kernel, num_items as usize, None)?;
     session.finish()?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let dry_run_flag = u32::from(run_mode == RunMode::DryRun);
     search_kernel.set_arg_buffer(0, &points_buf)?;
@@ -426,7 +435,7 @@ where
     let mut hit_bytes = vec![0u8; MAX_HITS_PER_LAUNCH * 8];
     let mut round: u64 = 0;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         if dry_run_flag == 0 {
             session.write_buffer(&hit_count_buf, &zero_u32)?;
         }
@@ -435,12 +444,18 @@ where
 
         if dry_run_flag != 0 {
             session.finish()?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             stats.add_checked(u64::from(num_items) * u64::from(MODE2_STEPS_PER_ROUND));
             round += 1;
             continue;
         }
 
         session.read_buffer(&hit_count_buf, &mut count_bytes)?;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let raw_hits = u32::from_le_bytes(count_bytes) as usize;
         let to_read = raw_hits.min(MAX_HITS_PER_LAUNCH);
 
@@ -450,6 +465,9 @@ where
             let round_base_offset = round.saturating_mul(u64::from(MODE2_STEPS_PER_ROUND));
 
             for i in 0..to_read {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let off = i * 8;
                 let work_item = u32::from_le_bytes([
                     hit_bytes[off],
@@ -512,6 +530,9 @@ fn run_mode1_on_device<F>(
 where
     F: Fn(Wallet) + Send + Sync,
 {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let session = DeviceSession::open(dev_idx)?;
     let num_items = match batch_override {
         Some(v) if v > 0 => align_up_u32(v.max(128), 64),
@@ -522,6 +543,9 @@ where
         "{SECP256K1_CL}\n{KECCAK256_CL}\n{SHA2_CL}\n{VANITY_MATCH_CL}\n{MODE1_MNEMONIC_CL}"
     );
     let program = session.build_program(&source)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let kernel = program.create_kernel("search_mnemonic_batch")?;
 
     let gtable_buf = session.create_buffer_from_bytes(CL_MEM_READ_ONLY, &GTABLE_BYTES)?;
@@ -578,7 +602,7 @@ where
     let mut hit_bytes = vec![0u8; MAX_HITS_PER_LAUNCH * 4];
     let mut salt_offset: u32 = (worker_ordinal as u32) % num_salts;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         session.write_buffer(&entropies_buf, &cur_ent)?;
         if dry_run_flag == 0 {
             session.write_buffer(&hit_count_buf, &zero_u32)?;
@@ -587,11 +611,20 @@ where
         session.enqueue_nd_range(&kernel, num_items as usize, None)?;
         session.flush()?;
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         // Overlap next batch's OS CSPRNG fill with GPU execution!
         fill_csprng(&mut next_ent)?;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
 
         if dry_run_flag != 0 {
             session.finish()?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             stats.add_checked(u64::from(num_items));
             salt_offset = salt_offset.wrapping_add(num_items) % num_salts;
             std::mem::swap(&mut cur_ent, &mut next_ent);
@@ -599,6 +632,9 @@ where
         }
 
         session.read_buffer(&hit_count_buf, &mut count_bytes)?;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let raw_hits = u32::from_le_bytes(count_bytes) as usize;
         let to_read = raw_hits.min(MAX_HITS_PER_LAUNCH);
 
@@ -607,6 +643,9 @@ where
             session.read_buffer(&hits_buf, &mut hit_bytes[..byte_len])?;
 
             for i in 0..to_read {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let off = i * 4;
                 let gid = u32::from_le_bytes([
                     hit_bytes[off],

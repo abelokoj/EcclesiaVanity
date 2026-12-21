@@ -181,7 +181,32 @@ mod tests {
             .expect("selects Design D Slim-Caption C");
 
         // Switch app icon to Ruby Shield and verify all 6 Dark/Light themes update live while
-        // the Settings drawer stays open.
+        // the Settings drawer stays open AND preserves its scroll position (never jumps to top!).
+        let before_scroll_y = app
+            .screen()
+            .layout("Glacier")
+            .expect("queries Glacier tile layout before scrolling")
+            .expect("locates Glacier theme tile before scrolling")
+            .bounds
+            .origin
+            .y
+            .0;
+        app.scroll("Header & Titlebar Style", px(220.0))
+            .expect("scrolls Settings drawer down toward Theme & App Icon");
+        let scrolled_y = app
+            .screen()
+            .layout("Glacier")
+            .expect("queries Glacier tile layout after scrolling")
+            .expect("locates Glacier theme tile after scrolling")
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            scrolled_y < before_scroll_y - 40.0,
+            "expected Settings scroll to move Glacier upward (before={before_scroll_y}, after={scrolled_y})"
+        );
+
         app.press("Ruby Shield").expect("selects Ruby Shield icon");
         assert_eq!(
             app_icon::active_icon_variant().0,
@@ -190,6 +215,19 @@ mod tests {
         app.press("Glacier")
             .expect("switches to Glacier light theme");
         assert_eq!(theme::active_theme(), theme::AppTheme::Glacier);
+        let after_theme_y = app
+            .screen()
+            .layout("Glacier")
+            .expect("queries Glacier tile layout after switching theme")
+            .expect("locates Glacier tile after switching theme")
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            (after_theme_y - scrolled_y).abs() < 12.0,
+            "clicking a theme must preserve Settings scroll position instead of jumping to top (scrolled={scrolled_y}, after_theme={after_theme_y}, top={before_scroll_y})"
+        );
         assert_eq!(
             app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, false)
@@ -197,6 +235,19 @@ mod tests {
         app.press("Parchment")
             .expect("switches to Parchment light theme");
         assert_eq!(theme::active_theme(), theme::AppTheme::Parchment);
+        let after_parchment_y = app
+            .screen()
+            .layout("Parchment")
+            .expect("queries Parchment tile layout after switching theme")
+            .expect("locates Parchment tile after switching theme")
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            (after_parchment_y - scrolled_y).abs() < 12.0,
+            "consecutive theme clicks must keep exact scroll offset (scrolled={scrolled_y}, after_parchment={after_parchment_y})"
+        );
         assert_eq!(
             app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, false)
@@ -589,6 +640,175 @@ mod tests {
             .expect("retains separate Run #1 header below Run #2");
         app.wait_for("Split: 4 Parts")
             .expect("Run #2 items keep global 4 Parts default");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn MidSearchAndPresetHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_midsearch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            Some(dir.join("settings.json")),
+            AppSettings {
+                prevent_screen_capture: false,
+                ..AppSettings::default()
+            },
+        );
+        // Very hard 8-nibble target so the CPU search runs continuously until we force-stop it!
+        ctrl.use_gpu.set(false);
+        ctrl.mode_is_mnemonic.set(false);
+        ctrl.dry_run.set(true);
+        ctrl.limit_text.set("5".to_owned());
+        let p0_id = ctrl.pair_rows.get_untracked()[0].id;
+        ctrl.set_pair_prefix(p0_id, "0xdeadbeef".to_owned());
+        ctrl.set_pair_suffix(p0_id, "cafe".to_owned());
+
+        let header_sig = ctrl.header_style;
+        let phase_sig = ctrl.anim_phase;
+        app_window()
+            .id("midsearch-harness")
+            .title("Ecclesia Vanity Mid-Search Test")
+            .default_size(size(px(1280.0), px(820.0)))
+            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
+            .content(move || {
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .child(ui::workbench(ctrl.clone()))
+                    .child(
+                        // Expose quantized animation tick counter for deterministic headless verification.
+                        text(move || format!("ANIM_TICK_{}", (phase_sig.get() * 100.0) as u64))
+                            .h(px(1.0)),
+                    )
+            })
+    }
+
+    #[test]
+    fn headless_mid_search_theme_switch_force_stop_and_saved_runs() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
+        theme::set_active_theme(theme::AppTheme::Graphite);
+
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<MidSearchAndPresetHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start mid-search headless workbench");
+
+        app.wait_for("Start Search").expect("mounts Start Search");
+        app.press("Start Search")
+            .expect("starts hard ongoing search");
+        app.wait_for("Stop Search")
+            .expect("flips to Stop Search immediately");
+        app.wait_for("Searching Live")
+            .expect("displays live search animation banner");
+
+        // Switch themes AND header layouts MID-SEARCH! Because tasks run under AppController's
+        // root Owner, neither the search poller nor the 30 fps animation ticker may be cancelled.
+        app.press("Light")
+            .expect("toggles Light theme while search is running");
+        app.press("Settings")
+            .expect("opens Settings while search is running");
+        app.press("Obsidian")
+            .expect("switches to Obsidian mid-search");
+        app.press(theme::HeaderStyle::UnifiedStudio.label())
+            .expect("switches to Design A mid-search");
+        app.press("Parchment")
+            .expect("switches to Parchment mid-search");
+        app.press("Close settings").expect("closes Settings");
+
+        // Confirm animation phase continues advancing AFTER mid-search theme switches!
+        let tick_before = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| {
+                t.strip_prefix("ANIM_TICK_")
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .expect("reads anim tick before wait");
+        app.wait(std::time::Duration::from_millis(160))
+            .expect("advances headless runtime 160ms");
+        let tick_after = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| {
+                t.strip_prefix("ANIM_TICK_")
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .expect("reads anim tick after wait");
+        assert!(
+            tick_after > tick_before,
+            "search animation must keep ticking after mid-search theme switches (before={tick_before}, after={tick_after})"
+        );
+        assert!(
+            app.screen().matches("Stop Search").unwrap_or(false),
+            "search must stay actively running across mid-search theme switches"
+        );
+
+        // Instant force-stop: pressing Stop Search unlocks the UI immediately!
+        app.press("Stop Search")
+            .expect("force-stops ongoing search immediately");
+        app.wait_for("Start Search")
+            .expect("Stop Search immediately restores Start Search");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("Force-stopped")),
+            "status strip confirms immediate force-stop"
+        );
+
+        // Save Last Run under a custom name and verify one-click Load restores all settings!
+        app.type_text("Preset name for last run", "DeadBeef Cafe Run")
+            .expect("types preset name for last run");
+        app.press("Save Last Run")
+            .expect("saves last run under custom name");
+        app.wait_for("DeadBeef Cafe Run")
+            .expect("renders newly saved run preset in Saved Runs card");
+
+        // Mutate sidebar settings away from the saved run, then click Load to restore them.
+        app.press("BIP-39 Mnemonic")
+            .expect("switches away from saved Direct Key mode");
+        app.wait_for("Seed Length")
+            .expect("confirms switched to Mnemonic mode");
+        app.press("Load preset DeadBeef Cafe Run")
+            .expect("loads saved run preset");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("Loaded saved run \"DeadBeef Cafe Run\"")),
+            "confirms preset loaded back into sidebar"
+        );
+        assert!(
+            !app.screen().matches("Seed Length").unwrap_or(false),
+            "loading Direct Key preset must restore Private Key Only mode"
+        );
+
+        // Delete saved preset cleanly.
+        app.press("Delete preset DeadBeef Cafe Run")
+            .expect("deletes saved run preset");
+        app.wait_for("Deleted saved run \"DeadBeef Cafe Run\"")
+            .expect("confirms saved preset deleted");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);

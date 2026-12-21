@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ecclesia_vanity_core::RegexEngine;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -34,6 +35,192 @@ pub const DEFAULT_SIDEBAR_WIDTH: u16 = 384;
 pub const MAX_SIDEBAR_WIDTH: u16 = 560;
 /// Width increment/decrement step when shrinking or widening the left sidebar.
 pub const SIDEBAR_WIDTH_STEP: u16 = 44;
+/// Maximum number of named saved run presets persisted in settings.
+pub const MAX_SAVED_RUNS: usize = 50;
+/// Maximum character length for a saved run preset name.
+pub const MAX_RUN_PRESET_NAME_LEN: usize = 64;
+
+/// Persisted prefix/suffix rule pair stored inside a saved run configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPairRule {
+    /// Comma-separated hexadecimal prefixes for this rule row.
+    pub prefix: String,
+    /// Comma-separated hexadecimal suffixes for this rule row.
+    pub suffix: String,
+}
+
+/// Persisted GPU device targeting mode stored inside a saved run configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavedGpuTarget {
+    /// Automatically select the primary OpenCL GPU (device 0).
+    #[default]
+    Auto,
+    /// Run across every detected OpenCL GPU concurrently.
+    All,
+    /// Run on one specific zero-based GPU device index.
+    Single(usize),
+}
+
+/// Complete reusable configuration snapshot of a vanity search run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunPresetConfig {
+    /// Mode 1 (`true` = BIP-39 mnemonic) vs Mode 2 (`false` = direct private key).
+    pub mode_is_mnemonic: bool,
+    /// 24-word 256-bit (`true`) vs 12-word 128-bit (`false`) seed length.
+    pub bits_256: bool,
+    /// Selected HD derivation path preset identifier (or `"custom"`).
+    pub hd_preset: String,
+    /// Concrete BIP-32/BIP-44 derivation path string.
+    pub hd_path: String,
+    /// Optional BIP-39 passphrases (empty unless the user explicitly opts in to saving them).
+    pub passphrases_text: String,
+    /// Independent prefix/suffix pair rows.
+    pub pairs: Vec<SavedPairRule>,
+    /// Comma-separated hexadecimal `contains` substrings.
+    pub contains: String,
+    /// Require ALL `contains` substrings (`true`) vs ANY (`false`).
+    pub strict_contains: bool,
+    /// Optional regular expression pattern rows.
+    pub regex_patterns: Vec<String>,
+    /// Require ALL non-empty regex patterns (`true`) vs ANY (`false`).
+    pub regex_all: bool,
+    /// Selected regular expression engine (`RE2`, `PCRE`, or `Oniguruma`).
+    pub regex_engine: RegexEngine,
+    /// Match regex case-sensitively against EIP-55 checksummed addresses.
+    pub regex_case_sensitive: bool,
+    /// Target match limit (`"0"` or empty = unlimited).
+    pub limit_text: String,
+    /// Benchmark dry-run flag (skip SQLite vault persistence).
+    pub dry_run: bool,
+    /// Use OpenCL GPU (`true`) vs multi-core CPU (`false`).
+    pub use_gpu: bool,
+    /// Selected GPU target mode.
+    pub gpu_target: SavedGpuTarget,
+    /// Optional GPU batch size override.
+    pub gpu_batch_text: String,
+    /// CPU worker thread count (`"0"` = all logical cores).
+    pub cpu_threads_text: String,
+}
+
+impl Default for RunPresetConfig {
+    fn default() -> Self {
+        Self {
+            mode_is_mnemonic: true,
+            bits_256: false,
+            hd_preset: "m/44'/60'/0'/0/0".to_owned(),
+            hd_path: "m/44'/60'/0'/0/0".to_owned(),
+            passphrases_text: String::new(),
+            pairs: vec![SavedPairRule {
+                prefix: "0x000".to_owned(),
+                suffix: String::new(),
+            }],
+            contains: String::new(),
+            strict_contains: false,
+            regex_patterns: vec![String::new()],
+            regex_all: false,
+            regex_engine: RegexEngine::RustDfa,
+            regex_case_sensitive: false,
+            limit_text: "5".to_owned(),
+            dry_run: false,
+            use_gpu: true,
+            gpu_target: SavedGpuTarget::Auto,
+            gpu_batch_text: String::new(),
+            cpu_threads_text: "0".to_owned(),
+        }
+    }
+}
+
+impl RunPresetConfig {
+    /// Returns a copy with BIP-39 passphrases cleared so sensitive passphrases are never persisted
+    /// unless the user explicitly enables them for a named preset.
+    #[must_use]
+    pub fn without_passphrases(&self) -> Self {
+        let mut copy = self.clone();
+        copy.passphrases_text.clear();
+        copy
+    }
+
+    /// Concise single-line human summary for preset cards (never echoes plaintext passphrases).
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mode = if self.mode_is_mnemonic {
+            if self.bits_256 { "24w" } else { "12w" }
+        } else {
+            "Direct"
+        };
+
+        let mut filter_parts = Vec::new();
+        let active_pairs: Vec<String> = self
+            .pairs
+            .iter()
+            .filter_map(|p| {
+                let pfx = p.prefix.trim();
+                let sfx = p.suffix.trim();
+                match (pfx.is_empty(), sfx.is_empty()) {
+                    (true, true) => None,
+                    (false, true) => Some(pfx.to_owned()),
+                    (true, false) => Some(format!("..{sfx}")),
+                    (false, false) => Some(format!("{pfx}..{sfx}")),
+                }
+            })
+            .collect();
+        if !active_pairs.is_empty() {
+            let first = &active_pairs[0];
+            if active_pairs.len() == 1 {
+                filter_parts.push(first.clone());
+            } else {
+                filter_parts.push(format!("{first} (+{} OR)", active_pairs.len() - 1));
+            }
+        }
+        if !self.contains.trim().is_empty() {
+            filter_parts.push(format!("in:{}", self.contains.trim()));
+        }
+        let regex_cnt = self
+            .regex_patterns
+            .iter()
+            .filter(|r| !r.trim().is_empty())
+            .count();
+        if regex_cnt > 0 {
+            filter_parts.push(format!("re:{regex_cnt}"));
+        }
+        let filter = if filter_parts.is_empty() {
+            "any".to_owned()
+        } else {
+            filter_parts.join(" ")
+        };
+
+        let lim = self.limit_text.trim();
+        let lim_tag = if lim.is_empty() || lim == "0" {
+            "inf".to_owned()
+        } else {
+            format!("lim:{lim}")
+        };
+        let eng = if self.use_gpu { "GPU" } else { "CPU" };
+        let pass_tag = if !self.passphrases_text.trim().is_empty() {
+            " | +pass"
+        } else {
+            ""
+        };
+        format!("{mode} | {filter} | {lim_tag} | {eng}{pass_tag}")
+    }
+}
+
+/// A named reusable vanity search run preset saved by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRunPreset {
+    /// Stable monotonic identifier within the user's preset list.
+    pub id: u64,
+    /// User-chosen display name (e.g. `"0xdead 24w Vault"`).
+    pub name: String,
+    /// UTC save timestamp (`HH:MM:SS UTC`).
+    #[serde(default)]
+    pub saved_at: String,
+    /// Full search configuration snapshot to restore when loaded.
+    pub config: RunPresetConfig,
+}
 
 /// Clamps a clipboard clear delay into [`MIN_CLIPBOARD_CLEAR_SECS`]..=[`MAX_CLIPBOARD_CLEAR_SECS`].
 #[must_use]
@@ -89,8 +276,12 @@ pub struct AppSettings {
     pub auto_cycle_search_anim: bool,
     /// Whether the left configuration sidebar is collapsed to a slim icon rail.
     pub sidebar_collapsed: bool,
-    /// Expanded width of the left configuration sidebar in points (`280..=520`).
+    /// Expanded width of the left configuration sidebar in points (`280..=560`).
     pub sidebar_width: u16,
+    /// Most recently started run configuration (saved without passphrases) for quick saving/reuse.
+    pub last_run: Option<RunPresetConfig>,
+    /// User-named saved run presets for one-click reuse across sessions.
+    pub saved_runs: Vec<SavedRunPreset>,
 }
 
 impl Default for AppSettings {
@@ -110,6 +301,8 @@ impl Default for AppSettings {
             auto_cycle_search_anim: false,
             sidebar_collapsed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            last_run: None,
+            saved_runs: Vec::new(),
         }
     }
 }
@@ -196,6 +389,33 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
 
+        let sample_cfg = RunPresetConfig {
+            mode_is_mnemonic: true,
+            bits_256: true,
+            hd_preset: "m/44'/60'/0'/0/0".to_owned(),
+            hd_path: "m/44'/60'/0'/0/0".to_owned(),
+            passphrases_text: "secret-pass".to_owned(),
+            pairs: vec![SavedPairRule {
+                prefix: "0xdead, 0x0000".to_owned(),
+                suffix: "cafe, beef".to_owned(),
+            }],
+            contains: "c0de".to_owned(),
+            strict_contains: true,
+            regex_patterns: vec!["^0xdead.*cafe$".to_owned()],
+            regex_all: true,
+            regex_engine: RegexEngine::PcreBackref,
+            regex_case_sensitive: true,
+            limit_text: "10".to_owned(),
+            dry_run: true,
+            use_gpu: false,
+            gpu_target: SavedGpuTarget::Single(1),
+            gpu_batch_text: "65536".to_owned(),
+            cpu_threads_text: "8".to_owned(),
+        };
+        assert!(sample_cfg.without_passphrases().passphrases_text.is_empty());
+        assert!(!sample_cfg.summary().contains("secret-pass"));
+        assert!(sample_cfg.summary().contains("+pass"));
+
         let custom = AppSettings {
             prevent_screen_capture: false,
             auto_clear_clipboard: true,
@@ -215,6 +435,13 @@ mod tests {
             auto_cycle_search_anim: true,
             sidebar_collapsed: true,
             sidebar_width: 340,
+            last_run: Some(sample_cfg.without_passphrases()),
+            saved_runs: vec![SavedRunPreset {
+                id: 1,
+                name: "Dead Cafe 24w".to_owned(),
+                saved_at: "12:34:56 UTC".to_owned(),
+                config: sample_cfg,
+            }],
         };
         custom.save_to(&path).expect("save settings");
         let loaded = AppSettings::load_from(&path);

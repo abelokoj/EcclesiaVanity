@@ -7,8 +7,8 @@ use std::time::Duration;
 use ecclesia_vanity_core::RegexEngine;
 use nsh_base::{ResizeHandleState, SelectEntry, SelectItem, input, resize_handle, select, tooltip};
 use nsh_core::{
-    element::{desktop, percentage, rgb},
-    geometry::Axis,
+    element::{Scroll, ScrollEvent, desktop, percentage, rgb},
+    geometry::{Axis, Point, Points, point},
     prelude::*,
 };
 
@@ -25,7 +25,7 @@ use crate::{
         DEFAULT_SIDEBAR_WIDTH, MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH,
         MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
     },
-    state::{AppController, GpuTargetChoice, ResultsTab, SettingsTab},
+    state::{AppController, GpuTargetChoice, ResultsTab, ScrollSlot, SettingsTab},
 };
 
 use super::{
@@ -147,6 +147,30 @@ fn fixed_drag_buffer() -> impl IntoElement {
         .flex_shrink_0()
         .h_full()
         .window_drag(true)
+}
+
+/// Vertical [`Scroll`] container that continuously records its scroll offset into root-owned
+/// [`AppController`] state and restores it immediately on mount so switching themes or header
+/// layouts never jumps the user back to the top.
+fn preserved_scroll(ctrl: AppController, slot: ScrollSlot) -> Scroll {
+    let initial_y = ctrl.scroll_offset_y(slot);
+    let c_scroll = ctrl.clone();
+    let c_end = ctrl;
+    let mut s = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .event_throttle(0.0)
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+        .on_scroll(move |ev: &ScrollEvent| {
+            c_scroll.set_scroll_offset_y(slot, ev.offset.y.0);
+        })
+        .on_scroll_end(move |pt: &Point<Points>| {
+            c_end.set_scroll_offset_y(slot, pt.y.0);
+        });
+    if initial_y > 0.0 {
+        s = s.content_offset(point(px(0.0), px(initial_y)));
+    }
+    s
 }
 
 /// Builds a consistent, Day/Night-adaptive tooltip bubble for hover hints.
@@ -824,6 +848,7 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                 let c_exp = c_collapsed.clone();
                 let c_mode = c_collapsed.clone();
                 let c_filter = c_collapsed.clone();
+                let c_saved = c_collapsed.clone();
                 let c_set_layout = c_collapsed.clone();
                 let c_set_priv = c_collapsed.clone();
                 let c_set_hw = c_collapsed.clone();
@@ -923,6 +948,22 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                     false,
                                     "Open 2. Vanity Filter & Target",
                                     move || c_filter.set_sidebar_collapsed(false),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "3. Saved Runs",
+                                    "Click to expand sidebar and save or reuse run presets",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Folder,
+                                    colors::up(),
+                                    false,
+                                    false,
+                                    "Open 3. Saved Runs",
+                                    move || c_saved.set_sidebar_collapsed(false),
                                 )),
                         )
                         .child(view().w(px(28.0)).h(px(1.0)).bg(colors::line()))
@@ -1123,16 +1164,14 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                     .flex_col()
                     .child(top_header)
                     .child(
-                        scroll()
-                            .flex_1()
-                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_3()
-                                    .child(mode_card(c_body.clone()))
-                                    .child(vanity_card(c_body))
+                        preserved_scroll(c_body.clone(), ScrollSlot::Sidebar).child(
+                            view()
+                                .flex_col()
+                                .gap_3()
+                                .p_3()
+                                .child(mode_card(c_body.clone()))
+                                .child(vanity_card(c_body.clone()))
+                                .child(saved_runs_card(c_body))
                                     .child(
                                         // Clean shortcut to the dedicated Settings area for
                                         // infrequent layout, theme, privacy & hardware options.
@@ -1816,6 +1855,223 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 }
             }),
         )
+}
+
+fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
+    let last_run = ctrl.last_run_config;
+    let saved_runs = ctrl.saved_runs;
+    let name_sig = ctrl.save_run_name;
+    let include_pass = ctrl.save_run_include_passphrases;
+    let running = ctrl.running;
+    let c_save = ctrl.clone();
+    let c_load = ctrl.clone();
+    let c_del = ctrl;
+
+    Card::new()
+        .icon(IconName::Folder)
+        .icon_tint(colors::up())
+        .title("3. Saved Runs")
+        .subtitle("Save your last run under a name for one-click reuse")
+        .right(Badge::new(move || format!("{} saved", saved_runs.get().len())).tone(Tone::Up))
+        .child(
+            view()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(colors::line())
+                .bg(colors::surface())
+                .flex_col()
+                .gap(px(2.0))
+                .child(field_label("Last Run Snapshot"))
+                .child(
+                    text(move || match last_run.get() {
+                        Some(cfg) => cfg.summary(),
+                        None => "Start a search to capture your last run".to_owned(),
+                    })
+                    .app_class("font-mono")
+                    .text_size(px(11.0))
+                    .text_color(move || {
+                        if last_run.get().is_some() {
+                            colors::text()
+                        } else {
+                            colors::faint()
+                        }
+                    }),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(
+                        input()
+                            .value(move || name_sig.get())
+                            .on_change(move |v: &str| name_sig.set(v.to_owned()))
+                            .placeholder("Name for last run (e.g. 0xdead 24w)")
+                            .label("Preset name for last run")
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .border_1()
+                            .border_color(colors::border())
+                            .rounded(px(radius::CONTROL))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(colors::surface())
+                            .text_size(px(12.5))
+                            .text_color(colors::text()),
+                    ),
+                )
+                .child(
+                    Button::new("Save Last Run", move || c_save.save_last_run_preset())
+                        .compact()
+                        .icon(IconName::Download)
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(move || {
+                            last_run.get().is_none() || name_sig.get().trim().is_empty()
+                        }),
+                ),
+        )
+        .child(
+            Row::new(false)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(1.0))
+                        .tooltip(styled_tooltip(
+                            "Include BIP-39 Passphrases",
+                            "Off by default so passphrases are never written to settings.json; turn on if you want passphrases saved inside this preset",
+                            None,
+                        ))
+                        .child(
+                            text("Include passphrases when saving")
+                                .text_size(px(11.5))
+                                .text_color(colors::text()),
+                        )
+                        .child(
+                            text("Off by default for local disk privacy")
+                                .text_size(px(10.5))
+                                .text_color(colors::faint()),
+                        ),
+                )
+                .child(
+                    toggle()
+                        .value(move || include_pass.get())
+                        .label(Some(SharedString::from("Include passphrases when saving")))
+                        .on_change(move |&v: &bool| include_pass.set(v)),
+                ),
+        )
+        .child(when(
+            move || !saved_runs.get().is_empty(),
+            move || {
+                let c_load_inner = c_load.clone();
+                let c_del_inner = c_del.clone();
+                view()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_t_color(colors::line())
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(field_label("Saved Presets (click Load to reuse)"))
+                    .child(view().flex_col().gap(px(6.0)).child(each(
+                        move || saved_runs.get(),
+                        |preset| preset.id,
+                        move |preset_sig, _| {
+                            let initial = preset_sig.get_untracked();
+                            let id = initial.id;
+                            let c_l = c_load_inner.clone();
+                            let c_d = c_del_inner.clone();
+
+                            view()
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(colors::border())
+                                .bg(colors::surface())
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(move || preset_sig.get().name)
+                                                .number_of_lines(1)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::text()),
+                                        )
+                                        .child(
+                                            text(move || preset_sig.get().config.summary())
+                                                .number_of_lines(1)
+                                                .app_class("font-mono")
+                                                .text_size(px(10.5))
+                                                .text_color(colors::muted()),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            press()
+                                                .disabled(move || running.get())
+                                                .label(move || {
+                                                    Some(SharedString::from(format!(
+                                                        "Load preset {}",
+                                                        preset_sig.get().name
+                                                    )))
+                                                })
+                                                .on_press(move || c_l.load_saved_run(id))
+                                                .child(
+                                                    view()
+                                                        .h(px(26.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(7.0))
+                                                        .border_curve(BorderCurve::Continuous)
+                                                        .border_1()
+                                                        .border_color(colors::border())
+                                                        .bg(colors::raised())
+                                                        .finish(Finish::Raised)
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            icon()
+                                                                .name(IconName::Play)
+                                                                .size(11.0)
+                                                                .tint(Tint::from(colors::accent())),
+                                                        )
+                                                        .child(
+                                                            text("Load")
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(colors::text()),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(compact_icon_button(
+                                            IconName::X,
+                                            colors::muted(),
+                                            false,
+                                            false,
+                                            move || format!("Delete preset {}", preset_sig.get().name),
+                                            move || c_d.delete_saved_run(id),
+                                        )),
+                                )
+                        },
+                    )))
+            },
+        ))
 }
 
 fn engine_card(ctrl: AppController) -> impl IntoElement {
@@ -3173,39 +3429,38 @@ fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
                                 }),
                         ),
                 )
-                .child(
-                    scroll()
-                        .flex_1()
-                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
-                        .child(
-                            view()
+                .child(view().flex_1().min_h(px(0.0)).flex_col().child(each(
+                    move || vec![tab_sig.get()],
+                    |tab| *tab,
+                    move |active_tab_sig, _| {
+                        let active_tab = active_tab_sig.get_untracked();
+                        let slot = ScrollSlot::for_settings_tab(active_tab);
+                        let content = match active_tab {
+                            SettingsTab::LayoutAndTheme => view()
                                 .flex_col()
                                 .gap_3()
                                 .p_4()
-                                .child(when(
-                                    move || tab_sig.get() == SettingsTab::LayoutAndTheme,
-                                    move || {
-                                        view()
-                                            .flex_col()
-                                            .gap_3()
-                                            .child(header_layout_card(c_layout.clone()))
-                                            .child(theme_and_icon_card(c_layout.clone()))
-                                    },
-                                ))
-                                .child(when(
-                                    move || tab_sig.get() == SettingsTab::Animations,
-                                    move || animations_settings_card(c_anim.clone()),
-                                ))
-                                .child(when(
-                                    move || tab_sig.get() == SettingsTab::Privacy,
-                                    move || privacy_card(c_priv.clone()),
-                                ))
-                                .child(when(
-                                    move || tab_sig.get() == SettingsTab::Hardware,
-                                    move || engine_card(c_hw.clone()),
-                                )),
-                        ),
-                ),
+                                .child(header_layout_card(c_layout.clone()))
+                                .child(theme_and_icon_card(c_layout.clone())),
+                            SettingsTab::Animations => view()
+                                .flex_col()
+                                .gap_3()
+                                .p_4()
+                                .child(animations_settings_card(c_anim.clone())),
+                            SettingsTab::Privacy => view()
+                                .flex_col()
+                                .gap_3()
+                                .p_4()
+                                .child(privacy_card(c_priv.clone())),
+                            SettingsTab::Hardware => view()
+                                .flex_col()
+                                .gap_3()
+                                .p_4()
+                                .child(engine_card(c_hw.clone())),
+                        };
+                        preserved_scroll(c_layout.clone(), slot).child(content)
+                    },
+                ))),
         )
 }
 
@@ -3594,11 +3849,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                 move || !live_runs.get().is_empty(),
                                 move || {
                                     let c_inner = c.clone();
-                                    scroll()
-                                        .flex_1()
-                                        .fading_edge_length(|| {
-                                            nsh_core::FadingEdge::both(px(16.0))
-                                        })
+                                    preserved_scroll(c_inner.clone(), ScrollSlot::LiveMatches)
                                         .child(view().flex_col().gap_4().child(each(
                                             move || live_runs.get(),
                                             |group| group.run_id,
@@ -3706,7 +3957,28 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                                         .text_size(px(11.0))
                                                                         .text_color(colors::faint())
                                                                         .tabular_nums(),
-                                                                    ),
+                                                                    )
+                                                                    .child({
+                                                                        let c_reuse =
+                                                                            c_cards.clone();
+                                                                        Button::new(
+                                                                            "Reuse",
+                                                                            move || {
+                                                                                c_reuse
+                                                                                    .reuse_run_group(
+                                                                                        run_id,
+                                                                                    );
+                                                                            },
+                                                                        )
+                                                                        .compact()
+                                                                        .icon(IconName::Refresh)
+                                                                        .variant(
+                                                                            ButtonVariant::Ghost,
+                                                                        )
+                                                                        .disabled(move || {
+                                                                            running.get()
+                                                                        })
+                                                                    }),
                                                             ),
                                                     )
                                                     .child(when(
@@ -3778,11 +4050,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                 move || !vault_rows.get().is_empty(),
                                 move || {
                                     let c_inner = c.clone();
-                                    scroll()
-                                        .flex_1()
-                                        .fading_edge_length(|| {
-                                            nsh_core::FadingEdge::both(px(16.0))
-                                        })
+                                    preserved_scroll(c_inner.clone(), ScrollSlot::Vault)
                                         .child(view().flex_col().gap_3().child(each(
                                             move || vault_rows.get(),
                                             |row| row.id,

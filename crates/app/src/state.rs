@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,6 +22,7 @@ use ecclesia_vanity_gpu::{
 };
 use ecclesia_vanity_store::{StoredWallet, VaultStore, load_passphrases_from_file};
 use nsh_core::{
+    element::Owner,
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
     platform::Lifecycle,
     prelude::*,
@@ -34,8 +35,9 @@ use crate::{
     privacy_shield,
     secret_split::{SecretSection, next_split_parts, normalize_split_parts},
     settings::{
-        AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MIN_CLIPBOARD_CLEAR_SECS, SIDEBAR_WIDTH_STEP,
-        clamp_clipboard_clear_secs, clamp_sidebar_width,
+        AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS,
+        MIN_CLIPBOARD_CLEAR_SECS, RunPresetConfig, SIDEBAR_WIDTH_STEP, SavedGpuTarget,
+        SavedPairRule, SavedRunPreset, clamp_clipboard_clear_secs, clamp_sidebar_width,
     },
     ui::{
         search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
@@ -59,7 +61,7 @@ pub enum ResultsTab {
 }
 
 /// Active section inside the dedicated Settings drawer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     /// Header layout (A/B/C/D), 6 Dark/Light themes, and App Icon style.
     #[default]
@@ -70,6 +72,53 @@ pub enum SettingsTab {
     Privacy,
     /// OpenCL GPU / Multi-Core CPU device targeting and batch/thread tuning.
     Hardware,
+}
+
+/// Identifies each independently scrollable pane whose vertical scroll offset survives theme and
+/// header-layout rebuilds without jumping back to the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScrollSlot {
+    /// Left configuration sidebar scroll container.
+    Sidebar,
+    /// Dedicated Settings drawer: `Layout & Theme` tab.
+    SettingsLayout,
+    /// Dedicated Settings drawer: `Animations` tab.
+    SettingsAnimations,
+    /// Dedicated Settings drawer: `Privacy` tab.
+    SettingsPrivacy,
+    /// Dedicated Settings drawer: `Hardware` tab.
+    SettingsHardware,
+    /// Main workspace: `Live Matches` scroll container.
+    LiveMatches,
+    /// Main workspace: `SQLite Vault` scroll container.
+    Vault,
+}
+
+impl ScrollSlot {
+    const COUNT: usize = 7;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Sidebar => 0,
+            Self::SettingsLayout => 1,
+            Self::SettingsAnimations => 2,
+            Self::SettingsPrivacy => 3,
+            Self::SettingsHardware => 4,
+            Self::LiveMatches => 5,
+            Self::Vault => 6,
+        }
+    }
+
+    /// Maps a [`SettingsTab`] to its dedicated scroll offset slot.
+    #[must_use]
+    pub const fn for_settings_tab(tab: SettingsTab) -> Self {
+        match tab {
+            SettingsTab::LayoutAndTheme => Self::SettingsLayout,
+            SettingsTab::Animations => Self::SettingsAnimations,
+            SettingsTab::Privacy => Self::SettingsPrivacy,
+            SettingsTab::Hardware => Self::SettingsHardware,
+        }
+    }
 }
 
 /// GPU device target selection in the desktop UI.
@@ -92,6 +141,26 @@ impl GpuTargetChoice {
             Self::Auto => DeviceSelection::Auto,
             Self::All => DeviceSelection::All,
             Self::Single(idx) => DeviceSelection::Single(*idx),
+        }
+    }
+
+    /// Converts the UI choice into a serializable [`SavedGpuTarget`].
+    #[must_use]
+    pub fn to_saved(&self) -> SavedGpuTarget {
+        match self {
+            Self::Auto => SavedGpuTarget::Auto,
+            Self::All => SavedGpuTarget::All,
+            Self::Single(idx) => SavedGpuTarget::Single(*idx),
+        }
+    }
+
+    /// Restores a UI choice from a persisted [`SavedGpuTarget`].
+    #[must_use]
+    pub fn from_saved(saved: SavedGpuTarget) -> Self {
+        match saved {
+            SavedGpuTarget::Auto => Self::Auto,
+            SavedGpuTarget::All => Self::All,
+            SavedGpuTarget::Single(idx) => Self::Single(idx),
         }
     }
 }
@@ -145,6 +214,8 @@ pub struct LiveRunGroup {
     pub is_running: bool,
     /// Latest count of checked candidates for this run.
     pub checked_count: u64,
+    /// Full reusable configuration snapshot captured when this run started.
+    pub config: RunPresetConfig,
     /// Ordered matches discovered during this run (`index_in_run = 1..=N`).
     pub entries: Vec<LiveMatchEntry>,
 }
@@ -153,6 +224,7 @@ pub struct LiveRunGroup {
 struct ActiveRun {
     run_id: u32,
     stop: Arc<AtomicBool>,
+    force_stopped: Arc<AtomicBool>,
     stats: Arc<SearchStats>,
     pending_matches: Arc<Mutex<VecDeque<Wallet>>>,
     finished: Arc<Mutex<Option<Result<(), String>>>>,
@@ -293,11 +365,25 @@ pub struct AppController {
     /// Current expanded width of the left configuration sidebar in points (`280..=520`).
     pub sidebar_width: Signal<u16>,
 
+    /// Most recently started run configuration (available to save under a name or reuse).
+    pub last_run_config: Signal<Option<RunPresetConfig>>,
+    /// Saved named run presets persisted across sessions for one-click reuse.
+    pub saved_runs: Signal<Vec<SavedRunPreset>>,
+    /// Editable name text field for saving the last run under a custom label.
+    pub save_run_name: Signal<String>,
+    /// Opt-in toggle controlling whether BIP-39 passphrases are saved inside a named preset.
+    pub save_run_include_passphrases: Signal<bool>,
+
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
     pub error_message: Signal<Option<String>>,
 
+    /// Root reactive owner of the controller so all spawned tasks (search polling, 30 fps
+    /// animation loop, clipboard countdown, file dialogs) survive theme and header-layout rebuilds.
+    owner: Owner,
+    /// Monotonic counter invalidating earlier search polling tasks on instant force-stop.
+    search_gen: Arc<AtomicU64>,
     /// Monotonic counter invalidating earlier clipboard auto-clear timers on new copies.
     clipboard_gen: Arc<AtomicU64>,
     /// Monotonic counter invalidating earlier animation loops.
@@ -306,10 +392,15 @@ pub struct AppController {
     next_row_id: Arc<AtomicU64>,
     /// Monotonic run counter (`1`, `2`, `3`, ...).
     next_run_id: Arc<AtomicU64>,
+    /// Monotonic saved preset ID generator.
+    next_preset_id: Arc<AtomicU64>,
     /// Path to the SQLite vault database.
     vault_path: PathBuf,
     /// Optional settings file path (`None` in ephemeral unit tests).
     settings_path: Option<PathBuf>,
+    /// Non-reactive vertical scroll offsets (`f32::to_bits()`) preserved across theme and header
+    /// rebuilds so switching themes or header styles never jumps any scroll view back to the top.
+    scroll_offsets_y: Arc<[AtomicU32; ScrollSlot::COUNT]>,
     /// Handle to the active background run, if running.
     active_run: Arc<Mutex<Option<Arc<ActiveRun>>>>,
 }
@@ -367,6 +458,14 @@ impl AppController {
         let initial_clear_secs = clamp_clipboard_clear_secs(saved.clipboard_clear_secs);
         let initial_sidebar_w = clamp_sidebar_width(saved.sidebar_width);
         let initial_anim_colors = saved.search_anim_colors.normalized();
+        let next_preset_start = saved
+            .saved_runs
+            .iter()
+            .map(|p| p.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let root_owner = Owner::current();
 
         let ctrl = Self {
             mode_is_mnemonic: signal(true),
@@ -439,18 +538,38 @@ impl AppController {
             anim_previewing: signal(false),
             sidebar_collapsed: signal(saved.sidebar_collapsed),
             sidebar_width: signal(initial_sidebar_w),
+            last_run_config: signal(saved.last_run),
+            saved_runs: signal(saved.saved_runs),
+            save_run_name: signal(String::new()),
+            save_run_include_passphrases: signal(false),
             status_message: signal(initial_status),
             error_message: signal(None),
+            owner: root_owner,
+            search_gen: Arc::new(AtomicU64::new(0)),
             clipboard_gen: Arc::new(AtomicU64::new(0)),
             anim_gen: Arc::new(AtomicU64::new(0)),
             next_row_id: Arc::new(AtomicU64::new(3)),
             next_run_id: Arc::new(AtomicU64::new(1)),
+            next_preset_id: Arc::new(AtomicU64::new(next_preset_start)),
             vault_path,
             settings_path,
+            scroll_offsets_y: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
             active_run: Arc::new(Mutex::new(None)),
         };
         ctrl.refresh_vault();
         ctrl
+    }
+
+    /// Spawns an async task under the controller's root [`Owner`] so it is never cancelled when
+    /// switching themes or header styles rebuilds `workbench_body`, while still cancelling cleanly
+    /// when the root app window exits.
+    fn spawn_owned<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        self.owner.run(move || {
+            spawn(fut);
+        });
     }
 
     /// Installs a reactive lifecycle watcher that hides all globally or individually revealed
@@ -460,19 +579,22 @@ impl AppController {
         let reveal = self.reveal_secrets;
         let overrides = self.item_reveal_overrides;
         let status = self.status_message;
-        effect(move || {
-            let state = lifecycle();
-            if state != Lifecycle::Active && auto_mask.get_untracked() {
-                let any_individual = overrides.get_untracked().values().any(|&v| v);
-                if reveal.get_untracked() || any_individual {
-                    batch(|| {
-                        reveal.set(false);
-                        overrides.set(HashMap::new());
-                        status
-                            .set("Secrets automatically masked when window lost focus".to_owned());
-                    });
+        self.owner.run(move || {
+            effect(move || {
+                let state = lifecycle();
+                if state != Lifecycle::Active && auto_mask.get_untracked() {
+                    let any_individual = overrides.get_untracked().values().any(|&v| v);
+                    if reveal.get_untracked() || any_individual {
+                        batch(|| {
+                            reveal.set(false);
+                            overrides.set(HashMap::new());
+                            status.set(
+                                "Secrets automatically masked when window lost focus".to_owned(),
+                            );
+                        });
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -498,6 +620,11 @@ impl AppController {
             auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
             sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
             sidebar_width: clamp_sidebar_width(self.sidebar_width.get_untracked()),
+            last_run: self
+                .last_run_config
+                .get_untracked()
+                .map(|c| c.without_passphrases()),
+            saved_runs: self.saved_runs.get_untracked(),
         };
         let _ = snapshot.save_to(path);
     }
@@ -915,7 +1042,7 @@ impl AppController {
         self.persist_settings();
 
         let status = self.status_message;
-        spawn(async move {
+        self.spawn_owned(async move {
             let _ = set_clipboard_text(String::new()).await;
             status.set(
                 "Privacy Lock applied: secrets masked, clipboard cleared, shield ON".to_owned(),
@@ -928,7 +1055,7 @@ impl AppController {
         self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
         self.clipboard_countdown.set(None);
         let status = self.status_message;
-        spawn(async move {
+        self.spawn_owned(async move {
             let _ = set_clipboard_text(String::new()).await;
             status.set("Clipboard cleared".to_owned());
         });
@@ -1040,7 +1167,7 @@ impl AppController {
         let previewing = self.anim_previewing;
         let phase = self.anim_phase;
 
-        spawn(async move {
+        self.spawn_owned(async move {
             loop {
                 timer(Duration::from_millis(33)).await;
                 if anim_gen.load(Ordering::Acquire) != my_gen {
@@ -1267,6 +1394,19 @@ impl AppController {
         self.settings_open.set(false);
     }
 
+    /// Returns the last recorded vertical scroll offset (in points) for `slot`.
+    #[must_use]
+    pub fn scroll_offset_y(&self, slot: ScrollSlot) -> f32 {
+        let y = f32::from_bits(self.scroll_offsets_y[slot.index()].load(Ordering::Relaxed));
+        if y.is_finite() && y > 0.0 { y } else { 0.0 }
+    }
+
+    /// Records the latest vertical scroll offset (in points) for `slot`.
+    pub fn set_scroll_offset_y(&self, slot: ScrollSlot, y: f32) {
+        let clamped = if y.is_finite() && y > 0.0 { y } else { 0.0 };
+        self.scroll_offsets_y[slot.index()].store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
     /// Selects a new application icon family, immediately hot-swaps all open OS window icons,
     /// refreshes Start Menu, Desktop, and Pinned Taskbar shortcuts, and persists the choice.
     pub fn set_app_icon(&self, style: AppIconStyle) {
@@ -1322,6 +1462,7 @@ impl AppController {
 
     /// Clears all live session run groups and their per-card reveal/copy state.
     pub fn clear_live_matches(&self) {
+        self.set_scroll_offset_y(ScrollSlot::LiveMatches, 0.0);
         batch(|| {
             self.live_runs.set(Vec::new());
             self.item_reveal_overrides.update(|m| {
@@ -1349,7 +1490,7 @@ impl AppController {
         let gen_counter = Arc::clone(&self.clipboard_gen);
         let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
 
-        spawn(async move {
+        self.spawn_owned(async move {
             let _ = set_clipboard_text(value).await;
             if !auto_clear {
                 countdown.set(None);
@@ -1381,7 +1522,7 @@ impl AppController {
         let status = self.status_message;
         let error = self.error_message;
 
-        spawn(async move {
+        self.spawn_owned(async move {
             let picked = pick_paths(
                 OpenDialog::files()
                     .title("Load Passphrase List")
@@ -1430,7 +1571,7 @@ impl AppController {
         let status = self.status_message;
         let error = self.error_message;
 
-        spawn(async move {
+        self.spawn_owned(async move {
             let (title, default_name, filter) = if as_json {
                 (
                     "Export Vault as JSON",
@@ -1480,6 +1621,262 @@ impl AppController {
                 }
             }
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved Run Presets (Save Last Run Under a Name & Reuse)
+    // -------------------------------------------------------------------------
+
+    /// Captures a complete reusable [`RunPresetConfig`] snapshot of the current sidebar and
+    /// hardware settings. Passphrases are only included when `include_passphrases` is `true`.
+    #[must_use]
+    pub fn snapshot_current_run_config(&self, include_passphrases: bool) -> RunPresetConfig {
+        let pairs: Vec<SavedPairRule> = self
+            .pair_rows
+            .get_untracked()
+            .into_iter()
+            .map(|row| SavedPairRule {
+                prefix: row.prefix,
+                suffix: row.suffix,
+            })
+            .collect();
+        let pairs = if pairs.is_empty() {
+            vec![SavedPairRule::default()]
+        } else {
+            pairs
+        };
+
+        let regex_patterns: Vec<String> = self
+            .regex_rows
+            .get_untracked()
+            .into_iter()
+            .map(|row| row.pattern)
+            .collect();
+        let regex_patterns = if regex_patterns.is_empty() {
+            vec![String::new()]
+        } else {
+            regex_patterns
+        };
+
+        let passphrases_text = if include_passphrases {
+            untracked(|| self.effective_passphrases()).join(", ")
+        } else {
+            String::new()
+        };
+
+        RunPresetConfig {
+            mode_is_mnemonic: self.mode_is_mnemonic.get_untracked(),
+            bits_256: self.bits_256.get_untracked(),
+            hd_preset: self.hd_preset.get_untracked(),
+            hd_path: self.hd_path.get_untracked(),
+            passphrases_text,
+            pairs,
+            contains: self.contains.get_untracked(),
+            strict_contains: self.strict_contains.get_untracked(),
+            regex_patterns,
+            regex_all: self.regex_all.get_untracked(),
+            regex_engine: self.regex_engine.get_untracked(),
+            regex_case_sensitive: self.regex_case_sensitive.get_untracked(),
+            limit_text: self.limit_text.get_untracked(),
+            dry_run: self.dry_run.get_untracked(),
+            use_gpu: self.use_gpu.get_untracked(),
+            gpu_target: self.gpu_target.get_untracked().to_saved(),
+            gpu_batch_text: self.gpu_batch_text.get_untracked(),
+            cpu_threads_text: self.cpu_threads_text.get_untracked(),
+        }
+    }
+
+    /// Applies a saved [`RunPresetConfig`] back into the live configuration signals so the user
+    /// can immediately inspect or start the reused run.
+    pub fn apply_run_config(&self, cfg: &RunPresetConfig, source_label: &str) {
+        if self.running.get_untracked() {
+            self.error_message.set(Some(
+                "Stop the active search before loading a saved run".to_owned(),
+            ));
+            return;
+        }
+
+        let pairs: Vec<PairRowState> = if cfg.pairs.is_empty() {
+            vec![PairRowState {
+                id: self.next_row_id.fetch_add(1, Ordering::Relaxed),
+                prefix: String::new(),
+                suffix: String::new(),
+            }]
+        } else {
+            cfg.pairs
+                .iter()
+                .take(MAX_PAIR_ROWS)
+                .map(|row| PairRowState {
+                    id: self.next_row_id.fetch_add(1, Ordering::Relaxed),
+                    prefix: row.prefix.clone(),
+                    suffix: row.suffix.clone(),
+                })
+                .collect()
+        };
+
+        let regex_rows: Vec<RegexRowState> = if cfg.regex_patterns.is_empty() {
+            vec![RegexRowState {
+                id: self.next_row_id.fetch_add(1, Ordering::Relaxed),
+                pattern: String::new(),
+            }]
+        } else {
+            cfg.regex_patterns
+                .iter()
+                .take(MAX_REGEX_ROWS)
+                .map(|pat| RegexRowState {
+                    id: self.next_row_id.fetch_add(1, Ordering::Relaxed),
+                    pattern: pat.clone(),
+                })
+                .collect()
+        };
+
+        let resolved_preset = if find_preset(&cfg.hd_preset).is_some() {
+            cfg.hd_preset.clone()
+        } else {
+            preset_id_for_path(&cfg.hd_path).to_owned()
+        };
+
+        let has_gpu = !self.gpu_devices.get_untracked().is_empty();
+        let use_gpu = cfg.use_gpu && has_gpu;
+        let gpu_target = GpuTargetChoice::from_saved(cfg.gpu_target);
+        let parsed_limit = cfg.limit_text.trim().parse::<u64>().ok().filter(|&v| v > 0);
+
+        batch(|| {
+            self.mode_is_mnemonic.set(cfg.mode_is_mnemonic);
+            self.bits_256.set(cfg.bits_256);
+            self.hd_preset.set(resolved_preset);
+            self.hd_path.set(cfg.hd_path.clone());
+            self.passphrases_text.set(cfg.passphrases_text.clone());
+            self.file_passphrases.set(Vec::new());
+            self.file_passphrase_name.set(None);
+            self.pair_rows.set(pairs);
+            self.contains.set(cfg.contains.clone());
+            self.strict_contains.set(cfg.strict_contains);
+            self.regex_rows.set(regex_rows);
+            self.regex_all.set(cfg.regex_all);
+            self.regex_engine.set(cfg.regex_engine);
+            self.regex_case_sensitive.set(cfg.regex_case_sensitive);
+            self.limit_text.set(cfg.limit_text.clone());
+            self.active_limit.set(parsed_limit);
+            self.dry_run.set(cfg.dry_run);
+            self.use_gpu.set(use_gpu);
+            self.gpu_target.set(gpu_target);
+            self.gpu_batch_text.set(cfg.gpu_batch_text.clone());
+            self.cpu_threads_text.set(cfg.cpu_threads_text.clone());
+            self.error_message.set(None);
+            self.status_message
+                .set(format!("Loaded {source_label}: {}", cfg.summary()));
+        });
+    }
+
+    /// Saves the last executed run under the user-supplied name in `save_run_name` for reuse.
+    /// Updating an existing preset with the same name (case-insensitive) refreshes it in place.
+    pub fn save_last_run_preset(&self) {
+        let Some(last) = self.last_run_config.get_untracked() else {
+            self.error_message.set(Some(
+                "No completed or active run yet - start a search before saving the last run"
+                    .to_owned(),
+            ));
+            return;
+        };
+
+        let raw_name = self.save_run_name.get_untracked();
+        let trimmed: String = raw_name
+            .trim()
+            .chars()
+            .take(MAX_RUN_PRESET_NAME_LEN)
+            .collect();
+        if trimmed.is_empty() {
+            self.error_message
+                .set(Some("Enter a name to save the last run".to_owned()));
+            return;
+        }
+
+        let include_pass = self.save_run_include_passphrases.get_untracked();
+        let config = if include_pass {
+            last
+        } else {
+            last.without_passphrases()
+        };
+        let saved_at = utc_hms_now();
+        let key_lower = trimmed.to_ascii_lowercase();
+        let mut replaced = false;
+
+        self.saved_runs.update(|list| {
+            if let Some(pos) = list
+                .iter()
+                .position(|p| p.name.to_ascii_lowercase() == key_lower)
+            {
+                let mut existing = list.remove(pos);
+                existing.name = trimmed.clone();
+                existing.saved_at = saved_at.clone();
+                existing.config = config.clone();
+                list.insert(0, existing);
+                replaced = true;
+            } else {
+                let id = self.next_preset_id.fetch_add(1, Ordering::Relaxed);
+                list.insert(
+                    0,
+                    SavedRunPreset {
+                        id,
+                        name: trimmed.clone(),
+                        saved_at: saved_at.clone(),
+                        config: config.clone(),
+                    },
+                );
+                if list.len() > MAX_SAVED_RUNS {
+                    list.truncate(MAX_SAVED_RUNS);
+                }
+            }
+        });
+
+        batch(|| {
+            self.save_run_name.set(String::new());
+            self.error_message.set(None);
+            self.status_message.set(if replaced {
+                format!("Updated saved run \"{trimmed}\" ({})", config.summary())
+            } else {
+                format!("Saved last run as \"{trimmed}\" ({})", config.summary())
+            });
+        });
+        self.persist_settings();
+    }
+
+    /// Loads a named saved run preset by its stable `id` back into the configuration sidebar.
+    pub fn load_saved_run(&self, id: u64) {
+        let found = self
+            .saved_runs
+            .with_untracked(|list| list.iter().find(|p| p.id == id).cloned());
+        if let Some(preset) = found {
+            self.apply_run_config(&preset.config, &format!("saved run \"{}\"", preset.name));
+        }
+    }
+
+    /// Deletes a named saved run preset by its stable `id` and persists the updated list.
+    pub fn delete_saved_run(&self, id: u64) {
+        let mut removed_name = None;
+        self.saved_runs.update(|list| {
+            if let Some(pos) = list.iter().position(|p| p.id == id) {
+                removed_name = Some(list.remove(pos).name);
+            }
+        });
+        if let Some(name) = removed_name {
+            self.status_message
+                .set(format!("Deleted saved run \"{name}\""));
+            self.persist_settings();
+        }
+    }
+
+    /// Reloads the exact configuration from a past `Run #N` group shown in Live Matches.
+    pub fn reuse_run_group(&self, run_id: u32) {
+        let found = self.live_runs.with_untracked(|runs| {
+            runs.iter()
+                .find(|r| r.run_id == run_id)
+                .map(|r| r.config.clone())
+        });
+        if let Some(cfg) = found {
+            self.apply_run_config(&cfg, &format!("Run #{run_id}"));
+        }
     }
 
     /// Validates configuration and starts a background GPU or CPU vanity search as a distinct
@@ -1596,6 +1993,7 @@ impl AppController {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let force_stopped = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SearchStats::new());
         let pending_matches: Arc<Mutex<VecDeque<Wallet>>> = Arc::new(Mutex::new(VecDeque::new()));
         let finished: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
@@ -1603,6 +2001,7 @@ impl AppController {
         let active = Arc::new(ActiveRun {
             run_id,
             stop: Arc::clone(&stop),
+            force_stopped: Arc::clone(&force_stopped),
             stats: Arc::clone(&stats),
             pending_matches: Arc::clone(&pending_matches),
             finished: Arc::clone(&finished),
@@ -1611,6 +2010,9 @@ impl AppController {
         if let Ok(mut guard) = self.active_run.lock() {
             *guard = Some(Arc::clone(&active));
         }
+
+        let run_config = self.snapshot_current_run_config(true);
+        let my_search_gen = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
         let new_group = LiveRunGroup {
             run_id,
@@ -1621,6 +2023,7 @@ impl AppController {
             target_limit: limit,
             is_running: true,
             checked_count: 0,
+            config: run_config.clone(),
             entries: Vec::new(),
         };
 
@@ -1632,6 +2035,7 @@ impl AppController {
             self.active_limit.set(limit);
             self.rate_per_sec.set(0.0);
             self.elapsed_ms.set(0);
+            self.last_run_config.set(Some(run_config));
             self.active_tab.set(ResultsTab::LiveMatches);
             self.live_runs.update(|runs| {
                 runs.insert(0, new_group);
@@ -1642,6 +2046,7 @@ impl AppController {
             self.status_message
                 .set(format!("Run #{run_id} active on {engine_label}..."));
         });
+        self.persist_settings();
 
         self.ensure_anim_loop();
 
@@ -1653,7 +2058,13 @@ impl AppController {
             };
 
             let pending_cb = Arc::clone(&pending_matches);
+            let force_cb = Arc::clone(&force_stopped);
             let on_match = move |wallet: Wallet| {
+                // Never record late matches after an explicit force-stop (natural limit hits still
+                // complete `on_match` cleanly because `claim_match_slot` sets `stop`, not `force_stopped`).
+                if force_cb.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(store) = &store_lock
                     && let Ok(guard) = store.lock()
                 {
@@ -1691,9 +2102,13 @@ impl AppController {
         });
 
         let ctrl = self.clone();
-        spawn(async move {
+        let search_gen = Arc::clone(&self.search_gen);
+        self.spawn_owned(async move {
             loop {
-                timer(Duration::from_millis(100)).await;
+                timer(Duration::from_millis(80)).await;
+                if search_gen.load(Ordering::Acquire) != my_search_gen {
+                    break;
+                }
 
                 let mut drained = Vec::new();
                 if let Ok(mut q) = active.pending_matches.lock() {
@@ -1774,14 +2189,71 @@ impl AppController {
         });
     }
 
-    /// Signals the active search worker to stop cleanly.
+    /// Force-stops the active search immediately: signals the GPU/CPU worker to abort on its
+    /// next check, detaches the polling loop, stops the live search animation, drains any
+    /// already-verified matches, and unlocks the UI synchronously in 0 ms.
     pub fn stop_search(&self) {
-        if let Ok(guard) = self.active_run.lock()
-            && let Some(active) = guard.as_ref()
-        {
-            active.stop.store(true, Ordering::Release);
+        self.search_gen.fetch_add(1, Ordering::AcqRel);
+        if !self.anim_previewing.get_untracked() {
+            self.anim_gen.fetch_add(1, Ordering::AcqRel);
         }
-        self.status_message.set("Stopping search...".to_owned());
+
+        let taken = self.active_run.lock().ok().and_then(|mut g| g.take());
+        if let Some(active) = taken {
+            active.force_stopped.store(true, Ordering::Release);
+            active.stop.store(true, Ordering::Release);
+
+            let mut drained = Vec::new();
+            if let Ok(mut q) = active.pending_matches.lock() {
+                while let Some(w) = q.pop_front() {
+                    drained.push(w);
+                }
+            }
+
+            let checked = active.stats.checked();
+            let matched = active.stats.matched();
+            let rate = active.stats.rate_per_sec();
+            let elapsed_ms = active.stats.elapsed().as_millis() as u64;
+            let active_id = active.run_id;
+            let has_new = !drained.is_empty();
+
+            batch(|| {
+                self.running.set(false);
+                self.checked.set(checked);
+                self.matched.set(matched);
+                self.rate_per_sec.set(rate);
+                self.elapsed_ms.set(elapsed_ms);
+                self.live_runs.update(|runs| {
+                    if let Some(group) = runs.iter_mut().find(|r| r.run_id == active_id) {
+                        group.checked_count = checked;
+                        for wallet in drained {
+                            if group.entries.len() < MAX_ENTRIES_PER_RUN {
+                                let next_idx = group.entries.len() + 1;
+                                group.entries.push(LiveMatchEntry {
+                                    index_in_run: next_idx,
+                                    wallet,
+                                });
+                            }
+                        }
+                        group.is_running = false;
+                    }
+                });
+                self.status_message.set(format!(
+                    "Run #{active_id} Force-stopped: {matched} match(es) across {} checked ({})",
+                    crate::format::format_count(checked),
+                    crate::format::format_rate(rate),
+                ));
+            });
+
+            if has_new {
+                self.refresh_vault();
+            }
+        } else {
+            batch(|| {
+                self.running.set(false);
+                self.status_message.set("Search stopped".to_owned());
+            });
+        }
     }
 }
 
