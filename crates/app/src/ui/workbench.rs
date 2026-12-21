@@ -1664,13 +1664,13 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
             .child(
                 view()
                     .w_full()
-                    .h(px(62.0))
+                    .h(px(70.0))
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
                     .bg(colors::INSET)
                     .overflow_hidden()
-                    .child(search_animation_preview(style, anim_phase, 146.0, 60.0)),
+                    .child(search_animation_preview(style, anim_phase, 150.0, 68.0)),
             )
             .child(
                 text(style.label())
@@ -1788,8 +1788,8 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                     .gap_3()
                     .child(
                         view()
-                            .w(px(228.0))
-                            .h(px(86.0))
+                            .w(px(326.0))
+                            .h(px(108.0))
                             .rounded(px(radius::INSET))
                             .border_curve(BorderCurve::Continuous)
                             .border_1()
@@ -1798,7 +1798,9 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
-                            .child(search_animation_canvas(anim_style, anim_phase, 224.0, 82.0)),
+                            .child(search_animation_canvas(
+                                anim_style, anim_phase, 320.0, 104.0,
+                            )),
                     )
                     .child(
                         view()

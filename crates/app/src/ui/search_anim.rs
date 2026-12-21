@@ -1,21 +1,13 @@
-//! Native 2D Canvas search animations (v2) rendered at 30 fps while vanity grinding is active.
+//! Native 2D Canvas search animations (v3 - Razor-Sharp High-Contrast Edition) rendered at 30 fps
+//! while vanity grinding is active.
 //!
-//! Every animation shares an OpenSwap-inspired layered atmosphere:
-//! - A subtle radial spotlight glow beneath the active scanning zone.
-//! - A continuous parallax stream of authentic, valid hexadecimal EVM vanity prefixes (`0xC0DE`,
-//!   `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xBADE`, `0xF00D`, `0xFADE`, `0x0000`, `0x0101`,
-//!   ...) passing through the background as though being actively scanned.
-//! - Smooth left/right edge fade vignettes so cards and hex prefixes enter and exit seamlessly.
-//!
-//! Four Day/Night-adaptive foreground styles:
-//! 1. [`SearchAnimStyle::PageScanner`]: Continuous conveyor of wallet cards packed with real EVM
-//!    hex prefixes gliding seamlessly beneath a hovering magnifying lens.
-//! 2. [`SearchAnimStyle::RadarSweep`]: Concentric cryptographic sonar scope with rotating sweep
-//!    beam and pinging candidate address blips.
-//! 3. [`SearchAnimStyle::OrbitalPrism`]: 3D-projected rotating Ethereum octahedron framed by
-//!    counter-rotating tilted orbital rings and hash sparks.
-//! 4. [`SearchAnimStyle::HexTumbler`]: Cascading vertical hex-reel columns tumbling live EVM
-//!    vanity hex prefixes through a glowing horizontal lock-on scanline.
+//! Designed so users can clearly read real hexadecimal (`0-9`, `A-F`) EVM vanity prefixes
+//! (`0xC0DE`, `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xBADE`, `0xF00D`, `0xFADE`, `0x0000`,
+//! `0x0101`, ...) in motion across all four animations:
+//! - Integer-pixel snapped bold monospace text (`11-12px` in the live banner) for tack-sharp glyphs.
+//! - High-contrast Day/Night-adaptive foreground & background opacity curves.
+//! - OpenSwap-inspired radial spotlight glow and smooth left/right edge fade vignettes.
+//! - Scanline brackets drawn cleanly BEHIND locked text in Hex Tumbler so glyphs stay unobstructed.
 
 use std::f32::consts::{PI, TAU};
 
@@ -29,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use super::theme::colors;
 
 /// Curated 48-entry catalog of catchy, 100% valid hexadecimal (`0-9`, `A-F`) EVM vanity address
-/// beginnings rendered across the background stream, Page Scanner cards, and Hex Tumbler reels.
+/// beginnings rendered across the background stream, Page Scanner cards, Radar blips, and Hex
+/// Tumbler reels.
 pub const VANITY_BG_PREFIXES: [&str; 48] = [
     "0xC0DE", "0xC0FFEE", "0xFEED", "0xBABE", "0xDEAD", "0xBADE", "0xF00D", "0xFADE", "0x0000",
     "0x0101", "0xBEEF", "0xCAFE", "0xFACE", "0xACED", "0xBEAD", "0xDEED", "0xC001", "0xABBA",
@@ -43,14 +36,14 @@ pub const VANITY_BG_PREFIXES: [&str; 48] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SearchAnimStyle {
-    /// Continuous wallet card conveyor filled with live EVM hex codes beneath a glass lens (default).
+    /// Continuous wallet card conveyor filled with sharp EVM hex codes beneath a crystal lens (default).
     #[default]
     PageScanner,
-    /// Concentric cryptographic sonar radar sweep with live candidate blips.
+    /// Concentric cryptographic sonar radar sweep with live hex-labeled candidate blips.
     RadarSweep,
-    /// Rotating 3D Ethereum octahedron core with tilted counter-rotating orbital rings.
+    /// Rotating 3D Ethereum octahedron core over a sharp streaming EVM hex backdrop.
     OrbitalPrism,
-    /// Cascading vertical hex-reel columns tumbling live EVM vanity hex prefixes through a scanline.
+    /// Cascading vertical hex-reel columns tumbling sharp EVM hex prefixes through a lock-on band.
     HexTumbler,
 }
 
@@ -90,12 +83,16 @@ impl SearchAnimStyle {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::PageScanner => {
-                "Continuous hex-code wallet cards illuminated beneath a magnifying lens"
+                "Sharp EVM hex-code wallet cards gliding briskly beneath a magnifying lens"
             }
-            Self::RadarSweep => "Concentric sonar sweep beam pinging candidate address blips",
-            Self::OrbitalPrism => "3D rotating Ethereum octahedron inside tilted orbital rings",
+            Self::RadarSweep => {
+                "Concentric sonar sweep pinging hex-labeled candidate blips over live stream"
+            }
+            Self::OrbitalPrism => {
+                "3D rotating Ethereum octahedron framed over streaming EVM hex candidates"
+            }
             Self::HexTumbler => {
-                "Cascading EVM hex-prefix reels swept by a glowing lock-on scanline"
+                "Cascading EVM hex-prefix reels framed by a high-contrast lock-on scanner"
             }
         }
     }
@@ -149,7 +146,7 @@ fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> 
         .line_cap(LineCap::Round)
         .line_join(LineJoin::Round);
 
-    // 1. Shared OpenSwap-inspired radial glow + continuously streaming EVM vanity hex backdrop
+    // 1. Shared OpenSwap-inspired radial glow + crisp readable streaming EVM vanity hex backdrop
     p = draw_vanity_hex_backdrop(p, phase, w, h, style);
 
     // 2. Foreground scanning animation
@@ -160,13 +157,13 @@ fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> 
         SearchAnimStyle::HexTumbler => draw_hex_tumbler(p, phase, w, h),
     };
 
-    // 3. Shared OpenSwap-inspired smooth left/right edge fade vignettes
+    // 3. Smooth OpenSwap-inspired edge fade vignettes (kept narrow so central hex text is 100% sharp)
     draw_edge_fade(p, w, h)
 }
 
-/// Draws the ambient radial spotlight glow and multi-lane parallax stream of catchy EVM vanity
-/// hex prefixes (`0xC0DE`, `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xBADE`, `0x0000`, ...)
-/// behind every search animation so candidates appear continuously scanned in the background.
+/// Draws the ambient radial spotlight glow and crisp, readable multi-lane parallax stream of
+/// catchy EVM vanity hex prefixes (`0xC0DE`, `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xBADE`,
+/// `0xF00D`, `0x0000`, `0x0101`, ...) behind every search animation.
 fn draw_vanity_hex_backdrop(
     mut p: Painter,
     phase: f32,
@@ -176,40 +173,40 @@ fn draw_vanity_hex_backdrop(
 ) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
-    let faint = color(colors::FAINT);
+    let muted = color(colors::MUTED);
 
     // Subtle OpenSwap-inspired radial ambient spotlight centered behind the scanner
     let cx = w * 0.5;
     let cy = h * 0.5;
-    let glow_r = w.max(h) * 0.58;
+    let glow_r = w.max(h) * 0.55;
     let spotlight = CanvasGradient::radial(
         point(px(cx), px(cy)),
         px(2.0),
         point(px(cx), px(cy)),
         px(glow_r),
     )
-    .add_color_stop(Percentage(0.0), accent.opacity(0.16))
-    .add_color_stop(Percentage(0.48), info.opacity(0.07))
+    .add_color_stop(Percentage(0.0), accent.opacity(0.14))
+    .add_color_stop(Percentage(0.50), info.opacity(0.06))
     .add_color_stop(Percentage(1.0), accent.opacity(0.0));
 
     p = p.fill_style(spotlight).fill_rect(0.0, 0.0, w, h);
 
-    let compact = h < 66.0;
+    let compact = h < 80.0;
     let font_spec = if compact {
-        "600 8px monospace"
+        "700 8.5px monospace"
     } else {
-        "600 9.5px monospace"
+        "700 10.5px monospace"
     };
-    let token_pitch = if compact { 44.0_f32 } else { 54.0_f32 };
+    let token_pitch = if compact { 52.0_f32 } else { 70.0_f32 };
 
-    // Keep Page Scanner & Hex Tumbler backdrops softer so foreground hex codes pop cleanly
+    // High-contrast readable background stream (subtle behind cards/reels, crisp behind radar/prism)
     let base_alpha = match style {
-        SearchAnimStyle::PageScanner => 0.20_f32,
-        SearchAnimStyle::HexTumbler => 0.22_f32,
-        SearchAnimStyle::RadarSweep | SearchAnimStyle::OrbitalPrism => 0.34_f32,
+        SearchAnimStyle::PageScanner => 0.42_f32,
+        SearchAnimStyle::HexTumbler => 0.40_f32,
+        SearchAnimStyle::RadarSweep | SearchAnimStyle::OrbitalPrism => 0.58_f32,
     };
 
-    let lanes: [(f32, f32, i64); 3] = [(0.14, 0.55, 0), (0.50, 0.75, 17), (0.86, 0.65, 31)];
+    let lanes: [(f32, f32, i64); 3] = [(0.11, 0.55, 0), (0.50, 0.75, 17), (0.89, 0.65, 31)];
 
     p = p
         .font(font_spec)
@@ -224,29 +221,29 @@ fn draw_vanity_hex_backdrop(
         {
             continue;
         }
-        let y = h * y_frac;
+        let y = (h * y_frac).round();
         let total_slots = phase * speed;
         let base_slot = total_slots.floor() as i64;
         let frac = total_slots.fract();
 
         for local in -1..=visible_tokens {
-            let x = (local as f32 - frac) * token_pitch;
-            if x + token_pitch < -8.0 || x > w + 8.0 {
+            let x = ((local as f32 - frac) * token_pitch).round();
+            if x + token_pitch < -10.0 || x > w + 10.0 {
                 continue;
             }
             let stream_id = base_slot + local;
             let label = prefix_for_slot(stream_id * 3 + salt);
 
-            let center_dist = ((x + token_pitch * 0.45) - cx).abs() / (w * 0.52).max(1.0);
+            let center_dist = ((x + token_pitch * 0.42) - cx).abs() / (w * 0.54).max(1.0);
             let boost = (1.0 - center_dist).clamp(0.0, 1.0);
-            let is_special = stream_id.rem_euclid(5) == 0;
+            let is_special = stream_id.rem_euclid(4) == 0;
 
-            let col = if is_special && boost > 0.35 {
-                accent.opacity(base_alpha + boost * 0.32)
-            } else if stream_id.rem_euclid(7) == 0 && boost > 0.30 {
-                info.opacity(base_alpha + boost * 0.26)
+            let col = if is_special && boost > 0.25 {
+                accent.opacity((base_alpha + boost * 0.42).min(0.96))
+            } else if stream_id.rem_euclid(5) == 0 && boost > 0.25 {
+                info.opacity((base_alpha + boost * 0.36).min(0.92))
             } else {
-                faint.opacity(base_alpha * 0.72 + boost * 0.14)
+                muted.opacity((base_alpha * 0.85 + boost * 0.22).min(0.82))
             };
 
             p = p.fill_color(col).fill_text(label, x, y);
@@ -256,10 +253,10 @@ fn draw_vanity_hex_backdrop(
     p
 }
 
-/// Draws smooth OpenSwap-style edge fade vignettes on the left and right edges of the viewport.
+/// Draws smooth OpenSwap-style edge fade vignettes on the outer left/right edges of the viewport.
 fn draw_edge_fade(p: Painter, w: f32, h: f32) -> Painter {
     let inset = color(colors::INSET);
-    let fade_w = (w * 0.14).clamp(12.0, 34.0);
+    let fade_w = (w * 0.09).clamp(10.0, 26.0);
 
     let left_grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(fade_w), px(0.0)))
         .add_color_stop(Percentage(0.0), inset)
@@ -275,35 +272,35 @@ fn draw_edge_fade(p: Painter, w: f32, h: f32) -> Painter {
         .fill_rect(w - fade_w, 0.0, fade_w, h)
 }
 
-/// Page Scanner (v2): continuous persistent-ID conveyor of wallet cards packed with 3 rows of
-/// real EVM vanity hex codes (`0xC0DE`, `0xF00D`, `0xDEAD`, `0xBADE`, `0xC0FFEE`, ...) gliding
-/// seamlessly right-to-left beneath a hovering magnifying lens.
+/// Page Scanner (v3): brisk, continuous persistent-ID conveyor of crisp high-contrast wallet cards
+/// packed with 3 rows of sharp EVM vanity hex codes (`0xC0DE`, `0xF00D`, `0xDEAD`, `0xBADE`,
+/// `0xC0FFEE`, ...) gliding seamlessly beneath a crystal-clear magnifying lens.
 fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let surface = color(colors::SURFACE);
     let border = color(colors::BORDER);
     let muted = color(colors::MUTED);
-    let faint = color(colors::FAINT);
     let text_col = color(colors::TEXT);
 
-    let cy = h * 0.50;
-    let compact = h < 66.0;
+    let cy = (h * 0.50).round();
+    let compact = h < 80.0;
 
     // Subtle track rails framing the continuous card conveyor
+    let rail_dy = (h * 0.37).round();
     p = p
-        .stroke_color(border.opacity(0.36))
+        .stroke_color(border.opacity(0.45))
         .line_width(1.0)
         .begin_path()
-        .move_to(4.0, cy - h * 0.36)
-        .line_to(w - 4.0, cy - h * 0.36)
-        .move_to(4.0, cy + h * 0.36)
-        .line_to(w - 4.0, cy + h * 0.36)
+        .move_to(4.0, cy - rail_dy)
+        .line_to(w - 4.0, cy - rail_dy)
+        .move_to(4.0, cy + rail_dy)
+        .line_to(w - 4.0, cy + rail_dy)
         .stroke();
 
-    // Roomier cards so all 3 lines of real EVM hex codes stay razor-sharp and readable
-    let card_w = (w * 0.30).clamp(44.0, 74.0);
-    let card_h = (h * 0.62).clamp(36.0, 58.0);
+    // Generous, crisp cards so all 3 lines of bold EVM hex codes stay razor-sharp
+    let card_w = (w * 0.30).clamp(54.0, 96.0);
+    let card_h = (h * 0.66).clamp(42.0, 70.0);
     let pitch = card_w + 10.0;
 
     let total_cards = phase * 1.25;
@@ -311,85 +308,84 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let frac = total_cards.fract();
     let visible_slots = ((w / pitch).ceil() as i64) + 2;
 
-    // Energetic seamless orbital hover of the magnifying glass matching the brisker scan speed
+    // Energetic seamless orbital hover of the magnifying glass matching the brisk scan speed
     let lens_cx = w * 0.50 + (phase * TAU).sin() * (w * 0.05);
     let lens_cy = cy - 1.5 + (phase * TAU).cos() * (h * 0.045);
-    let lens_r = (h * 0.33).clamp(16.0, 29.0);
+    let lens_r = (h * 0.34).clamp(18.0, 34.0);
 
     let card_font = if compact {
-        "700 7.5px monospace"
-    } else {
         "700 9px monospace"
+    } else {
+        "700 11.5px monospace"
     };
     p = p
         .font(card_font)
         .text_align(CanvasTextAlign::Left)
         .text_baseline(CanvasTextBaseline::Middle);
 
-    let row_y_fracs: [f32; 3] = [0.24, 0.52, 0.80];
+    let row_y_fracs: [f32; 3] = [0.22, 0.51, 0.80];
 
     for slot in -1..=visible_slots {
-        let base_x = (slot as f32 - frac) * pitch;
+        let base_x = ((slot as f32 - frac) * pitch).round();
         if base_x + card_w < -6.0 || base_x > w + 6.0 {
             continue;
         }
         let card_id = base_id + slot;
-        let card_y = cy - card_h * 0.5;
+        let card_y = (cy - card_h * 0.5).round();
         let card_cx = base_x + card_w * 0.5;
 
-        let edge_fade = ((card_cx / (w * 0.14)).min((w - card_cx) / (w * 0.14))).clamp(0.15, 1.0);
+        let edge_fade = ((card_cx / (w * 0.11)).min((w - card_cx) / (w * 0.11))).clamp(0.25, 1.0);
         let dist = ((card_cx - lens_cx).powi(2) + (cy - lens_cy).powi(2)).sqrt();
-        let focus = (1.0 - dist / (lens_r * 1.50)).clamp(0.0, 1.0);
+        let focus = (1.0 - dist / (lens_r * 1.52)).clamp(0.0, 1.0);
         let is_hit_card = card_id.rem_euclid(2) == 0;
 
-        let card_fill = surface.opacity((0.80 + focus * 0.18) * edge_fade);
-        let card_stroke = if focus > 0.25 {
+        // High-contrast solid card surface so hex glyphs pop cleanly against the backdrop
+        let card_fill = surface.opacity((0.92 + focus * 0.08) * edge_fade);
+        let card_stroke = if focus > 0.22 {
             if is_hit_card { accent } else { info }
         } else {
             border
         };
 
-        // Card shell
         p = p
             .fill_color(card_fill)
             .begin_path()
-            .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(5.5))
+            .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(6.0))
             .fill()
-            .stroke_color(card_stroke.opacity((0.45 + focus * 0.55) * edge_fade))
-            .line_width(1.1 + focus * 0.85)
+            .stroke_color(card_stroke.opacity((0.65 + focus * 0.35) * edge_fade))
+            .line_width(1.2 + focus * 0.9)
             .begin_path()
-            .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(5.5))
+            .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(6.0))
             .stroke();
 
-        let pad_x = 5.5;
-        let inner_w = (card_w - pad_x * 2.0).max(10.0);
+        let pad_x = 7.0;
+        let inner_w = (card_w - pad_x * 2.0).max(14.0);
 
-        // Three lines of authentic EVM vanity hex prefixes per card (replacing all plain bars)
         for (row_idx, y_frac) in row_y_fracs.into_iter().enumerate() {
-            let row_y = card_y + card_h * y_frac;
+            let row_y = (card_y + card_h * y_frac).round();
             let hex_code = prefix_for_slot(card_id * 3 + row_idx as i64);
 
-            // Illuminate the row closest to the magnifying lens center most brightly
             let row_dist = ((card_cx - lens_cx).powi(2) + (row_y - lens_cy).powi(2)).sqrt();
             let row_focus = (1.0 - row_dist / (lens_r * 1.38)).clamp(0.0, 1.0);
 
-            let row_col = if row_focus > 0.34 {
+            // Crisp high-contrast text both inside AND outside the lens
+            let row_col = if row_focus > 0.30 {
                 if row_idx == 1 || is_hit_card {
-                    accent.opacity((0.62 + row_focus * 0.38) * edge_fade)
+                    accent.opacity(edge_fade)
                 } else {
-                    info.opacity((0.58 + row_focus * 0.42) * edge_fade)
+                    info.opacity(edge_fade)
                 }
-            } else if focus > 0.20 {
-                text_col.opacity((0.55 + focus * 0.30) * edge_fade)
+            } else if focus > 0.15 {
+                text_col.opacity((0.86 + focus * 0.14) * edge_fade)
             } else if row_idx == 0 {
-                muted.opacity(0.76 * edge_fade)
+                text_col.opacity(0.82 * edge_fade)
             } else {
-                faint.opacity(0.62 * edge_fade)
+                muted.opacity(0.92 * edge_fade)
             };
 
             p = p.fill_color(row_col).fill_text_max_width(
                 hex_code,
-                base_x + pad_x,
+                (base_x + pad_x).round(),
                 row_y,
                 px(inner_w),
             );
@@ -400,12 +396,12 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let angle = 0.74_f32;
     let h_start_x = lens_cx + angle.cos() * (lens_r + 1.0);
     let h_start_y = lens_cy + angle.sin() * (lens_r + 1.0);
-    let h_end_x = lens_cx + angle.cos() * (lens_r + lens_r * 0.70);
-    let h_end_y = lens_cy + angle.sin() * (lens_r + lens_r * 0.70);
+    let h_end_x = lens_cx + angle.cos() * (lens_r + lens_r * 0.65);
+    let h_end_y = lens_cy + angle.sin() * (lens_r + lens_r * 0.65);
 
     p = p
-        .stroke_color(text_col.opacity(0.92))
-        .line_width(4.2)
+        .stroke_color(text_col.opacity(0.95))
+        .line_width(4.4)
         .begin_path()
         .move_to(h_start_x, h_start_y)
         .line_to(h_end_x, h_end_y)
@@ -417,33 +413,34 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .line_to(h_end_x, h_end_y)
         .stroke();
 
-    // Translucent tinted glass disc + crisp metallic rim + specular glare arc
+    // Ultra-clear glass lens tint (low opacity so text underneath stays 100% razor-sharp)
     p = p
-        .fill_color(accent.opacity(0.11))
+        .fill_color(accent.opacity(0.07))
         .begin_path()
         .arc(lens_cx, lens_cy, lens_r, 0.0, TAU)
         .fill()
-        .stroke_color(text_col.opacity(0.92))
-        .line_width(2.4)
+        .stroke_color(text_col.opacity(0.95))
+        .line_width(2.5)
         .begin_path()
         .arc(lens_cx, lens_cy, lens_r, 0.0, TAU)
         .stroke()
-        .stroke_color(muted.opacity(0.85))
-        .line_width(1.4)
+        .stroke_color(muted.opacity(0.75))
+        .line_width(1.3)
         .begin_path()
-        .arc(lens_cx, lens_cy, lens_r * 0.68, PI * 1.12, PI * 1.48)
+        .arc(lens_cx, lens_cy, lens_r * 0.72, PI * 1.12, PI * 1.44)
         .stroke();
 
     p
 }
 
-/// Radar Sweep: concentric sonar scope with rotating beam and candidate hash blips over the
-/// streaming EVM vanity prefix backdrop.
+/// Radar Sweep (v3): concentric sonar scope with rotating beam and sharp hex-labeled candidate
+/// blips pinging over the crisp streaming EVM vanity prefix backdrop.
 fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let border = color(colors::BORDER);
     let faint = color(colors::FAINT);
+    let compact = h < 80.0;
 
     let cx = w * 0.5;
     let cy = h * 0.5;
@@ -452,14 +449,14 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
 
     for frac in [0.35_f32, 0.68, 1.0] {
         p = p
-            .stroke_color(border.opacity(0.72))
+            .stroke_color(border.opacity(0.76))
             .line_width(1.0)
             .begin_path()
             .arc(cx, cy, max_r * frac, 0.0, TAU)
             .stroke();
     }
     p = p
-        .stroke_color(faint.opacity(0.38))
+        .stroke_color(faint.opacity(0.40))
         .line_width(0.9)
         .begin_path()
         .move_to(cx - max_r, cy)
@@ -470,7 +467,7 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
 
     let pulse_frac = (phase * 0.5).fract();
     let pulse_r = max_r * pulse_frac;
-    let pulse_alpha = (1.0 - pulse_frac) * 0.48;
+    let pulse_alpha = (1.0 - pulse_frac) * 0.50;
     p = p
         .stroke_color(accent.opacity(pulse_alpha))
         .line_width(1.5)
@@ -481,7 +478,7 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     for k in 0..8 {
         let lag = (k as f32) * 0.11;
         let ang = sweep - lag;
-        let alpha = (1.0 - (k as f32) / 8.0).powf(1.8) * 0.45;
+        let alpha = (1.0 - (k as f32) / 8.0).powf(1.8) * 0.46;
         p = p
             .stroke_color(accent.opacity(alpha))
             .line_width(2.6 - (k as f32) * 0.2)
@@ -499,14 +496,24 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .line_to(cx + sweep.cos() * max_r, cy + sweep.sin() * max_r)
         .stroke();
 
-    let blips: [(f32, f32, bool); 5] = [
-        (0.65, 0.55, true),
-        (2.10, 0.80, false),
-        (3.45, 0.46, true),
-        (4.80, 0.74, false),
-        (5.65, 0.60, true),
+    let blips: [(f32, f32, bool, i64); 5] = [
+        (0.65, 0.58, true, 0),
+        (2.10, 0.80, false, 3),
+        (3.45, 0.52, true, 4),
+        (4.80, 0.76, false, 6),
+        (5.65, 0.64, true, 1),
     ];
-    for (ang, dist, is_accent) in blips {
+    let cycle_idx = phase.floor() as i64;
+    p = p
+        .font(if compact {
+            "700 8px monospace"
+        } else {
+            "700 10px monospace"
+        })
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Middle);
+
+    for (ang, dist, is_accent, seed) in blips {
         let delta = (sweep - ang).rem_euclid(TAU);
         let intensity = (1.0 - delta / (PI * 1.15)).clamp(0.0, 1.0);
         if intensity > 0.05 {
@@ -518,10 +525,18 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
                 .begin_path()
                 .arc(bx, by, 5.5 * intensity + 1.5, 0.0, TAU)
                 .fill()
-                .fill_color(col.opacity(0.35 + intensity * 0.65))
+                .fill_color(col.opacity(0.45 + intensity * 0.55))
                 .begin_path()
-                .arc(bx, by, 2.3, 0.0, TAU)
+                .arc(bx, by, 2.5, 0.0, TAU)
                 .fill();
+
+            // Crisp live vanity hex tag flashing next to brightly pinged blips
+            if !compact && intensity > 0.55 {
+                let tag = prefix_for_slot(seed + cycle_idx * 5);
+                p = p
+                    .fill_color(col.opacity((intensity * 1.15).min(1.0)))
+                    .fill_text(tag, (bx + 6.0).round(), by.round());
+            }
         }
     }
 
@@ -531,8 +546,8 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .fill()
 }
 
-/// Orbital Prism: 3D-projected rotating Ethereum octahedron inside tilted orbital rings floating
-/// above the streaming EVM vanity prefix backdrop.
+/// Orbital Prism (v3): 3D-projected rotating Ethereum octahedron inside tilted orbital rings
+/// floating above the crisp streaming EVM vanity prefix backdrop.
 fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
@@ -550,8 +565,8 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         let st = tilt.sin();
 
         let mut path = p
-            .stroke_color(col.opacity(0.42))
-            .line_width(1.35)
+            .stroke_color(col.opacity(0.48))
+            .line_width(1.4)
             .begin_path();
         for s in 0..=36 {
             let a = (s as f32 / 36.0) * TAU;
@@ -573,13 +588,13 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         let sx = cx + ex * ct - ey * st;
         let sy = cy + ex * st + ey * ct;
         p = p
-            .fill_color(col.opacity(0.32))
+            .fill_color(col.opacity(0.35))
             .begin_path()
-            .arc(sx, sy, 5.0, 0.0, TAU)
+            .arc(sx, sy, 5.2, 0.0, TAU)
             .fill()
             .fill_color(col)
             .begin_path()
-            .arc(sx, sy, 2.3, 0.0, TAU)
+            .arc(sx, sy, 2.5, 0.0, TAU)
             .fill();
     }
 
@@ -598,7 +613,7 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let ridge_x = if spin.sin() >= 0.0 { v0x } else { v2x };
 
     p = p
-        .fill_color(accent.opacity(0.26))
+        .fill_color(accent.opacity(0.28))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(left_x, mid_y)
@@ -606,7 +621,7 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .line_to(ridge_x, mid_y)
         .close_path()
         .fill()
-        .fill_color(accent.opacity(0.48))
+        .fill_color(accent.opacity(0.50))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(right_x, mid_y)
@@ -615,7 +630,7 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .close_path()
         .fill();
 
-    p.stroke_color(text_col.opacity(0.90))
+    p.stroke_color(text_col.opacity(0.92))
         .line_width(1.6)
         .begin_path()
         .move_to(cx, top_y)
@@ -635,34 +650,33 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .stroke()
 }
 
-/// Hex Tumbler (v2): cascading vertical hex-reel columns tumbling live EVM vanity hex prefixes
-/// (`0xF00D`, `0xDEAD`, `0xBADE`, `0xC0FFEE`, `0xC0DE`, ...) smoothly through a glowing horizontal
-/// lock-on scanline (replacing all plain placeholder bars with real hex codes).
+/// Hex Tumbler (v3): cascading vertical hex-reel columns tumbling tack-sharp EVM vanity hex
+/// prefixes (`0xF00D`, `0xDEAD`, `0xBADE`, `0xC0FFEE`, `0xC0DE`, ...) smoothly through a framed
+/// lock-on highlight band positioned BEHIND the glyphs so letters are never obscured by a beam.
 fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let surface = color(colors::SURFACE);
     let border = color(colors::BORDER);
     let muted = color(colors::MUTED);
-    let faint = color(colors::FAINT);
+    let text_col = color(colors::TEXT);
 
-    // 3 columns in compact thumbnails, 4 columns in wider banner viewports so every hex prefix
-    // renders at full crisp legibility without crowding.
-    let cols = if w >= 210.0 { 4usize } else { 3usize };
-    let pad_x = 12.0;
+    let compact = h < 80.0;
+    let cols = if w >= 240.0 { 4usize } else { 3usize };
+    let pad_x = 10.0;
     let gap = 6.0;
-    let col_w = ((w - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32)).max(28.0);
-    let pad_y = 7.0;
-    let track_h = (h - pad_y * 2.0).max(20.0);
+    let col_w = ((w - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32)).max(36.0);
+    let pad_y = 6.0;
+    let track_h = (h - pad_y * 2.0).max(24.0);
 
-    let compact = h < 66.0;
     let reel_font = if compact {
-        "700 7.5px monospace"
+        "700 8.5px monospace"
     } else {
-        "700 9px monospace"
+        "700 11.5px monospace"
     };
-    let row_pitch = if compact { 14.5_f32 } else { 18.0_f32 };
-    let scan_y = pad_y + track_h * (0.5 + 0.30 * (phase * TAU * 0.5).sin());
+    let row_pitch = if compact { 16.0_f32 } else { 22.0_f32 };
+    let scan_y = (pad_y + track_h * (0.5 + 0.28 * (phase * TAU * 0.5).sin())).round();
+    let band_h = (row_pitch * 0.92).round();
 
     p = p
         .font(reel_font)
@@ -672,30 +686,47 @@ fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let visible_rows = ((track_h / row_pitch).ceil() as i64) + 2;
 
     for col in 0..cols {
-        let x = pad_x + (col as f32) * (col_w + gap);
-        let col_cx = x + col_w * 0.5;
+        let x = (pad_x + (col as f32) * (col_w + gap)).round();
+        let col_cx = (x + col_w * 0.5).round();
         let slot_bounds = rect_bounds(x, pad_y, col_w, track_h);
 
-        // Recessed translucent reel window
+        // Solid high-contrast reel window so tumbling hex codes remain crisp
         p = p
-            .fill_color(surface.opacity(0.76))
+            .fill_color(surface.opacity(0.92))
             .begin_path()
-            .round_rect(slot_bounds, px(5.0))
+            .round_rect(slot_bounds, px(5.5))
             .fill()
-            .stroke_color(border.opacity(0.68))
-            .line_width(1.0)
+            .stroke_color(border.opacity(0.75))
+            .line_width(1.1)
             .begin_path()
-            .round_rect(slot_bounds, px(5.0))
+            .round_rect(slot_bounds, px(5.5))
             .stroke();
 
-        // Clip tumbling EVM hex prefixes cleanly inside each vertical reel window
         p = p
             .save()
             .begin_path()
-            .round_rect(slot_bounds, px(5.0))
+            .round_rect(slot_bounds, px(5.5))
             .clip();
 
-        // Continuous persistent-ID vertical scroll (staggered speed per reel)
+        // Draw subtle framed lock-on scanner band BEHIND the text (never obscuring letters!)
+        let hi_col = if col % 2 == 0 { accent } else { info };
+        p = p
+            .fill_color(hi_col.opacity(0.16))
+            .begin_path()
+            .round_rect(
+                rect_bounds(x + 2.0, scan_y - band_h * 0.5, col_w - 4.0, band_h),
+                px(3.5),
+            )
+            .fill()
+            .stroke_color(hi_col.opacity(0.75))
+            .line_width(1.2)
+            .begin_path()
+            .move_to(x + 2.0, scan_y - band_h * 0.5)
+            .line_to(x + col_w - 2.0, scan_y - band_h * 0.5)
+            .move_to(x + 2.0, scan_y + band_h * 0.5)
+            .line_to(x + col_w - 2.0, scan_y + band_h * 0.5)
+            .stroke();
+
         let speed = 0.75 + (col as f32) * 0.25;
         let total_rows = phase * speed;
         let base_row = total_rows.floor() as i64;
@@ -703,64 +734,43 @@ fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         let col_salt = (col as i64) * 11;
 
         for r in -1..=visible_rows {
-            // Smooth downward cascade: increasing `frac` moves every token downward continuously
-            let y = pad_y + (r as f32 + frac) * row_pitch;
+            let y = (pad_y + (r as f32 + frac) * row_pitch).round();
             if y < pad_y - row_pitch || y > pad_y + track_h + row_pitch {
                 continue;
             }
             let row_id = base_row - r;
             let code = prefix_for_slot(row_id + col_salt);
             let dist = (y - scan_y).abs();
-            let lit = (1.0 - dist / (row_pitch * 1.15)).clamp(0.0, 1.0);
+            let lit = (1.0 - dist / (row_pitch * 0.95)).clamp(0.0, 1.0);
 
-            // Soft glow pill right behind the hex code crossing the lock-on scanline
-            if lit > 0.45 {
-                let hi_col = if col % 2 == 0 { accent } else { info };
-                p = p
-                    .fill_color(hi_col.opacity((lit - 0.45) * 0.30))
-                    .begin_path()
-                    .round_rect(
-                        rect_bounds(x + 2.5, y - row_pitch * 0.42, col_w - 5.0, row_pitch * 0.84),
-                        px(3.0),
-                    )
-                    .fill();
-            }
-
+            // Tack-sharp high-contrast typography at every position in the reel
             let txt_col = if lit > 0.35 {
-                if col % 2 == 0 {
-                    accent.opacity(0.60 + lit * 0.40)
-                } else {
-                    info.opacity(0.60 + lit * 0.40)
-                }
-            } else if lit > 0.08 {
-                muted.opacity(0.65)
+                hi_col
+            } else if lit > 0.05 {
+                text_col.opacity(0.86)
             } else {
-                faint.opacity(0.55)
+                muted.opacity(0.88)
             };
 
             p = p.fill_color(txt_col).fill_text_max_width(
                 code,
                 col_cx,
                 y,
-                px((col_w - 6.0).max(12.0)),
+                px((col_w - 6.0).max(16.0)),
             );
         }
 
         p = p.restore();
     }
 
-    // Glowing horizontal lock-on scanline sweeping across all reels
-    p.stroke_color(accent.opacity(0.24))
-        .line_width(7.0)
+    // Crisp outer side ticks showing the active lock-on scan row without crossing any text
+    p.stroke_color(accent)
+        .line_width(2.0)
         .begin_path()
-        .move_to(6.0, scan_y)
-        .line_to(w - 6.0, scan_y)
-        .stroke()
-        .stroke_color(accent.opacity(0.92))
-        .line_width(1.5)
-        .begin_path()
-        .move_to(6.0, scan_y)
-        .line_to(w - 6.0, scan_y)
+        .move_to(3.0, scan_y)
+        .line_to(pad_x - 2.0, scan_y)
+        .move_to(w - pad_x + 2.0, scan_y)
+        .line_to(w - 3.0, scan_y)
         .stroke()
 }
 
@@ -812,8 +822,8 @@ mod tests {
     #[test]
     fn page_scanner_slot_mapping_is_continuous_across_integer_boundaries() {
         let pitch = 58.0_f32;
-        let phase_before = 0.799_f32; // total_cards = 0.99875
-        let phase_after = 0.801_f32; // total_cards = 1.00125
+        let phase_before = 0.799_f32;
+        let phase_after = 0.801_f32;
 
         let tc_a = phase_before * 1.25;
         let tc_b = phase_after * 1.25;
