@@ -65,7 +65,7 @@ impl IconTile {
         Self {
             name: name.into_reactive(),
             size: 34.0,
-            tint: Reactive::Static(colors::ACCENT),
+            tint: Reactive::Static(colors::accent()),
             root: view(),
         }
     }
@@ -89,8 +89,8 @@ impl IntoElement for IconTile {
             .rounded(px(sz * 0.3))
             .border_curve(BorderCurve::Continuous)
             .border_1()
-            .border_color(colors::BORDER)
-            .bg(colors::RAISED)
+            .border_color(colors::border())
+            .bg(colors::raised())
             .finish(Finish::Raised)
             .items_center()
             .justify_center()
@@ -120,7 +120,7 @@ impl Card {
     pub(crate) fn new() -> Self {
         Self {
             icon: None,
-            icon_tint: colors::ACCENT,
+            icon_tint: colors::accent(),
             title: None,
             subtitle: None,
             right: None,
@@ -191,10 +191,12 @@ impl IntoElement for Card {
                             text(title)
                                 .text_size(px(14.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .children(self.subtitle.map(|subtitle| {
-                            text(subtitle).text_size(px(12.0)).text_color(colors::MUTED)
+                            text(subtitle)
+                                .text_size(px(12.0))
+                                .text_color(colors::muted())
                         })),
                 )
                 .children(self.right)
@@ -202,11 +204,11 @@ impl IntoElement for Card {
 
         let surface = self
             .root
-            .bg(colors::SURFACE)
+            .bg(colors::surface())
             .rounded(px(radius::CARD))
             .border_curve(BorderCurve::Continuous)
             .border_1()
-            .border_color(colors::BORDER)
+            .border_color(colors::border())
             .p(px(5.0))
             .finish(Finish::Card)
             .children(header);
@@ -258,11 +260,11 @@ impl Default for Inset {
 impl IntoElement for Inset {
     fn into_element(self) -> AnyElement {
         self.root
-            .bg(colors::INSET)
+            .bg(colors::inset())
             .rounded(px(radius::INSET))
             .border_curve(BorderCurve::Continuous)
             .border_1()
-            .border_color(colors::LINE)
+            .border_color(colors::line())
             .finish(Finish::Inset)
             .p(px(self.padding))
             .gap(px(self.gap))
@@ -296,7 +298,7 @@ impl IntoElement for Row {
             .justify_between()
             .gap_3()
             .when(!self.first, |v| {
-                v.pt(px(8.0)).border_t_1().border_t_color(colors::LINE)
+                v.pt(px(8.0)).border_t_1().border_t_color(colors::line())
             })
             .children(self.content)
             .into_element()
@@ -335,7 +337,7 @@ impl IntoElement for Badge {
         let tone = self.tone;
         let fg = tone.clone().map(|t| {
             if t == Tone::Neutral {
-                colors::TEXT
+                colors::text()
             } else {
                 t.color()
             }
@@ -401,20 +403,20 @@ impl IntoElement for Stat {
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(radius::CONTROL))
-            .bg(colors::SURFACE)
+            .bg(colors::surface())
             .border_1()
-            .border_color(colors::LINE)
+            .border_color(colors::line())
             .child(
                 text(self.label)
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors::FAINT),
+                    .text_color(colors::faint()),
             )
             .child(
                 text(self.value)
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(self.tone.map(|t| t.map_or(colors::TEXT, Tone::color)))
+                    .text_color(self.tone.map(|t| t.map_or(colors::text(), Tone::color)))
                     .tabular_nums(),
             )
             .into_element()
@@ -451,32 +453,32 @@ impl ButtonLook {
     fn of(variant: ButtonVariant) -> Self {
         match variant {
             ButtonVariant::Primary => Self {
-                bg: colors::LIGHT,
-                fg: colors::ON_LIGHT,
+                bg: colors::light(),
+                fg: colors::on_light(),
                 finish: Some(Finish::Light),
                 rim: false,
             },
             ButtonVariant::Accent => Self {
-                bg: colors::ACCENT_FILL,
-                fg: colors::ON_ACCENT,
+                bg: colors::accent_fill(),
+                fg: colors::on_accent(),
                 finish: Some(Finish::Accent),
                 rim: false,
             },
             ButtonVariant::Danger => Self {
-                bg: colors::DANGER,
+                bg: colors::danger(),
                 fg: AdaptiveColor::from(rgb(0xffffff)),
                 finish: Some(Finish::Danger),
                 rim: false,
             },
             ButtonVariant::Secondary => Self {
-                bg: colors::RAISED,
-                fg: colors::TEXT,
+                bg: colors::raised(),
+                fg: colors::text(),
                 finish: Some(Finish::Raised),
                 rim: true,
             },
             ButtonVariant::Ghost => Self {
                 bg: AdaptiveColor::TRANSPARENT,
-                fg: colors::TEXT,
+                fg: colors::text(),
                 finish: None,
                 rim: true,
             },
@@ -537,7 +539,7 @@ fn button_surface(surface: View, look: &Reactive<ButtonLook>) -> View {
         Reactive::Static(look) => surface
             .bg(look.bg)
             .when_some(look.finish, |v, f| v.finish(f))
-            .when(look.rim, |v| v.border_1().border_color(colors::BORDER)),
+            .when(look.rim, |v| v.border_1().border_color(colors::border())),
         Reactive::Bound(_) => {
             let is_finish = |f: Finish| look.clone().map(move |l| l.finish == Some(f));
             surface
@@ -547,7 +549,7 @@ fn button_surface(surface: View, look: &Reactive<ButtonLook>) -> View {
                 .style_when(is_finish(Finish::Danger), |v| v.finish(Finish::Danger))
                 .style_when(is_finish(Finish::Raised), |v| v.finish(Finish::Raised))
                 .style_when(look.clone().map(|l| l.rim), |v| {
-                    v.border_1().border_color(colors::BORDER)
+                    v.border_1().border_color(colors::border())
                 })
         }
     }
@@ -626,7 +628,7 @@ impl IntoElement for Meter {
         view()
             .h(px(5.0))
             .rounded(px(2.5))
-            .bg(colors::TRACK)
+            .bg(colors::track())
             .child(
                 view()
                     .w(self
@@ -645,7 +647,7 @@ pub(crate) fn field_label(label: &'static str) -> impl IntoElement {
     text(label)
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(colors::MUTED)
+        .text_color(colors::muted())
 }
 
 /// Tactile inset text field matching gallery surface styling.
@@ -662,12 +664,12 @@ pub(crate) fn styled_input(
         .h(px(34.0))
         .px(px(10.0))
         .border_1()
-        .border_color(colors::BORDER)
+        .border_color(colors::border())
         .rounded(px(radius::CONTROL))
         .border_curve(BorderCurve::Continuous)
-        .bg(colors::SURFACE)
+        .bg(colors::surface())
         .text_size(px(13.0))
-        .text_color(colors::TEXT)
+        .text_color(colors::text())
 }
 
 styled_root!(IconTile, Card, Inset, Row, Button);

@@ -11,7 +11,10 @@ use crate::{
     APP_ID,
     app_icon::AppIconStyle,
     secret_split::{DEFAULT_SPLIT_PARTS, normalize_split_parts},
-    ui::search_anim::SearchAnimStyle,
+    ui::{
+        search_anim::{SearchAnimPalette, SearchAnimStyle},
+        theme::AppTheme,
+    },
 };
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -68,7 +71,9 @@ pub struct AppSettings {
     pub clipboard_clear_secs: u64,
     /// Automatically re-mask revealed seeds/private keys when the app loses focus.
     pub auto_mask_on_blur: bool,
-    /// Dark studio appearance (`true` = dark graphite, `false` = crisp paper light).
+    /// Active desktop color theme (3 Dark themes + 3 Light themes).
+    pub theme: AppTheme,
+    /// Legacy dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: bool,
     /// Selected desktop application icon family (follows Day/Night mode automatically).
     pub app_icon: AppIconStyle,
@@ -76,6 +81,8 @@ pub struct AppSettings {
     pub split_copy_parts: u8,
     /// Selected live search animation displayed while grinding is active.
     pub search_anim: SearchAnimStyle,
+    /// User-configurable Before / Current / After scan-zone animation colors.
+    pub search_anim_colors: SearchAnimPalette,
     /// Automatically rotate to the next search animation on each new search run.
     pub auto_cycle_search_anim: bool,
     /// Whether the left configuration sidebar is collapsed to a slim icon rail.
@@ -91,10 +98,12 @@ impl Default for AppSettings {
             auto_clear_clipboard: true,
             clipboard_clear_secs: DEFAULT_CLIPBOARD_CLEAR_SECS,
             auto_mask_on_blur: true,
+            theme: AppTheme::default(),
             dark_mode: true,
             app_icon: AppIconStyle::default(),
             split_copy_parts: DEFAULT_SPLIT_PARTS,
             search_anim: SearchAnimStyle::default(),
+            search_anim_colors: SearchAnimPalette::default(),
             auto_cycle_search_anim: false,
             sidebar_collapsed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -115,13 +124,28 @@ impl AppSettings {
     /// Loads saved preferences from `path`, falling back to secure defaults when missing or invalid.
     #[must_use]
     pub fn load_from(path: &Path) -> Self {
-        let mut settings: Self = fs::read_to_string(path)
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(_) => return Self::default(),
+        };
+        let has_explicit_theme = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+            .and_then(|v| v.get("theme").cloned())
+            .is_some();
+        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if !has_explicit_theme {
+            // Migrate legacy settings files that only stored `dark_mode`.
+            settings.theme = if settings.dark_mode {
+                AppTheme::Graphite
+            } else {
+                AppTheme::Paper
+            };
+        }
+        settings.dark_mode = settings.theme.is_dark();
         settings.split_copy_parts = normalize_split_parts(settings.split_copy_parts);
         settings.clipboard_clear_secs = clamp_clipboard_clear_secs(settings.clipboard_clear_secs);
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
+        settings.search_anim_colors = settings.search_anim_colors.normalized();
         settings
     }
 
@@ -155,9 +179,12 @@ mod tests {
         assert!(defaults.auto_clear_clipboard);
         assert!(defaults.auto_mask_on_blur);
         assert_eq!(defaults.clipboard_clear_secs, DEFAULT_CLIPBOARD_CLEAR_SECS);
+        assert_eq!(defaults.theme, AppTheme::Graphite);
+        assert!(defaults.dark_mode);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
         assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
+        assert_eq!(defaults.search_anim_colors, SearchAnimPalette::default());
         assert!(!defaults.auto_cycle_search_anim);
         assert!(!defaults.sidebar_collapsed);
         assert_eq!(defaults.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
@@ -170,10 +197,16 @@ mod tests {
             auto_clear_clipboard: true,
             clipboard_clear_secs: 45,
             auto_mask_on_blur: false,
+            theme: AppTheme::Glacier,
             dark_mode: false,
             app_icon: AppIconStyle::RubyShield,
             split_copy_parts: 6,
             search_anim: SearchAnimStyle::OrbitalPrism,
+            search_anim_colors: SearchAnimPalette {
+                before: "violet".to_owned(),
+                current: "#00ffcc".to_owned(),
+                after: "crimson".to_owned(),
+            },
             auto_cycle_search_anim: true,
             sidebar_collapsed: true,
             sidebar_width: 340,
@@ -192,5 +225,12 @@ mod tests {
         let corrupt = dir.path().join("corrupt.json");
         fs::write(&corrupt, "{not valid json").expect("write corrupt");
         assert_eq!(AppSettings::load_from(&corrupt), AppSettings::default());
+
+        // Legacy settings file without `theme` key migrates `dark_mode: false` -> `Paper`.
+        let legacy = dir.path().join("legacy.json");
+        fs::write(&legacy, r#"{"dark_mode": false}"#).expect("write legacy");
+        let migrated = AppSettings::load_from(&legacy);
+        assert_eq!(migrated.theme, AppTheme::Paper);
+        assert!(!migrated.dark_mode);
     }
 }

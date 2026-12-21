@@ -9,7 +9,6 @@ pub mod settings;
 pub mod state;
 pub mod ui;
 
-use nsh_base::tokens_of;
 use nsh_core::{
     element::{Root, desktop::window as app_window},
     prelude::*,
@@ -21,13 +20,12 @@ use crate::{
     ui::{
         controls::{Press, Segmented, Toggle},
         icons::Icon,
+        theme,
     },
 };
 
 /// Application identifier shared with `app/nsh.json` and platform data directories.
 pub const APP_ID: &str = "com.ecclesiavanity.app";
-
-const THEME_JSON: &str = include_str!("../../../app/themes/default.json");
 
 #[native_module("ecclesia_vanity/app")]
 fn native(registry: &mut Registry) {
@@ -71,15 +69,11 @@ pub fn App() -> impl IntoElement {
 #[must_use]
 pub fn root() -> Root {
     let saved = AppSettings::load_from(&AppSettings::default_path());
-    let tokens = tokens_of(Some(THEME_JSON)).unwrap_or_default();
+    theme::set_active_theme(saved.theme);
     Root::of::<App>()
-        .tokens(tokens)
+        .tokens(saved.theme.tokens())
         .app_id(APP_ID)
-        .appearance(if saved.dark_mode {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        })
+        .appearance(saved.theme.appearance())
 }
 
 #[cfg(test)]
@@ -91,8 +85,12 @@ mod tests {
 
     #[test]
     fn headless_workbench_renders_gallery_controls_and_privacy_shield() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
         let mut cfg = EngineConfig::new(root());
         cfg.viewport = Size::new(px(1280.0), px(820.0));
         let mut app = Headless::start(cfg).expect("start headless NSH engine");
@@ -120,22 +118,45 @@ mod tests {
         app.wait_for("Seed Length")
             .expect("shows seed length selector in mnemonic mode");
 
-        // Switch app icon to Ruby Shield and verify Day/Night mode updates the active icon variant.
+        // Switch app icon to Ruby Shield and verify all 6 Dark/Light themes update the active
+        // theme palette and Day/Night OS icon variant live.
         app.press("Ruby Shield").expect("selects Ruby Shield icon");
         assert_eq!(
             app_icon::active_icon_variant().0,
             app_icon::AppIconStyle::RubyShield
         );
-        app.press("Light Mode").expect("switches to Light mode");
+        app.press("Glacier")
+            .expect("switches to Glacier light theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::Glacier);
         assert_eq!(
             app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, false)
         );
-        app.press("Dark Mode").expect("switches back to Dark mode");
+        app.press("Parchment")
+            .expect("switches to Parchment light theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::Parchment);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, false)
+        );
+        app.press("Obsidian")
+            .expect("switches to Obsidian dark theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::Obsidian);
         assert_eq!(
             app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, true)
         );
+        app.press("Ruby Forge")
+            .expect("switches to Ruby Forge dark theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::RubyForge);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true)
+        );
+        app.press("Paper").expect("switches to Paper light theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::Paper);
+        app.press("Graphite").expect("restores Graphite dark theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::Graphite);
         app.press("0xC0DE").expect("restores default Monolith icon");
         assert_eq!(
             app_icon::active_icon_variant().0,
@@ -174,11 +195,19 @@ mod tests {
         app.wait_for(ecclesia_vanity_core::RegexEngine::PcreBackref.detail())
             .expect("displays active PCRE engine capability summary");
 
-        // Global split copy setting & search animation picker.
+        // Global split copy setting, search animation picker, and Before/Current/After colors.
         app.press("Radar Sweep")
             .expect("selects Radar Sweep live search animation");
         app.wait_for("Auto-cycle animation each run")
             .expect("renders auto-cycle animation toggle");
+        app.press("Before color Violet")
+            .expect("sets Before animation color to Violet");
+        app.press("Current color Cyan")
+            .expect("sets Current animation color to Cyan");
+        app.press("After color Crimson")
+            .expect("sets After animation color to Crimson");
+        app.press("Reset")
+            .expect("resets Before/Current/After animation colors to defaults");
 
         // Custom clipboard auto-clear seconds preset + left sidebar shrink/widen/collapse/expand.
         app.press("Set clipboard timer 60s")
@@ -204,6 +233,7 @@ mod tests {
             .expect("restores full sidebar header after expand");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 
@@ -284,27 +314,74 @@ mod tests {
         ctrl.set_sidebar_collapsed(true);
         assert!(ctrl.sidebar_collapsed.get_untracked());
 
-        // Verify persisted settings capture split_copy_parts, search_anim, clipboard delay, and sidebar state.
+        // Verify 6-theme switching remembers last dark & light theme and persists cleanly.
+        ctrl.set_theme(theme::AppTheme::RubyForge);
+        assert_eq!(ctrl.theme.get_untracked(), theme::AppTheme::RubyForge);
+        assert!(ctrl.dark_mode.get_untracked());
+        ctrl.set_theme(theme::AppTheme::Parchment);
+        assert_eq!(ctrl.theme.get_untracked(), theme::AppTheme::Parchment);
+        assert!(!ctrl.dark_mode.get_untracked());
+        ctrl.toggle_appearance();
+        assert_eq!(
+            ctrl.theme.get_untracked(),
+            theme::AppTheme::RubyForge,
+            "quick Dark/Light toggle restores last selected dark theme"
+        );
+        ctrl.toggle_appearance();
+        assert_eq!(
+            ctrl.theme.get_untracked(),
+            theme::AppTheme::Parchment,
+            "quick Dark/Light toggle restores last selected light theme"
+        );
+
+        // Verify customizable Before/Current/After animation colors (preset, hex, and reset).
+        ctrl.set_anim_color(ui::search_anim::AnimColorSlot::Before, "violet");
+        ctrl.set_anim_color_text(
+            ui::search_anim::AnimColorSlot::Current,
+            "#00FFCC".to_owned(),
+        );
+        ctrl.set_anim_color(ui::search_anim::AnimColorSlot::After, "crimson");
+        let pal = ctrl.search_anim_colors.get_untracked();
+        assert_eq!(pal.before, "violet");
+        assert_eq!(pal.current, "#00ffcc");
+        assert_eq!(pal.after, "crimson");
+
+        // Verify persisted settings capture split_copy_parts, theme, animation colors, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
         assert_eq!(reloaded.split_copy_parts, 5);
+        assert_eq!(reloaded.theme, theme::AppTheme::Parchment);
+        assert!(!reloaded.dark_mode);
         assert_eq!(
             reloaded.search_anim,
             ui::search_anim::SearchAnimStyle::OrbitalPrism
         );
+        assert_eq!(reloaded.search_anim_colors.before, "violet");
+        assert_eq!(reloaded.search_anim_colors.current, "#00ffcc");
+        assert_eq!(reloaded.search_anim_colors.after, "crimson");
         assert!(reloaded.auto_cycle_search_anim);
         assert_eq!(reloaded.clipboard_clear_secs, 75);
         assert_eq!(reloaded.sidebar_width, 340);
         assert!(reloaded.sidebar_collapsed);
+
+        ctrl.reset_anim_colors();
+        assert_eq!(
+            ctrl.search_anim_colors.get_untracked(),
+            ui::search_anim::SearchAnimPalette::default()
+        );
 
         view().child(text("CONTROLLER_OK"))
     }
 
     #[test]
     fn controller_handles_separate_runs_per_item_eye_and_out_of_order_split_copy() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
 
         let mut app = Headless::start(EngineConfig::new(windowed_root::<
             ControllerVerificationProbe,
@@ -314,6 +391,7 @@ mod tests {
             .expect("controller assertions succeed inside reactive runtime");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 
@@ -355,10 +433,14 @@ mod tests {
 
     #[test]
     fn headless_two_consecutive_runs_separate_index_eye_and_split_copy() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
 
-        let tokens = tokens_of(Some(THEME_JSON)).unwrap_or_default();
+        let tokens = theme::AppTheme::Graphite.tokens();
         let mut cfg = EngineConfig::new(Root::of::<IsolatedSearchHarness>().tokens(tokens));
         cfg.viewport = Size::new(px(1280.0), px(820.0));
         let mut app = Headless::start(cfg).expect("start isolated headless workbench");
@@ -412,6 +494,7 @@ mod tests {
             .expect("Run #2 items keep global 4 Parts default");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 }

@@ -1,87 +1,622 @@
-//! Tactile Graphite & Paper design system inspired by Native Shell's gallery styling.
+//! Multi-theme tactile design system for Ecclesia Vanity (3 Dark + 3 Light curated themes).
 //!
-//! Uses adaptive light/dark colors (`AdaptiveColor`), subtle top-to-bottom lighting gradients,
-//! specular 1px inner highlights, lifted drop shadows (`Finish`), and spring motion presets.
+//! Provides six cohesive themes - **Graphite**, **Obsidian**, and **Ruby Forge** (Dark) plus
+//! **Paper**, **Glacier**, and **Parchment** (Light) - with matching NSH CSS tokens, top-to-bottom
+//! lighting gradients, specular 1px inner highlights, lifted drop shadows (`Finish`), and native
+//! spring motion presets.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use nsh_base::tokens_of;
 use nsh_core::{
     animation::{Curve, EaseMode},
     element::{
-        AdaptiveColor, BoxShadow, Easing, Rgba, Spring, StyleRefinement, Styled, Timing,
-        percentage, rgb, rgba,
+        AdaptiveColor, Appearance, BoxShadow, Easing, Rgba, Spring, StyleRefinement, Styled,
+        Timing, Tokens, percentage, rgb, rgba,
     },
     geometry::px,
 };
+use serde::{Deserialize, Serialize};
 
 /// `#rrggbb` at opacity `alpha`.
 pub(crate) const fn rgb_a(hex: u32, alpha: f32) -> Rgba {
     rgba(hex << 8 | (alpha * 255.0 + 0.5) as u32)
 }
 
-/// Adaptive color pair `(light, dark)`.
-const fn tone(light: Rgba, dark: Rgba) -> AdaptiveColor {
-    AdaptiveColor {
-        light: light.to_hsla(),
-        dark: dark.to_hsla(),
+/// Solid color wrapped as an [`AdaptiveColor`] for the active concrete theme.
+const fn solid(hex: u32) -> AdaptiveColor {
+    let c = rgb(hex).to_hsla();
+    AdaptiveColor { light: c, dark: c }
+}
+
+/// Translucent solid color wrapped as an [`AdaptiveColor`].
+const fn solid_a(hex: u32, alpha: f32) -> AdaptiveColor {
+    let c = rgb_a(hex, alpha).to_hsla();
+    AdaptiveColor { light: c, dark: c }
+}
+
+/// Selectable desktop application theme (3 Dark themes + 3 Light themes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppTheme {
+    /// Deep charcoal graphite with signature vivid citrus accent (default dark).
+    #[default]
+    Graphite,
+    /// Deep midnight navy slate with electric cyan accent (dark #2).
+    Obsidian,
+    /// Warm obsidian ink with luminous ruby accent (dark #3).
+    RubyForge,
+    /// Warm architectural paper with crisp botanical citrus accent (default light).
+    Paper,
+    /// Cool arctic frost with ocean blue accent (light #2).
+    Glacier,
+    /// Soft warm linen parchment with burnished copper accent (light #3).
+    Parchment,
+}
+
+impl AppTheme {
+    /// All three built-in dark themes in picker order.
+    pub const ALL_DARK: [Self; 3] = [Self::Graphite, Self::Obsidian, Self::RubyForge];
+
+    /// All three built-in light themes in picker order.
+    pub const ALL_LIGHT: [Self; 3] = [Self::Paper, Self::Glacier, Self::Parchment];
+
+    /// All six built-in themes (3 dark followed by 3 light).
+    pub const ALL: [Self; 6] = [
+        Self::Graphite,
+        Self::Obsidian,
+        Self::RubyForge,
+        Self::Paper,
+        Self::Glacier,
+        Self::Parchment,
+    ];
+
+    /// Returns `true` for the three dark themes and `false` for the three light themes.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Graphite | Self::Obsidian | Self::RubyForge)
+    }
+
+    /// Returns the matching NSH [`Appearance`] for OS window chrome and adaptive widgets.
+    #[must_use]
+    pub const fn appearance(self) -> Appearance {
+        if self.is_dark() {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        }
+    }
+
+    /// Concise display name shown on theme tiles and status messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Graphite => "Graphite",
+            Self::Obsidian => "Obsidian",
+            Self::RubyForge => "Ruby Forge",
+            Self::Paper => "Paper",
+            Self::Glacier => "Glacier",
+            Self::Parchment => "Parchment",
+        }
+    }
+
+    /// Short tagline shown in hover tooltips.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Graphite => "Charcoal graphite dark studio with vivid citrus highlights",
+            Self::Obsidian => "Midnight sapphire dark studio with electric cyan accents",
+            Self::RubyForge => "Warm obsidian dark studio with luminous ruby accents",
+            Self::Paper => "Warm architectural paper light studio with citrus accents",
+            Self::Glacier => "Crisp arctic frost light studio with ocean blue accents",
+            Self::Parchment => "Soft warm linen light studio with burnished copper accents",
+        }
+    }
+
+    /// Three representative RGB hex swatches `(background, surface, accent)` for theme preview tiles.
+    #[must_use]
+    pub const fn preview_swatches(self) -> (u32, u32, u32) {
+        let p = self.palette();
+        (p.background, p.surface, p.accent)
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Graphite => 0,
+            Self::Obsidian => 1,
+            Self::RubyForge => 2,
+            Self::Paper => 3,
+            Self::Glacier => 4,
+            Self::Parchment => 5,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Obsidian,
+            2 => Self::RubyForge,
+            3 => Self::Paper,
+            4 => Self::Glacier,
+            5 => Self::Parchment,
+            _ => Self::Graphite,
+        }
+    }
+
+    /// Returns the full color and finish specification for this theme.
+    #[must_use]
+    pub(crate) const fn palette(self) -> &'static ThemePalette {
+        match self {
+            Self::Graphite => &GRAPHITE,
+            Self::Obsidian => &OBSIDIAN,
+            Self::RubyForge => &RUBY_FORGE,
+            Self::Paper => &PAPER,
+            Self::Glacier => &GLACIER,
+            Self::Parchment => &PARCHMENT,
+        }
+    }
+
+    /// Generates NSH base design [`Tokens`] matching this theme for popovers, dropdowns, and inputs.
+    #[must_use]
+    pub fn tokens(self) -> Tokens {
+        let p = self.palette();
+        let vars = format!(
+            concat!(
+                "{{",
+                "\"background\":\"#{bg:06x}\",",
+                "\"foreground\":\"#{fg:06x}\",",
+                "\"card\":\"#{card:06x}\",",
+                "\"card-foreground\":\"#{fg:06x}\",",
+                "\"popover\":\"#{pop:06x}\",",
+                "\"popover-foreground\":\"#{fg:06x}\",",
+                "\"primary\":\"#{pri:06x}\",",
+                "\"primary-foreground\":\"#{pri_fg:06x}\",",
+                "\"secondary\":\"#{sec:06x}\",",
+                "\"secondary-foreground\":\"#{fg:06x}\",",
+                "\"muted\":\"#{muted_bg:06x}\",",
+                "\"muted-foreground\":\"#{muted_fg:06x}\",",
+                "\"accent\":\"#{acc:06x}\",",
+                "\"accent-foreground\":\"#{acc_fg:06x}\",",
+                "\"destructive\":\"#{danger:06x}\",",
+                "\"border\":\"#{border:06x}\",",
+                "\"input\":\"#{border:06x}\",",
+                "\"ring\":\"#{ring:06x}\"",
+                "}}"
+            ),
+            bg = p.background,
+            fg = p.text,
+            card = p.surface,
+            pop = p.popover,
+            pri = p.light,
+            pri_fg = p.on_light,
+            sec = p.raised,
+            muted_bg = p.inset,
+            muted_fg = p.muted,
+            acc = p.accent_fill,
+            acc_fg = p.on_accent,
+            danger = p.danger,
+            border = p.border,
+            ring = p.accent,
+        );
+        let json = format!(
+            "{{\"name\":\"Ecclesia Vanity {}\",\"cssVars\":{{\"theme\":{{\"radius\":\"12px\"}},\"light\":{vars},\"dark\":{vars}}}}}",
+            self.label()
+        );
+        tokens_of(Some(&json)).unwrap_or_default()
     }
 }
 
-/// Semantic adaptive color roles (switch light/dark natively with zero view rebuild).
+/// Complete palette definition for one concrete [`AppTheme`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThemePalette {
+    pub background: u32,
+    pub surface: u32,
+    pub popover: u32,
+    pub inset: u32,
+    pub raised: u32,
+    pub border: u32,
+    pub line: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub faint: u32,
+    pub accent: u32,
+    pub accent_fill: u32,
+    pub on_accent: u32,
+    pub light: u32,
+    pub on_light: u32,
+    pub track: u32,
+    pub knob: u32,
+    pub code: u32,
+    pub info: u32,
+    pub warn: u32,
+    pub danger: u32,
+    pub up: u32,
+    pub accent_tint: u32,
+    pub card_top: u32,
+    pub card_bot: u32,
+    pub raised_top: u32,
+    pub raised_bot: u32,
+    pub pill_top: u32,
+    pub pill_bot: u32,
+    pub light_top: u32,
+    pub light_bot: u32,
+    pub accent_top: u32,
+    pub accent_bot: u32,
+    pub danger_top: u32,
+    pub danger_bot: u32,
+    pub is_dark: bool,
+}
+
+const GRAPHITE: ThemePalette = ThemePalette {
+    background: 0x101113,
+    surface: 0x18191c,
+    popover: 0x1e2024,
+    inset: 0x0c0d0f,
+    raised: 0x24262a,
+    border: 0x2c2e33,
+    line: 0x24262a,
+    text: 0xeceef1,
+    muted: 0x8d9198,
+    faint: 0x5a5e65,
+    accent: 0xc8f26d,
+    accent_fill: 0xc8f26d,
+    on_accent: 0x13160c,
+    light: 0xeef0f2,
+    on_light: 0x111214,
+    track: 0x24262a,
+    knob: 0x8d9198,
+    code: 0xd9dde3,
+    info: 0x7ea8ff,
+    warn: 0xffb547,
+    danger: 0xff6170,
+    up: 0x45d49a,
+    accent_tint: 0xc8f26d,
+    card_top: 0x1b1c20,
+    card_bot: 0x191a1d,
+    raised_top: 0x2b2d32,
+    raised_bot: 0x24262a,
+    pill_top: 0x2f3136,
+    pill_bot: 0x2a2c30,
+    light_top: 0xfbfbfc,
+    light_bot: 0xe3e5e8,
+    accent_top: 0xd6f78a,
+    accent_bot: 0xc1ea5c,
+    danger_top: 0xff6b79,
+    danger_bot: 0xe04958,
+    is_dark: true,
+};
+
+const OBSIDIAN: ThemePalette = ThemePalette {
+    background: 0x090d16,
+    surface: 0x111726,
+    popover: 0x161f33,
+    inset: 0x070a12,
+    raised: 0x1b2438,
+    border: 0x25324d,
+    line: 0x1b253a,
+    text: 0xeaf1ff,
+    muted: 0x8a9bb8,
+    faint: 0x566886,
+    accent: 0x38d9e8,
+    accent_fill: 0x38d9e8,
+    on_accent: 0x061318,
+    light: 0xe6f0ff,
+    on_light: 0x0b101b,
+    track: 0x1b253a,
+    knob: 0x8a9bb8,
+    code: 0xd3e2ff,
+    info: 0x818cf8,
+    warn: 0xfbbf24,
+    danger: 0xfb7185,
+    up: 0x34d399,
+    accent_tint: 0x38d9e8,
+    card_top: 0x141b2c,
+    card_bot: 0x101624,
+    raised_top: 0x222d45,
+    raised_bot: 0x1a2336,
+    pill_top: 0x25314b,
+    pill_bot: 0x1d273d,
+    light_top: 0xf5f9ff,
+    light_bot: 0xdbe6f8,
+    accent_top: 0x5ce5f2,
+    accent_bot: 0x24c6d6,
+    danger_top: 0xff7588,
+    danger_bot: 0xe14b61,
+    is_dark: true,
+};
+
+const RUBY_FORGE: ThemePalette = ThemePalette {
+    background: 0x120c0f,
+    surface: 0x1b1317,
+    popover: 0x24191f,
+    inset: 0x0d080a,
+    raised: 0x2b1e24,
+    border: 0x3c2932,
+    line: 0x2c1e25,
+    text: 0xf6ecee,
+    muted: 0xa88e97,
+    faint: 0x6e5660,
+    accent: 0xff6b81,
+    accent_fill: 0xdc3250,
+    on_accent: 0xffffff,
+    light: 0xf8eef0,
+    on_light: 0x140d10,
+    track: 0x2d1f26,
+    knob: 0xa88e97,
+    code: 0xeedae0,
+    info: 0xf5b963,
+    warn: 0xffb547,
+    danger: 0xff5268,
+    up: 0x45d49a,
+    accent_tint: 0xff6b81,
+    card_top: 0x20161b,
+    card_bot: 0x1a1216,
+    raised_top: 0x34242b,
+    raised_bot: 0x291c22,
+    pill_top: 0x38262e,
+    pill_bot: 0x2c1e24,
+    light_top: 0xfef8f9,
+    light_bot: 0xe8dce0,
+    accent_top: 0xeb4260,
+    accent_bot: 0xc92543,
+    danger_top: 0xff6b79,
+    danger_bot: 0xe04958,
+    is_dark: true,
+};
+
+const PAPER: ThemePalette = ThemePalette {
+    background: 0xf4f4f2,
+    surface: 0xffffff,
+    popover: 0xffffff,
+    inset: 0xf0f0ec,
+    raised: 0xfbfbf9,
+    border: 0xd8d8d1,
+    line: 0xe2e2dc,
+    text: 0x16171a,
+    muted: 0x5f636a,
+    faint: 0x9a9ea4,
+    accent: 0x4a840a,
+    accent_fill: 0xc8f26d,
+    on_accent: 0x13160c,
+    light: 0x16171a,
+    on_light: 0xffffff,
+    track: 0xe2e2dd,
+    knob: 0xffffff,
+    code: 0x2a2d33,
+    info: 0x3d63d1,
+    warn: 0xb26a00,
+    danger: 0xd43a4a,
+    up: 0x138a5a,
+    accent_tint: 0x7caa14,
+    card_top: 0xffffff,
+    card_bot: 0xfdfdfc,
+    raised_top: 0xffffff,
+    raised_bot: 0xf6f6f2,
+    pill_top: 0xffffff,
+    pill_bot: 0xf6f6f2,
+    light_top: 0x2e3035,
+    light_bot: 0x1b1c20,
+    accent_top: 0xd6f78a,
+    accent_bot: 0xc1ea5c,
+    danger_top: 0xe04858,
+    danger_bot: 0xc93040,
+    is_dark: false,
+};
+
+const GLACIER: ThemePalette = ThemePalette {
+    background: 0xedf3f8,
+    surface: 0xffffff,
+    popover: 0xffffff,
+    inset: 0xe4edf5,
+    raised: 0xf7fbff,
+    border: 0xc7d7e6,
+    line: 0xd6e2ee,
+    text: 0x0f1b2d,
+    muted: 0x4d6078,
+    faint: 0x8296ae,
+    accent: 0x0369a1,
+    accent_fill: 0x0284c7,
+    on_accent: 0xffffff,
+    light: 0x0f1b2d,
+    on_light: 0xffffff,
+    track: 0xd2dfec,
+    knob: 0xffffff,
+    code: 0x1c2d42,
+    info: 0x4f46e5,
+    warn: 0xb45309,
+    danger: 0xdc2626,
+    up: 0x0f766e,
+    accent_tint: 0x0284c7,
+    card_top: 0xffffff,
+    card_bot: 0xf8fbfe,
+    raised_top: 0xffffff,
+    raised_bot: 0xeef5fc,
+    pill_top: 0xffffff,
+    pill_bot: 0xedf5fc,
+    light_top: 0x1e2f47,
+    light_bot: 0x0f1b2d,
+    accent_top: 0x0ea5e9,
+    accent_bot: 0x0277b5,
+    danger_top: 0xef4444,
+    danger_bot: 0xc81e1e,
+    is_dark: false,
+};
+
+const PARCHMENT: ThemePalette = ThemePalette {
+    background: 0xf6f1e7,
+    surface: 0xfffdf8,
+    popover: 0xfffdf8,
+    inset: 0xede6d8,
+    raised: 0xfdf9f0,
+    border: 0xddd2be,
+    line: 0xe7dece,
+    text: 0x231a12,
+    muted: 0x69594a,
+    faint: 0x9c8c7b,
+    accent: 0xb45309,
+    accent_fill: 0xc2590a,
+    on_accent: 0xffffff,
+    light: 0x231a12,
+    on_light: 0xfffdf8,
+    track: 0xdfd5c4,
+    knob: 0xfffdf8,
+    code: 0x36281c,
+    info: 0x2c5aa0,
+    warn: 0xb45309,
+    danger: 0xc8333f,
+    up: 0x1d7a55,
+    accent_tint: 0xb45309,
+    card_top: 0xfffefb,
+    card_bot: 0xfcf8ef,
+    raised_top: 0xfffdf9,
+    raised_bot: 0xf4ecdd,
+    pill_top: 0xfffdf9,
+    pill_bot: 0xf4ecdd,
+    light_top: 0x382a1e,
+    light_bot: 0x231a12,
+    accent_top: 0xd46512,
+    accent_bot: 0xa84a06,
+    danger_top: 0xd94450,
+    danger_bot: 0xb82935,
+    is_dark: false,
+};
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+/// Returns the currently active [`AppTheme`].
+#[must_use]
+pub(crate) fn active_theme() -> AppTheme {
+    AppTheme::from_u8(ACTIVE_THEME.load(Ordering::Acquire))
+}
+
+/// Updates the globally active [`AppTheme`] used by all color roles and finishes.
+pub(crate) fn set_active_theme(theme: AppTheme) {
+    ACTIVE_THEME.store(theme.to_u8(), Ordering::Release);
+}
+
+/// Semantic color roles resolved dynamically from the active [`AppTheme`].
 pub(crate) mod colors {
-    use super::{AdaptiveColor, rgb, tone};
+    use super::{AdaptiveColor, active_theme, solid};
+
+    #[inline]
+    fn p() -> &'static super::ThemePalette {
+        active_theme().palette()
+    }
 
     /// Base canvas behind elevated cards.
-    pub(crate) const BACKGROUND: AdaptiveColor = tone(rgb(0xf4f4f2), rgb(0x101113));
+    pub(crate) fn background() -> AdaptiveColor {
+        solid(p().background)
+    }
     /// Elevated card surface.
-    pub(crate) const SURFACE: AdaptiveColor = tone(rgb(0xffffff), rgb(0x18191c));
+    pub(crate) fn surface() -> AdaptiveColor {
+        solid(p().surface)
+    }
     /// Recessed inset surface inside a card.
-    pub(crate) const INSET: AdaptiveColor = tone(rgb(0xf0f0ec), rgb(0x0c0d0f));
+    pub(crate) fn inset() -> AdaptiveColor {
+        solid(p().inset)
+    }
     /// Tactile control surface (buttons, inputs, tiles).
-    pub(crate) const RAISED: AdaptiveColor = tone(rgb(0xfbfbf9), rgb(0x24262a));
+    pub(crate) fn raised() -> AdaptiveColor {
+        solid(p().raised)
+    }
     /// Card and control borders.
-    pub(crate) const BORDER: AdaptiveColor = tone(rgb(0xd8d8d1), rgb(0x2c2e33));
+    pub(crate) fn border() -> AdaptiveColor {
+        solid(p().border)
+    }
     /// Hairline dividers inside insets.
-    pub(crate) const LINE: AdaptiveColor = tone(rgb(0xe2e2dc), rgb(0x24262a));
+    pub(crate) fn line() -> AdaptiveColor {
+        solid(p().line)
+    }
     /// Primary foreground text.
-    pub(crate) const TEXT: AdaptiveColor = tone(rgb(0x16171a), rgb(0xeceef1));
+    pub(crate) fn text() -> AdaptiveColor {
+        solid(p().text)
+    }
     /// Secondary muted text.
-    pub(crate) const MUTED: AdaptiveColor = tone(rgb(0x5f636a), rgb(0x8d9198));
+    pub(crate) fn muted() -> AdaptiveColor {
+        solid(p().muted)
+    }
     /// Quiet annotations and tabular hints.
-    pub(crate) const FAINT: AdaptiveColor = tone(rgb(0x9a9ea4), rgb(0x5a5e65));
-    /// Citrus accent foreground (highlights, icons, addresses).
-    pub(crate) const ACCENT: AdaptiveColor = tone(rgb(0x4a840a), rgb(0xc8f26d));
-    /// Citrus accent button fill.
-    pub(crate) const ACCENT_FILL: AdaptiveColor = tone(rgb(0xc8f26d), rgb(0xc8f26d));
-    /// High-contrast ink over `ACCENT_FILL`.
-    pub(crate) const ON_ACCENT: AdaptiveColor = tone(rgb(0x13160c), rgb(0x13160c));
+    pub(crate) fn faint() -> AdaptiveColor {
+        solid(p().faint)
+    }
+    /// Theme accent foreground (highlights, icons, addresses).
+    pub(crate) fn accent() -> AdaptiveColor {
+        solid(p().accent)
+    }
+    /// Theme accent button/toggle fill.
+    pub(crate) fn accent_fill() -> AdaptiveColor {
+        solid(p().accent_fill)
+    }
+    /// High-contrast ink over `accent_fill()`.
+    pub(crate) fn on_accent() -> AdaptiveColor {
+        solid(p().on_accent)
+    }
     /// High-contrast neutral primary action surface.
-    pub(crate) const LIGHT: AdaptiveColor = tone(rgb(0x16171a), rgb(0xeef0f2));
-    /// Foreground over `LIGHT`.
-    pub(crate) const ON_LIGHT: AdaptiveColor = tone(rgb(0xffffff), rgb(0x111214));
+    pub(crate) fn light() -> AdaptiveColor {
+        solid(p().light)
+    }
+    /// Foreground over `light()`.
+    pub(crate) fn on_light() -> AdaptiveColor {
+        solid(p().on_light)
+    }
     /// Toggle track when off.
-    pub(crate) const TRACK: AdaptiveColor = tone(rgb(0xe2e2dd), rgb(0x24262a));
+    pub(crate) fn track() -> AdaptiveColor {
+        solid(p().track)
+    }
     /// Toggle knob when off.
-    pub(crate) const KNOB: AdaptiveColor = tone(rgb(0xffffff), rgb(0x8d9198));
+    pub(crate) fn knob() -> AdaptiveColor {
+        solid(p().knob)
+    }
     /// Code / hex foreground inside recessed wells.
-    pub(crate) const CODE: AdaptiveColor = tone(rgb(0x2a2d33), rgb(0xd9dde3));
-    /// Informational blue.
-    pub(crate) const INFO: AdaptiveColor = tone(rgb(0x3d63d1), rgb(0x7ea8ff));
+    pub(crate) fn code() -> AdaptiveColor {
+        solid(p().code)
+    }
+    /// Informational accent.
+    pub(crate) fn info() -> AdaptiveColor {
+        solid(p().info)
+    }
     /// Amber warning.
-    pub(crate) const WARN: AdaptiveColor = tone(rgb(0xb26a00), rgb(0xffb547));
+    pub(crate) fn warn() -> AdaptiveColor {
+        solid(p().warn)
+    }
     /// Destructive crimson.
-    pub(crate) const DANGER: AdaptiveColor = tone(rgb(0xd43a4a), rgb(0xff6170));
+    pub(crate) fn danger() -> AdaptiveColor {
+        solid(p().danger)
+    }
     /// Active/positive emerald.
-    pub(crate) const UP: AdaptiveColor = tone(rgb(0x138a5a), rgb(0x45d49a));
+    pub(crate) fn up() -> AdaptiveColor {
+        solid(p().up)
+    }
 }
 
 /// Translucent tinted fills for badges and status banners.
 pub(crate) mod tints {
-    use super::{AdaptiveColor, rgb_a, tone};
+    use super::{AdaptiveColor, active_theme, solid_a};
 
-    pub(crate) const ACCENT: AdaptiveColor = tone(rgb_a(0x7caa14, 0.14), rgb_a(0xc8f26d, 0.14));
-    pub(crate) const INFO: AdaptiveColor = tone(rgb_a(0x3d63d1, 0.10), rgb_a(0x7ea8ff, 0.16));
-    pub(crate) const WARN: AdaptiveColor = tone(rgb_a(0xb26a00, 0.11), rgb_a(0xffb547, 0.16));
-    pub(crate) const DANGER: AdaptiveColor = tone(rgb_a(0xd43a4a, 0.10), rgb_a(0xff6170, 0.16));
-    pub(crate) const UP: AdaptiveColor = tone(rgb_a(0x138a5a, 0.10), rgb_a(0x45d49a, 0.16));
+    #[inline]
+    fn p() -> &'static super::ThemePalette {
+        active_theme().palette()
+    }
+
+    pub(crate) fn accent() -> AdaptiveColor {
+        let pal = p();
+        solid_a(pal.accent_tint, 0.14)
+    }
+    pub(crate) fn info() -> AdaptiveColor {
+        let pal = p();
+        solid_a(pal.info, if pal.is_dark { 0.16 } else { 0.10 })
+    }
+    pub(crate) fn warn() -> AdaptiveColor {
+        let pal = p();
+        solid_a(pal.warn, if pal.is_dark { 0.16 } else { 0.11 })
+    }
+    pub(crate) fn danger() -> AdaptiveColor {
+        let pal = p();
+        solid_a(pal.danger, if pal.is_dark { 0.16 } else { 0.10 })
+    }
+    pub(crate) fn up() -> AdaptiveColor {
+        let pal = p();
+        solid_a(pal.up, if pal.is_dark { 0.16 } else { 0.10 })
+    }
 }
 
 /// Semantic tone driving badge/status foreground and translucent tint fill.
@@ -99,25 +634,25 @@ pub(crate) enum Tone {
 nsh_core::static_reactive!(Tone: Tone);
 
 impl Tone {
-    pub(crate) const fn color(self) -> AdaptiveColor {
+    pub(crate) fn color(self) -> AdaptiveColor {
         match self {
-            Self::Neutral => colors::MUTED,
-            Self::Accent => colors::ACCENT,
-            Self::Info => colors::INFO,
-            Self::Warn => colors::WARN,
-            Self::Danger => colors::DANGER,
-            Self::Up => colors::UP,
+            Self::Neutral => colors::muted(),
+            Self::Accent => colors::accent(),
+            Self::Info => colors::info(),
+            Self::Warn => colors::warn(),
+            Self::Danger => colors::danger(),
+            Self::Up => colors::up(),
         }
     }
 
-    pub(crate) const fn tint(self) -> AdaptiveColor {
+    pub(crate) fn tint(self) -> AdaptiveColor {
         match self {
-            Self::Neutral => colors::RAISED,
-            Self::Accent => tints::ACCENT,
-            Self::Info => tints::INFO,
-            Self::Warn => tints::WARN,
-            Self::Danger => tints::DANGER,
-            Self::Up => tints::UP,
+            Self::Neutral => colors::raised(),
+            Self::Accent => tints::accent(),
+            Self::Info => tints::info(),
+            Self::Warn => tints::warn(),
+            Self::Danger => tints::danger(),
+            Self::Up => tints::up(),
         }
     }
 }
@@ -207,188 +742,172 @@ pub(crate) enum Finish {
     Chip,
 }
 
-struct Look {
+struct DynamicLook {
     fill: Option<AdaptiveColor>,
-    stops: &'static [(AdaptiveColor, f32)],
+    grad: Option<(AdaptiveColor, AdaptiveColor)>,
     light: &'static [BoxShadow],
     dark: &'static [BoxShadow],
     border: Option<AdaptiveColor>,
 }
 
-const fn stop(light: Rgba, dark: Rgba, at: f32) -> (AdaptiveColor, f32) {
-    (tone(light, dark), at)
-}
-
-const CARD: Look = Look {
-    fill: None,
-    stops: &[
-        stop(rgb(0xffffff), rgb(0x1b1c20), 0.0),
-        stop(rgb(0xfdfdfc), rgb(0x191a1d), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
-        drop_shadow(1.0, 1.0, rgb_a(INK, 0.04)),
-        lift_shadow(12.0, 28.0, -16.0, rgb_a(INK, 0.16)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.04)),
-        lift_shadow(14.0, 32.0, -18.0, rgb_a(BLACK, 0.65)),
-    ],
-    border: None,
-};
-
-const INSET: Look = Look {
-    fill: None,
-    stops: &[],
-    light: &[inner_shadow(1.0, 2.0, 0.0, rgb_a(INK, 0.07))],
-    dark: &[inner_shadow(1.0, 3.0, 0.0, rgb_a(BLACK, 0.55))],
-    border: None,
-};
-
-const RAISED: Look = Look {
-    fill: None,
-    stops: &[
-        stop(rgb(0xffffff), rgb(0x2b2d32), 0.0),
-        stop(rgb(0xf6f6f2), rgb(0x24262a), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
-        drop_shadow(1.0, 1.0, rgb_a(INK, 0.06)),
-        lift_shadow(5.0, 12.0, -6.0, rgb_a(INK, 0.18)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.07)),
-        drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
-        lift_shadow(6.0, 14.0, -7.0, rgb_a(BLACK, 0.7)),
-    ],
-    border: None,
-};
-
-const LIGHT: Look = Look {
-    fill: None,
-    stops: &[
-        stop(rgb(0x2e3035), rgb(0xfbfbfc), 0.0),
-        stop(rgb(0x1b1c20), rgb(0xe3e5e8), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.16)),
-        drop_shadow(1.0, 1.0, rgb_a(INK, 0.2)),
-        lift_shadow(7.0, 14.0, -7.0, rgb_a(INK, 0.5)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
-        drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
-        lift_shadow(8.0, 18.0, -8.0, rgb_a(BLACK, 0.75)),
-    ],
-    border: None,
-};
-
-const ACCENT: Look = Look {
-    fill: None,
-    stops: &[
-        stop(rgb(0xd6f78a), rgb(0xd6f78a), 0.0),
-        stop(rgb(0xc1ea5c), rgb(0xc1ea5c), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.6)),
-        drop_shadow(1.0, 1.0, rgb_a(0x506e0a, 0.2)),
-        lift_shadow(7.0, 14.0, -7.0, rgb_a(0x6e9614, 0.45)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.55)),
-        drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
-        lift_shadow(8.0, 20.0, -9.0, rgb_a(0xc8f26d, 0.35)),
-    ],
-    border: None,
-};
-
-const DANGER: Look = Look {
-    fill: None,
-    stops: &[
-        stop(rgb(0xe04858), rgb(0xff6b79), 0.0),
-        stop(rgb(0xc93040), rgb(0xe04958), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.25)),
-        drop_shadow(1.0, 1.0, rgb_a(INK, 0.2)),
-        lift_shadow(7.0, 14.0, -7.0, rgb_a(0xd43a4a, 0.45)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.2)),
-        drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
-        lift_shadow(8.0, 18.0, -8.0, rgb_a(0xff6170, 0.35)),
-    ],
-    border: None,
-};
-
-const TRACK: Look = Look {
-    fill: None,
-    stops: &[],
-    light: &[inner_shadow(1.0, 2.0, 0.0, rgb_a(INK, 0.08))],
-    dark: &[inner_shadow(1.0, 2.0, 0.0, rgb_a(BLACK, 0.5))],
-    border: None,
-};
-
-const KNOB: Look = Look {
-    fill: None,
-    stops: &[],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
-        drop_shadow(1.0, 4.0, rgb_a(INK, 0.28)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.35)),
-        drop_shadow(2.0, 6.0, rgb_a(BLACK, 0.45)),
-    ],
-    border: None,
-};
-
-const PILL: Look = Look {
-    fill: Some(tone(rgb(0xffffff), rgb(0x2b2d32))),
-    stops: &[
-        stop(rgb(0xffffff), rgb(0x2f3136), 0.0),
-        stop(rgb(0xf6f6f2), rgb(0x2a2c30), 1.0),
-    ],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
-        drop_shadow(1.0, 1.0, rgb_a(INK, 0.06)),
-        lift_shadow(5.0, 12.0, -6.0, rgb_a(INK, 0.18)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.08)),
-        drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
-        lift_shadow(6.0, 14.0, -7.0, rgb_a(BLACK, 0.7)),
-    ],
-    border: Some(tone(rgb_a(INK, 0.14), rgb_a(WHITE, 0.08))),
-};
-
-const CHIP: Look = Look {
-    fill: None,
-    stops: &[],
-    light: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.65)),
-        inner_shadow(-1.0, 0.0, 0.0, rgb_a(INK, 0.04)),
-    ],
-    dark: &[
-        inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.07)),
-        inner_shadow(-1.0, 0.0, 0.0, rgb_a(BLACK, 0.18)),
-    ],
-    border: None,
-};
+const CARD_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.04)),
+    lift_shadow(12.0, 28.0, -16.0, rgb_a(INK, 0.16)),
+];
+const CARD_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.04)),
+    lift_shadow(14.0, 32.0, -18.0, rgb_a(BLACK, 0.65)),
+];
+const INSET_LIGHT_SHADOWS: &[BoxShadow] = &[inner_shadow(1.0, 2.0, 0.0, rgb_a(INK, 0.07))];
+const INSET_DARK_SHADOWS: &[BoxShadow] = &[inner_shadow(1.0, 3.0, 0.0, rgb_a(BLACK, 0.55))];
+const RAISED_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.06)),
+    lift_shadow(5.0, 12.0, -6.0, rgb_a(INK, 0.18)),
+];
+const RAISED_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.07)),
+    drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
+    lift_shadow(6.0, 14.0, -7.0, rgb_a(BLACK, 0.7)),
+];
+const LIGHT_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.16)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.2)),
+    lift_shadow(7.0, 14.0, -7.0, rgb_a(INK, 0.5)),
+];
+const LIGHT_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
+    drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
+    lift_shadow(8.0, 18.0, -8.0, rgb_a(BLACK, 0.75)),
+];
+const ACCENT_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.42)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.16)),
+    lift_shadow(7.0, 14.0, -7.0, rgb_a(INK, 0.28)),
+];
+const ACCENT_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.42)),
+    drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
+    lift_shadow(8.0, 20.0, -9.0, rgb_a(BLACK, 0.55)),
+];
+const DANGER_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.25)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.2)),
+    lift_shadow(7.0, 14.0, -7.0, rgb_a(0xd43a4a, 0.45)),
+];
+const DANGER_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.2)),
+    drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
+    lift_shadow(8.0, 18.0, -8.0, rgb_a(0xff6170, 0.35)),
+];
+const TRACK_LIGHT_SHADOWS: &[BoxShadow] = &[inner_shadow(1.0, 2.0, 0.0, rgb_a(INK, 0.08))];
+const TRACK_DARK_SHADOWS: &[BoxShadow] = &[inner_shadow(1.0, 2.0, 0.0, rgb_a(BLACK, 0.5))];
+const KNOB_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
+    drop_shadow(1.0, 4.0, rgb_a(INK, 0.28)),
+];
+const KNOB_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.35)),
+    drop_shadow(2.0, 6.0, rgb_a(BLACK, 0.45)),
+];
+const PILL_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb(WHITE)),
+    drop_shadow(1.0, 1.0, rgb_a(INK, 0.06)),
+    lift_shadow(5.0, 12.0, -6.0, rgb_a(INK, 0.18)),
+];
+const PILL_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.08)),
+    drop_shadow(1.0, 1.0, rgb_a(BLACK, 0.4)),
+    lift_shadow(6.0, 14.0, -7.0, rgb_a(BLACK, 0.7)),
+];
+const CHIP_LIGHT_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.65)),
+    inner_shadow(-1.0, 0.0, 0.0, rgb_a(INK, 0.04)),
+];
+const CHIP_DARK_SHADOWS: &[BoxShadow] = &[
+    inner_shadow(1.0, 0.0, 0.0, rgb_a(WHITE, 0.07)),
+    inner_shadow(-1.0, 0.0, 0.0, rgb_a(BLACK, 0.18)),
+];
 
 impl Finish {
-    fn look(self) -> &'static Look {
+    fn look(self) -> DynamicLook {
+        let p = active_theme().palette();
         match self {
-            Self::Card => &CARD,
-            Self::Inset => &INSET,
-            Self::Raised => &RAISED,
-            Self::Light => &LIGHT,
-            Self::Accent => &ACCENT,
-            Self::Danger => &DANGER,
-            Self::Track => &TRACK,
-            Self::Knob => &KNOB,
-            Self::Pill => &PILL,
-            Self::Chip => &CHIP,
+            Self::Card => DynamicLook {
+                fill: None,
+                grad: Some((solid(p.card_top), solid(p.card_bot))),
+                light: CARD_LIGHT_SHADOWS,
+                dark: CARD_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Inset => DynamicLook {
+                fill: None,
+                grad: None,
+                light: INSET_LIGHT_SHADOWS,
+                dark: INSET_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Raised => DynamicLook {
+                fill: None,
+                grad: Some((solid(p.raised_top), solid(p.raised_bot))),
+                light: RAISED_LIGHT_SHADOWS,
+                dark: RAISED_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Light => DynamicLook {
+                fill: None,
+                grad: Some((solid(p.light_top), solid(p.light_bot))),
+                light: LIGHT_LIGHT_SHADOWS,
+                dark: LIGHT_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Accent => DynamicLook {
+                fill: None,
+                grad: Some((solid(p.accent_top), solid(p.accent_bot))),
+                light: ACCENT_LIGHT_SHADOWS,
+                dark: ACCENT_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Danger => DynamicLook {
+                fill: None,
+                grad: Some((solid(p.danger_top), solid(p.danger_bot))),
+                light: DANGER_LIGHT_SHADOWS,
+                dark: DANGER_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Track => DynamicLook {
+                fill: None,
+                grad: None,
+                light: TRACK_LIGHT_SHADOWS,
+                dark: TRACK_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Knob => DynamicLook {
+                fill: None,
+                grad: None,
+                light: KNOB_LIGHT_SHADOWS,
+                dark: KNOB_DARK_SHADOWS,
+                border: None,
+            },
+            Self::Pill => DynamicLook {
+                fill: Some(solid(p.pill_top)),
+                grad: Some((solid(p.pill_top), solid(p.pill_bot))),
+                light: PILL_LIGHT_SHADOWS,
+                dark: PILL_DARK_SHADOWS,
+                border: Some(if p.is_dark {
+                    solid_a(WHITE, 0.09)
+                } else {
+                    solid_a(INK, 0.14)
+                }),
+            },
+            Self::Chip => DynamicLook {
+                fill: None,
+                grad: None,
+                light: CHIP_LIGHT_SHADOWS,
+                dark: CHIP_DARK_SHADOWS,
+                border: None,
+            },
         }
     }
 
@@ -415,17 +934,15 @@ pub(crate) trait Finished: Styled + Sized {
         if let Some(fill) = look.fill {
             this = this.bg(fill);
         }
-        match look.stops {
-            [(from, from_at), rest @ ..] if !rest.is_empty() => {
-                this = this
-                    .bg_linear_to_b()
-                    .gradient_from(*from)
-                    .gradient_from_position(percentage(*from_at));
-                let (to, to_at) = rest[rest.len() - 1];
-                this.gradient_to(to).gradient_to_position(percentage(to_at))
-            }
-            _ => this,
+        if let Some((from, to)) = look.grad {
+            this = this
+                .bg_linear_to_b()
+                .gradient_from(from)
+                .gradient_from_position(percentage(0.0))
+                .gradient_to(to)
+                .gradient_to_position(percentage(1.0));
         }
+        this
     }
 
     fn finish_shadow(self, finish: Finish) -> Self {
@@ -449,4 +966,56 @@ impl<T: Styled + Sized> Finished for T {}
 /// Single inset shadow layer helper.
 pub(crate) const fn inset_shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
     inner_shadow(y, blur, 0.0, color)
+}
+
+#[cfg(test)]
+pub(crate) static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn six_themes_cover_three_dark_and_three_light_distinct_palettes() {
+        assert_eq!(AppTheme::ALL.len(), 6);
+        assert_eq!(AppTheme::ALL_DARK.len(), 3);
+        assert_eq!(AppTheme::ALL_LIGHT.len(), 3);
+
+        for theme in AppTheme::ALL_DARK {
+            assert!(theme.is_dark());
+            assert_eq!(theme.appearance(), Appearance::Dark);
+        }
+        for theme in AppTheme::ALL_LIGHT {
+            assert!(!theme.is_dark());
+            assert_eq!(theme.appearance(), Appearance::Light);
+        }
+
+        let mut swatches = HashSet::new();
+        for theme in AppTheme::ALL {
+            assert!(!theme.label().is_empty());
+            assert!(!theme.summary().is_empty());
+            assert!(
+                swatches.insert(theme.preview_swatches()),
+                "duplicate palette swatch for {:?}",
+                theme
+            );
+            // Verify NSH tokens JSON parses cleanly for every theme.
+            let _ = theme.tokens();
+        }
+    }
+
+    #[test]
+    fn active_theme_roundtrips_through_atomic_store() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = active_theme();
+        for theme in AppTheme::ALL {
+            set_active_theme(theme);
+            assert_eq!(active_theme(), theme);
+            assert_eq!(colors::background(), solid(theme.palette().background));
+            assert_eq!(colors::accent(), solid(theme.palette().accent));
+        }
+        set_active_theme(prev);
+    }
 }

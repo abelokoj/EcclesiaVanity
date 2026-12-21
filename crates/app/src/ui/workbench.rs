@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ecclesia_vanity_core::RegexEngine;
 use nsh_base::{SelectEntry, SelectItem, input, select, tooltip};
-use nsh_core::prelude::*;
+use nsh_core::{element::rgb, prelude::*};
 
 use crate::{
     app_icon::AppIconStyle,
@@ -30,16 +30,32 @@ use super::{
         Badge, Button, ButtonVariant, Card, IconTile, Inset, Meter, Row, Stat, field_label,
         styled_input,
     },
-    search_anim::{SearchAnimStyle, search_animation_canvas, search_animation_preview},
-    theme::{Finish, Finished, Tone, colors, radius},
+    search_anim::{
+        ANIM_COLOR_PRESETS, AnimColorSlot, SearchAnimStyle, search_animation_canvas,
+        search_animation_preview,
+    },
+    theme::{AppTheme, Finish, Finished, Tone, colors, radius},
 };
 
 /// Renders the complete desktop workbench: elevated header + split configuration & vault workspace.
+///
+/// Keying the body on `ctrl.theme` repaints every surface, gradient, border, button, and canvas
+/// instantaneously when switching across the six built-in Dark/Light themes while preserving all
+/// reactive search runs, filters, and vault state inside [`AppController`].
 pub(crate) fn workbench(ctrl: AppController) -> impl IntoElement {
+    let theme_sig = ctrl.theme;
+    view().flex_1().flex_col().child(each(
+        move || vec![theme_sig.get()],
+        |t| *t,
+        move |_, _| workbench_body(ctrl.clone()),
+    ))
+}
+
+fn workbench_body(ctrl: AppController) -> impl IntoElement {
     view()
         .flex_1()
         .flex_col()
-        .bg(colors::BACKGROUND)
+        .bg(colors::background())
         .child(header_bar(ctrl.clone()))
         .child(
             view()
@@ -65,25 +81,25 @@ fn styled_tooltip(
             text(title)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT),
+                .text_color(colors::text()),
         )
-        .child(text(body).text_size(px(11.5)).text_color(colors::MUTED));
+        .child(text(body).text_size(px(11.5)).text_color(colors::muted()));
 
     if let Some(foot) = footer {
         inner = inner.child(
             text(foot)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(colors::ACCENT),
+                .text_color(colors::accent()),
         );
     }
 
     tooltip()
         .delay(180.0)
         .placement(Placement::Top)
-        .bg(colors::RAISED)
+        .bg(colors::raised())
         .border_1()
-        .border_color(colors::BORDER)
+        .border_color(colors::border())
         .rounded(px(8.0))
         .px(px(10.0))
         .py(px(7.0))
@@ -117,11 +133,20 @@ where
                 .rounded(px(radius::CONTROL))
                 .border_curve(BorderCurve::Continuous)
                 .border_1()
-                .border_color(
-                    hl.clone()
-                        .map(|on| if on { colors::ACCENT } else { colors::BORDER }),
-                )
-                .bg(hl.map(|on| if on { colors::RAISED } else { colors::SURFACE }))
+                .border_color(hl.clone().map(|on| {
+                    if on {
+                        colors::accent()
+                    } else {
+                        colors::border()
+                    }
+                }))
+                .bg(hl.map(|on| {
+                    if on {
+                        colors::raised()
+                    } else {
+                        colors::surface()
+                    }
+                }))
                 .finish(Finish::Raised)
                 .items_center()
                 .justify_center()
@@ -158,8 +183,8 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
         .px_4()
         .py_3()
         .border_b_1()
-        .border_b_color(colors::BORDER)
-        .bg(colors::SURFACE)
+        .border_b_color(colors::border())
+        .bg(colors::surface())
         .finish_fill(Finish::Card)
         .child(
             // Row 1: Sidebar toggle, Brand mark, instant Privacy Shield pill, theme toggle, and Start/Stop CTA.
@@ -191,9 +216,9 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
                                     IconName::PanelLeft,
                                     move || {
                                         if sidebar_collapsed.get() {
-                                            colors::ACCENT
+                                            colors::accent()
                                         } else {
-                                            colors::TEXT
+                                            colors::text()
                                         }
                                     },
                                     move || sidebar_collapsed.get(),
@@ -231,12 +256,12 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
                                     text("Ecclesia Vanity")
                                         .text_size(px(17.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(colors::TEXT),
+                                        .text_color(colors::text()),
                                 )
                                 .child(
                                     text(move || c_badge.engine_badge())
                                         .text_size(px(12.0))
-                                        .text_color(colors::MUTED),
+                                        .text_color(colors::muted()),
                                 ),
                         ),
                 )
@@ -402,18 +427,18 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
         .flex_shrink_0()
         .flex_col()
         .border_r_1()
-        .border_r_color(colors::BORDER)
-        .bg(colors::BACKGROUND)
+        .border_r_color(colors::border())
+        .bg(colors::background())
         .child(when(
             move || collapsed.get(),
             move || {
                 let c_exp = c_collapsed.clone();
                 let rail_sections: [(IconName, &'static str, AdaptiveColor); 5] = [
-                    (IconName::Key, "1. Wallet Mode & Derivation", colors::ACCENT),
-                    (IconName::Search, "2. Vanity Filter & Target", colors::INFO),
-                    (IconName::Cpu, "3. Compute Hardware", colors::UP),
-                    (IconName::Shield, "4. Privacy & Capture Shield", colors::ACCENT),
-                    (IconName::Moon, "5. Appearance & App Icon", colors::INFO),
+                    (IconName::Key, "1. Wallet Mode & Derivation", colors::accent()),
+                    (IconName::Search, "2. Vanity Filter & Target", colors::info()),
+                    (IconName::Cpu, "3. Compute Hardware", colors::up()),
+                    (IconName::Shield, "4. Privacy & Capture Shield", colors::accent()),
+                    (IconName::Moon, "5. Appearance & App Icon", colors::info()),
                 ];
 
                 let mut rail = view()
@@ -422,7 +447,7 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                     .items_center()
                     .gap_2()
                     .py_3()
-                    .bg(colors::SURFACE)
+                    .bg(colors::surface())
                     .child(
                         view()
                             .tooltip(styled_tooltip(
@@ -432,14 +457,14 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                             ))
                             .child(compact_icon_button(
                                 IconName::ChevronRight,
-                                colors::ACCENT,
+                                colors::accent(),
                                 true,
                                 false,
                                 "Expand sidebar",
                                 move || c_exp.set_sidebar_collapsed(false),
                             )),
                     )
-                    .child(view().w(px(28.0)).h(px(1.0)).bg(colors::LINE));
+                    .child(view().w(px(28.0)).h(px(1.0)).bg(colors::line()));
 
                 for (ic, label, tint) in rail_sections {
                     let c_open = c_collapsed.clone();
@@ -486,8 +511,8 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_b_color(colors::LINE)
-                            .bg(colors::SURFACE)
+                            .border_b_color(colors::line())
+                            .bg(colors::surface())
                             .child(
                                 view()
                                     .flex_row()
@@ -497,13 +522,13 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                                         text("Configuration")
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::TEXT),
+                                            .text_color(colors::text()),
                                     )
                                     .child(
                                         text(move || format!("{}px", width.get()))
                                             .app_class("font-mono")
                                             .text_size(px(10.5))
-                                            .text_color(colors::FAINT)
+                                            .text_color(colors::faint())
                                             .tabular_nums(),
                                     ),
                             )
@@ -521,7 +546,7 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                                             ))
                                             .child(compact_icon_button(
                                                 IconName::Minus,
-                                                colors::TEXT,
+                                                colors::text(),
                                                 false,
                                                 move || width.get() <= MIN_SIDEBAR_WIDTH,
                                                 "Shrink sidebar",
@@ -537,7 +562,7 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                                             ))
                                             .child(compact_icon_button(
                                                 IconName::Plus,
-                                                colors::TEXT,
+                                                colors::text(),
                                                 false,
                                                 move || width.get() >= MAX_SIDEBAR_WIDTH,
                                                 "Widen sidebar",
@@ -553,7 +578,7 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                                             ))
                                             .child(compact_icon_button(
                                                 IconName::ChevronLeft,
-                                                colors::MUTED,
+                                                colors::muted(),
                                                 false,
                                                 false,
                                                 "Collapse sidebar",
@@ -668,8 +693,8 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                     .rounded(px(radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
                                     .border_1()
-                                    .border_color(colors::BORDER)
-                                    .bg(colors::SURFACE)
+                                    .border_color(colors::border())
+                                    .bg(colors::surface())
                                     .tooltip(styled_tooltip(
                                         move || {
                                             find_preset(&hd_preset.get())
@@ -701,21 +726,21 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                 .number_of_lines(1)
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::TEXT),
+                                                .text_color(colors::text()),
                                             )
                                             .child(
                                                 text(move || hd_path.get())
                                                     .number_of_lines(1)
                                                     .app_class("font-mono")
                                                     .text_size(px(11.0))
-                                                    .text_color(colors::ACCENT),
+                                                    .text_color(colors::accent()),
                                             ),
                                     )
                                     .child(
                                         icon()
                                             .name(IconName::ChevronDown)
                                             .size(15.0)
-                                            .tint(Tint::from(colors::MUTED)),
+                                            .tint(Tint::from(colors::muted())),
                                     ),
                             )
                             .render_item(|entry: &SelectEntry| {
@@ -744,7 +769,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                 text(title.to_owned())
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors::TEXT),
+                                                    .text_color(colors::text()),
                                             )
                                             .child(when(
                                                 move || !path_str.is_empty(),
@@ -752,14 +777,14 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                                                     text(path_str.to_owned())
                                                         .app_class("font-mono")
                                                         .text_size(px(11.0))
-                                                        .text_color(colors::ACCENT)
+                                                        .text_color(colors::accent())
                                                 },
                                             )),
                                     )
                                     .child(
                                         text(wallets.to_owned())
                                             .text_size(px(11.0))
-                                            .text_color(colors::MUTED),
+                                            .text_color(colors::muted()),
                                     )
                             })
                             .on_change(move |v: &Option<SharedString>| {
@@ -777,7 +802,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                             }
                         })
                         .text_size(px(11.0))
-                        .text_color(colors::FAINT),
+                        .text_color(colors::faint()),
                     )
                     .child(when(
                         move || hd_preset.get() == CUSTOM_HD_PRESET_ID,
@@ -834,7 +859,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                             }
                         })
                         .text_size(px(11.5))
-                        .text_color(colors::FAINT),
+                        .text_color(colors::faint()),
                     )
             },
         ))
@@ -860,7 +885,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
 
     Card::new()
         .icon(IconName::Search)
-        .icon_tint(colors::INFO)
+        .icon_tint(colors::info())
         .title("2. Vanity Filter & Target")
         .subtitle("Multi-pair hex rules, contains, and multi-engine regex")
         .child(
@@ -902,7 +927,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                             })
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors::ACCENT)
+                            .text_color(colors::accent())
                         },
                     ))
                     .child(
@@ -934,7 +959,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                     let c = c_rm.clone();
                                     compact_icon_button(
                                         IconName::X,
-                                        colors::MUTED,
+                                        colors::muted(),
                                         false,
                                         move || running.get(),
                                         "Remove pair rule",
@@ -950,7 +975,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 "Within a row: any prefix matches any suffix. Extra rows match independently (OR).",
             )
             .text_size(px(10.8))
-            .text_color(colors::FAINT),
+            .text_color(colors::faint()),
         )
         .child(field_label("Contains (comma-separated hex)"))
         .child(styled_input(ctrl.contains, "cafe, babe", running))
@@ -960,7 +985,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                     text("Match all contains substrings (strict)")
                         .flex_1()
                         .text_size(px(12.5))
-                        .text_color(colors::TEXT),
+                        .text_color(colors::text()),
                 )
                 .child(
                     toggle()
@@ -974,7 +999,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
             view()
                 .pt(px(6.0))
                 .border_t_1()
-                .border_t_color(colors::LINE)
+                .border_t_color(colors::line())
                 .flex_col()
                 .gap_2()
                 .child(
@@ -1017,7 +1042,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     text(move || regex_engine.get().detail())
                         .text_size(px(10.8))
-                        .text_color(colors::FAINT),
+                        .text_color(colors::faint()),
                 )
                 .child(view().flex_col().gap_2().child(each(
                     move || regex_rows.get(),
@@ -1042,7 +1067,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                     let c = c_rm.clone();
                                     compact_icon_button(
                                         IconName::X,
-                                        colors::MUTED,
+                                        colors::muted(),
                                         false,
                                         move || running.get(),
                                         "Remove regex pattern",
@@ -1058,7 +1083,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                             text("Case-sensitive EIP-55 checksum regex")
                                 .flex_1()
                                 .text_size(px(12.0))
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             toggle()
@@ -1076,7 +1101,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                 text("Match ALL regex patterns (AND)")
                                     .flex_1()
                                     .text_size(px(12.0))
-                                    .text_color(colors::TEXT),
+                                    .text_color(colors::text()),
                             )
                             .child(
                                 toggle()
@@ -1113,7 +1138,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                         .child(
                             text("Dry-run benchmark")
                                 .text_size(px(12.5))
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             toggle()
@@ -1164,7 +1189,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
 
     Card::new()
         .icon(IconName::Cpu)
-        .icon_tint(colors::UP)
+        .icon_tint(colors::up())
         .title("3. Compute Hardware")
         .subtitle("Zero-SDK dynamic OpenCL GPU or multi-core CPU")
         .right(
@@ -1223,16 +1248,16 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                                 .border_1()
                                 .border_color(move || {
                                     if target.get() == GpuTargetChoice::Single(idx) {
-                                        colors::ACCENT
+                                        colors::accent()
                                     } else {
-                                        colors::BORDER
+                                        colors::border()
                                     }
                                 })
                                 .bg(move || {
                                     if target.get() == GpuTargetChoice::Single(idx) {
-                                        colors::RAISED
+                                        colors::raised()
                                     } else {
-                                        colors::SURFACE
+                                        colors::surface()
                                     }
                                 })
                                 .opacity(move || if running.get() { 0.5_f32 } else { 1.0 })
@@ -1242,7 +1267,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
                                         target.set(GpuTargetChoice::Single(idx));
                                     }
                                 })
-                                .child(text(summary).text_size(px(11.5)).text_color(colors::TEXT))
+                                .child(text(summary).text_size(px(11.5)).text_color(colors::text()))
                         },
                     ))
                     .child(field_label("GPU Batch Override (blank = auto)"))
@@ -1281,7 +1306,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
 
     Card::new()
         .icon(IconName::Shield)
-        .icon_tint(colors::ACCENT)
+        .icon_tint(colors::accent())
         .title("4. Privacy & Capture Shield")
         .subtitle("OS-level anti-screenshot and anti-clipboard-monitor defense")
         .right(Badge::new(move || shield_mode.get()).tone(move || {
@@ -1303,12 +1328,12 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                             text("Prevent Screenshots & Capture")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             text(privacy_shield::platform_support_note())
                                 .text_size(px(11.0))
-                                .text_color(colors::MUTED),
+                                .text_color(colors::muted()),
                         ),
                 )
                 .child(
@@ -1332,7 +1357,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                             text(move || format!("Auto-Clear Clipboard ({}s)", clip_secs.get()))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             text(move || match clip_countdown.get() {
@@ -1342,7 +1367,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                 }
                             })
                             .text_size(px(11.0))
-                            .text_color(colors::MUTED),
+                            .text_color(colors::muted()),
                         ),
                 )
                 .child(
@@ -1374,16 +1399,16 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                     .border_1()
                                     .border_color(move || {
                                         if clip_secs.get() == secs {
-                                            colors::ACCENT
+                                            colors::accent()
                                         } else {
-                                            colors::BORDER
+                                            colors::border()
                                         }
                                     })
                                     .bg(move || {
                                         if clip_secs.get() == secs {
-                                            colors::RAISED
+                                            colors::raised()
                                         } else {
-                                            colors::SURFACE
+                                            colors::surface()
                                         }
                                     })
                                     .items_center()
@@ -1395,9 +1420,9 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || {
                                                 if clip_secs.get() == secs {
-                                                    colors::ACCENT
+                                                    colors::accent()
                                                 } else {
-                                                    colors::MUTED
+                                                    colors::muted()
                                                 }
                                             }),
                                     ),
@@ -1432,12 +1457,12 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                             .h(px(28.0))
                                             .px(px(8.0))
                                             .border_1()
-                                            .border_color(colors::BORDER)
+                                            .border_color(colors::border())
                                             .rounded(px(6.0))
                                             .border_curve(BorderCurve::Continuous)
-                                            .bg(colors::SURFACE)
+                                            .bg(colors::surface())
                                             .text_size(px(12.0))
-                                            .text_color(colors::TEXT),
+                                            .text_color(colors::text()),
                                     ),
                             )
                             .child(preset_row),
@@ -1462,7 +1487,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                                 )
                             })
                             .text_size(px(10.5))
-                            .text_color(colors::DANGER)
+                            .text_color(colors::danger())
                         },
                     ))
             },
@@ -1479,12 +1504,12 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                             text("Auto-Mask on Window Unfocus")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             text("Hides globally and individually revealed secrets on blur")
                                 .text_size(px(11.0))
-                                .text_color(colors::MUTED),
+                                .text_color(colors::muted()),
                         ),
                 )
                 .child(
@@ -1500,7 +1525,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
             view()
                 .pt(px(8.0))
                 .border_t_1()
-                .border_t_color(colors::LINE)
+                .border_t_color(colors::line())
                 .flex_col()
                 .gap(px(6.0))
                 .child(
@@ -1511,12 +1536,12 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                             text("Sectioned Secret Copy (Global Default)")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             text("Split seeds/keys into P1..PN so you can copy parts out of order (override per item)")
                                 .text_size(px(11.0))
-                                .text_color(colors::MUTED),
+                                .text_color(colors::muted()),
                         ),
                 )
                 .child(
@@ -1556,16 +1581,239 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
         ))
 }
 
+fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
+    let active_theme_sig = ctrl.theme;
+    let (bg_hex, surface_hex, accent_hex) = theme.preview_swatches();
+    let tile_bg = AdaptiveColor::from(rgb(bg_hex));
+    let tile_surface = AdaptiveColor::from(rgb(surface_hex));
+    let tile_accent = AdaptiveColor::from(rgb(accent_hex));
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(6.0))
+        .py(px(7.0))
+        .rounded(px(radius::CONTROL))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(move || {
+            if active_theme_sig.get() == theme {
+                colors::accent()
+            } else {
+                colors::border()
+            }
+        })
+        .bg(move || {
+            if active_theme_sig.get() == theme {
+                colors::raised()
+            } else {
+                colors::surface()
+            }
+        })
+        .role(AccessibilityRole::Button)
+        .label(theme.label())
+        .tooltip(styled_tooltip(theme.label(), theme.summary(), None))
+        .on_press(move || ctrl.set_theme(theme))
+        .child(
+            // Mini theme palette swatch showing background, card surface, and signature accent
+            view()
+                .w_full()
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(colors::line())
+                .bg(tile_bg)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .h(px(10.0))
+                        .rounded(px(3.0))
+                        .bg(tile_surface)
+                        .border_1()
+                        .border_color(colors::border()),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(tile_accent),
+                ),
+        )
+        .child(
+            text(theme.label())
+                .number_of_lines(1)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active_theme_sig.get() == theme {
+                        colors::text()
+                    } else {
+                        colors::muted()
+                    }
+                }),
+        )
+}
+
+fn anim_color_slot_row(
+    ctrl: AppController,
+    slot: AnimColorSlot,
+    title: &'static str,
+    hint: &'static str,
+    text_sig: Signal<String>,
+) -> impl IntoElement {
+    let palette_sig = ctrl.search_anim_colors;
+    let c_text = ctrl.clone();
+
+    let mut swatches = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+    for preset in ANIM_COLOR_PRESETS {
+        let c_pick = ctrl.clone();
+        let preset_id = preset.id;
+        let preset_label = preset.label;
+        let swatch_col = preset.adaptive();
+        let selected = computed(move || {
+            let pal = palette_sig.get();
+            let active = match slot {
+                AnimColorSlot::Before => pal.before,
+                AnimColorSlot::Current => pal.current,
+                AnimColorSlot::After => pal.after,
+            };
+            active == preset_id
+        });
+
+        swatches = swatches.child(
+            view()
+                .tooltip(styled_tooltip(
+                    format!("{title}: {preset_label}"),
+                    hint,
+                    None,
+                ))
+                .child(
+                    press()
+                        .label(Some(SharedString::from(format!(
+                            "{title} color {preset_label}"
+                        ))))
+                        .on_press(move || c_pick.set_anim_color(slot, preset_id))
+                        .child(
+                            view()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(9.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if selected.get() {
+                                        colors::text()
+                                    } else {
+                                        colors::border()
+                                    }
+                                })
+                                .bg(move || {
+                                    if selected.get() {
+                                        colors::raised()
+                                    } else {
+                                        colors::surface()
+                                    }
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    view()
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(swatch_col),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(7.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(colors::line())
+        .bg(colors::surface())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .tooltip(styled_tooltip(title, hint, None))
+                        .child(view().w(px(10.0)).h(px(10.0)).rounded(px(5.0)).bg(move || {
+                            let pal = palette_sig.get();
+                            match slot {
+                                AnimColorSlot::Before => pal.before_adaptive(),
+                                AnimColorSlot::Current => pal.current_adaptive(),
+                                AnimColorSlot::After => pal.after_adaptive(),
+                            }
+                        }))
+                        .child(
+                            text(title)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::text()),
+                        ),
+                )
+                .child(
+                    input()
+                        .value(move || text_sig.get())
+                        .on_change(move |v: &str| c_text.set_anim_color_text(slot, v.to_owned()))
+                        .placeholder("#RRGGBB")
+                        .w(px(78.0))
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .border_1()
+                        .border_color(colors::border())
+                        .rounded(px(6.0))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(colors::inset())
+                        .app_class("font-mono")
+                        .text_size(px(11.0))
+                        .text_color(colors::text()),
+                ),
+        )
+        .child(swatches)
+}
+
 fn appearance_card(ctrl: AppController) -> impl IntoElement {
     let dark_sig = ctrl.dark_mode;
+    let theme_sig = ctrl.theme;
     let icon_sig = ctrl.app_icon;
     let anim_sig = ctrl.search_anim;
+    let anim_colors = ctrl.search_anim_colors;
     let auto_cycle_sig = ctrl.auto_cycle_search_anim;
     let anim_phase = ctrl.anim_phase;
     let previewing = ctrl.anim_previewing;
-    let c_mode = ctrl.clone();
     let c_preview = ctrl.clone();
     let c_cycle_toggle = ctrl.clone();
+    let c_reset_colors = ctrl.clone();
+
+    let mut dark_theme_row = view().flex_row().gap_2();
+    for theme in AppTheme::ALL_DARK {
+        dark_theme_row = dark_theme_row.child(theme_tile(ctrl.clone(), theme));
+    }
+
+    let mut light_theme_row = view().flex_row().gap_2();
+    for theme in AppTheme::ALL_LIGHT {
+        light_theme_row = light_theme_row.child(theme_tile(ctrl.clone(), theme));
+    }
 
     let mut row_top = view().flex_row().gap_2();
     let mut row_bot = view().flex_row().gap_2();
@@ -1585,16 +1833,16 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
             .border_1()
             .border_color(move || {
                 if icon_sig.get() == style {
-                    colors::ACCENT
+                    colors::accent()
                 } else {
-                    colors::BORDER
+                    colors::border()
                 }
             })
             .bg(move || {
                 if icon_sig.get() == style {
-                    colors::RAISED
+                    colors::raised()
                 } else {
-                    colors::SURFACE
+                    colors::surface()
                 }
             })
             .role(AccessibilityRole::Button)
@@ -1613,9 +1861,9 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if icon_sig.get() == style {
-                            colors::TEXT
+                            colors::text()
                         } else {
-                            colors::MUTED
+                            colors::muted()
                         }
                     }),
             );
@@ -1645,16 +1893,16 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
             .border_1()
             .border_color(move || {
                 if anim_sig.get() == style {
-                    colors::ACCENT
+                    colors::accent()
                 } else {
-                    colors::BORDER
+                    colors::border()
                 }
             })
             .bg(move || {
                 if anim_sig.get() == style {
-                    colors::RAISED
+                    colors::raised()
                 } else {
-                    colors::SURFACE
+                    colors::surface()
                 }
             })
             .role(AccessibilityRole::Button)
@@ -1668,9 +1916,15 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
-                    .bg(colors::INSET)
+                    .bg(colors::inset())
                     .overflow_hidden()
-                    .child(search_animation_preview(style, anim_phase, 150.0, 68.0)),
+                    .child(search_animation_preview(
+                        style,
+                        anim_colors,
+                        anim_phase,
+                        150.0,
+                        68.0,
+                    )),
             )
             .child(
                 text(style.label())
@@ -1678,9 +1932,9 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if anim_sig.get() == style {
-                            colors::TEXT
+                            colors::text()
                         } else {
-                            colors::MUTED
+                            colors::muted()
                         }
                     }),
             );
@@ -1694,25 +1948,31 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
 
     Card::new()
         .icon(IconName::Moon)
-        .icon_tint(colors::INFO)
+        .icon_tint(colors::info())
         .title("5. Appearance & App Icon")
-        .subtitle("Theme, Start Menu/Taskbar icon, and live search animation")
-        .right(Badge::new(move || icon_sig.get().short_label()).tone(Tone::Accent))
+        .subtitle("6 Themes (3 Dark, 3 Light), app icon, and custom animation colors")
+        .right(Badge::new(move || theme_sig.get().label()).tone(Tone::Accent))
+        .child(field_label("Dark Themes (3)"))
+        .child(dark_theme_row)
+        .child(field_label("Light Themes (3)"))
+        .child(light_theme_row)
         .child(
-            segmented()
-                .options(vec![Segment::new("Dark Mode"), Segment::new("Light Mode")])
-                .selected(move || u32::from(!dark_sig.get()))
-                .on_change(move |&idx: &u32| c_mode.set_dark_mode(idx == 0)),
+            view()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap_2()
+                .child(field_label(
+                    "App Icon Style (updates Start Menu & Pinned Taskbar)",
+                ))
+                .child(view().flex_col().gap_2().child(row_top).child(row_bot)),
         )
-        .child(field_label(
-            "App Icon Style (updates Start Menu & Pinned Taskbar)",
-        ))
-        .child(view().flex_col().gap_2().child(row_top).child(row_bot))
         .child(
             view()
                 .pt(px(8.0))
                 .border_t_1()
-                .border_t_color(colors::LINE)
+                .border_t_color(colors::line())
                 .flex_col()
                 .gap_2()
                 .child(
@@ -1751,7 +2011,7 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                             text("Auto-cycle animation each run")
                                 .flex_1()
                                 .text_size(px(12.0))
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                         .child(
                             toggle()
@@ -1761,12 +2021,59 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                                     c_cycle_toggle.set_auto_cycle_search_anim(v);
                                 }),
                         ),
+                )
+                .child(
+                    view()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_t_color(colors::line())
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(field_label(
+                                    "Animation Scan Colors (Before / Current / After)",
+                                ))
+                                .child(
+                                    Button::new("Reset", move || {
+                                        c_reset_colors.reset_anim_colors();
+                                    })
+                                    .compact()
+                                    .variant(ButtonVariant::Ghost),
+                                ),
+                        )
+                        .child(anim_color_slot_row(
+                            ctrl.clone(),
+                            AnimColorSlot::Before,
+                            "Before",
+                            "Incoming candidates approaching the active search area",
+                            ctrl.anim_before_text,
+                        ))
+                        .child(anim_color_slot_row(
+                            ctrl.clone(),
+                            AnimColorSlot::Current,
+                            "Current",
+                            "Candidates currently inside the active search zone",
+                            ctrl.anim_current_text,
+                        ))
+                        .child(anim_color_slot_row(
+                            ctrl.clone(),
+                            AnimColorSlot::After,
+                            "After",
+                            "Candidates that have exited the active search area",
+                            ctrl.anim_after_text,
+                        )),
                 ),
         )
 }
 
 fn active_search_banner(ctrl: AppController) -> impl IntoElement {
     let anim_style = ctrl.search_anim;
+    let anim_colors = ctrl.search_anim_colors;
     let anim_phase = ctrl.anim_phase;
     let rate = ctrl.rate_per_sec;
     let checked = ctrl.checked;
@@ -1793,13 +2100,17 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                             .rounded(px(radius::INSET))
                             .border_curve(BorderCurve::Continuous)
                             .border_1()
-                            .border_color(colors::BORDER)
-                            .bg(colors::INSET)
+                            .border_color(colors::border())
+                            .bg(colors::inset())
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
                             .child(search_animation_canvas(
-                                anim_style, anim_phase, 320.0, 104.0,
+                                anim_style,
+                                anim_colors,
+                                anim_phase,
+                                320.0,
+                                104.0,
                             )),
                     )
                     .child(
@@ -1820,7 +2131,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                         text(move || anim_style.get().label())
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::TEXT),
+                                            .text_color(colors::text()),
                                     ),
                             )
                             .child(
@@ -1838,13 +2149,65 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                                     )
                                 })
                                 .text_size(px(12.0))
-                                .text_color(colors::MUTED)
+                                .text_color(colors::muted())
                                 .tabular_nums(),
                             )
                             .child(
-                                text(move || anim_style.get().summary())
-                                    .text_size(px(11.0))
-                                    .text_color(colors::FAINT),
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                view().w(px(7.0)).h(px(7.0)).rounded(px(3.5)).bg(
+                                                    move || anim_colors.get().before_adaptive(),
+                                                ),
+                                            )
+                                            .child(
+                                                text("Before")
+                                                    .text_size(px(10.5))
+                                                    .text_color(colors::faint()),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                view().w(px(7.0)).h(px(7.0)).rounded(px(3.5)).bg(
+                                                    move || anim_colors.get().current_adaptive(),
+                                                ),
+                                            )
+                                            .child(
+                                                text("Current")
+                                                    .text_size(px(10.5))
+                                                    .text_color(colors::faint()),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                view()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(3.5))
+                                                    .bg(move || anim_colors.get().after_adaptive()),
+                                            )
+                                            .child(
+                                                text("After")
+                                                    .text_size(px(10.5))
+                                                    .text_color(colors::faint()),
+                                            ),
+                                    ),
                             ),
                     ),
             )
@@ -1883,7 +2246,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
-        .bg(colors::BACKGROUND)
+        .bg(colors::background())
         .child(
             // Tactile Toolbar
             view()
@@ -1892,8 +2255,8 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                 .px_4()
                 .py_3()
                 .border_b_1()
-                .border_b_color(colors::BORDER)
-                .bg(colors::SURFACE)
+                .border_b_color(colors::border())
+                .bg(colors::surface())
                 .child(
                     view()
                         .flex_row()
@@ -1980,8 +2343,8 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                 .px_4()
                 .py_2()
                 .border_b_1()
-                .border_b_color(colors::LINE)
-                .bg(colors::INSET)
+                .border_b_color(colors::line())
+                .bg(colors::inset())
                 .child(
                     view()
                         .flex_row()
@@ -1991,7 +2354,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                         .child(
                             text(move || status.get())
                                 .text_size(px(12.0))
-                                .text_color(colors::MUTED),
+                                .text_color(colors::muted()),
                         )
                         .child(when(
                             move || clip_countdown.get().is_some(),
@@ -2013,7 +2376,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                         text(move || error.get().unwrap_or_default())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors::DANGER)
+                            .text_color(colors::danger())
                     },
                 )),
         )
@@ -2027,7 +2390,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                         .px_4()
                         .py_2()
                         .border_b_1()
-                        .border_b_color(colors::LINE)
+                        .border_b_color(colors::line())
                         .child(
                             input()
                                 .value(move || vault_search.get())
@@ -2039,12 +2402,12 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                 .h(px(36.0))
                                 .px(px(12.0))
                                 .border_1()
-                                .border_color(colors::BORDER)
+                                .border_color(colors::border())
                                 .rounded(px(radius::CONTROL))
                                 .border_curve(BorderCurve::Continuous)
-                                .bg(colors::SURFACE)
+                                .bg(colors::surface())
                                 .text_size(px(13.0))
-                                .text_color(colors::TEXT),
+                                .text_color(colors::text()),
                         )
                 }
             },
@@ -2107,8 +2470,8 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                                     .rounded(px(radius::CARD))
                                                     .border_curve(BorderCurve::Continuous)
                                                     .border_1()
-                                                    .border_color(colors::LINE)
-                                                    .bg(colors::INSET)
+                                                    .border_color(colors::line())
+                                                    .bg(colors::inset())
                                                     .child(
                                                         // Distinct Per-Run Header Bar
                                                         view()
@@ -2119,7 +2482,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                                             .gap_2()
                                                             .pb(px(6.0))
                                                             .border_b_1()
-                                                            .border_b_color(colors::LINE)
+                                                            .border_b_color(colors::line())
                                                             .child(
                                                                 view()
                                                                     .flex_row()
@@ -2184,7 +2547,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
-                                                                        .text_color(colors::TEXT)
+                                                                        .text_color(colors::text())
                                                                         .tabular_nums(),
                                                                     )
                                                                     .child(
@@ -2192,7 +2555,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                                                             "{engine_sum}  |  {started_at}"
                                                                         ))
                                                                         .text_size(px(11.0))
-                                                                        .text_color(colors::FAINT)
+                                                                        .text_color(colors::faint())
                                                                         .tabular_nums(),
                                                                     ),
                                                             ),
@@ -2214,7 +2577,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                                                             .px(px(6.0))
                                                             .py(px(8.0))
                                                             .text_size(px(12.0))
-                                                            .text_color(colors::MUTED)
+                                                            .text_color(colors::muted())
                                                         },
                                                     ))
                                                     .child(
@@ -2303,14 +2666,14 @@ fn empty_state(ic: IconName, title: &'static str, detail: &'static str) -> impl 
         .justify_center()
         .gap_3()
         .p_6()
-        .child(IconTile::new(ic).size(52.0).tint(colors::ACCENT))
+        .child(IconTile::new(ic).size(52.0).tint(colors::accent()))
         .child(
             text(title)
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT),
+                .text_color(colors::text()),
         )
-        .child(text(detail).text_size(px(13.0)).text_color(colors::MUTED))
+        .child(text(detail).text_size(px(13.0)).text_color(colors::muted()))
 }
 
 fn wallet_card(
@@ -2389,8 +2752,8 @@ fn wallet_card(
                     .px(px(4.0))
                     .py(px(8.0))
                     .border_r_1()
-                    .border_r_color(colors::LINE)
-                    .bg(colors::INSET)
+                    .border_r_color(colors::line())
+                    .bg(colors::inset())
                     .rounded(px(radius::INSET))
                     .child(
                         text(format!("#{display_index}"))
@@ -2399,9 +2762,9 @@ fn wallet_card(
                             .font_weight(FontWeight::BOLD)
                             .tabular_nums()
                             .text_color(if accent_index {
-                                colors::ACCENT
+                                colors::accent()
                             } else {
-                                colors::MUTED
+                                colors::muted()
                             }),
                     ),
             )
@@ -2431,7 +2794,7 @@ fn wallet_card(
                                             .app_class("font-mono")
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(colors::ACCENT),
+                                            .text_color(colors::accent()),
                                     )
                                     .child(Badge::new(mode_tag).tone(Tone::Info))
                                     .child(when(move || has_path, {
@@ -2447,7 +2810,7 @@ fn wallet_card(
                                         move || {
                                             text(t.clone())
                                                 .text_size(px(11.0))
-                                                .text_color(colors::FAINT)
+                                                .text_color(colors::faint())
                                                 .tabular_nums()
                                         }
                                     })),
@@ -2482,9 +2845,9 @@ fn wallet_card(
                                                 },
                                                 move || {
                                                     if c_eye_tint.is_item_revealed(&key_eye_tint) {
-                                                        colors::ACCENT
+                                                        colors::accent()
                                                     } else {
-                                                        colors::TEXT
+                                                        colors::text()
                                                     }
                                                 },
                                                 move || c_eye_hl.is_item_revealed(&key_eye_hl),
@@ -2538,7 +2901,7 @@ fn wallet_card(
                                             }
                                         })
                                         .size(14.0)
-                                        .tint(Tint::from(colors::MUTED)),
+                                        .tint(Tint::from(colors::muted())),
                                 )
                                 .child(
                                     text(move || {
@@ -2553,7 +2916,7 @@ fn wallet_card(
                                     .flex_1()
                                     .app_class("font-mono")
                                     .text_size(px(12.0))
-                                    .text_color(colors::CODE),
+                                    .text_color(colors::code()),
                                 ),
                         ),
                     )
@@ -2575,7 +2938,7 @@ fn wallet_card(
                                         text("Copy Secret:")
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::MUTED),
+                                            .text_color(colors::muted()),
                                     )
                                     .child(each(
                                         move || {
@@ -2652,16 +3015,16 @@ fn wallet_card(
                                                                 .border_1()
                                                                 .border_color(move || {
                                                                     if is_copied.get() {
-                                                                        colors::ACCENT
+                                                                        colors::accent()
                                                                     } else {
-                                                                        colors::BORDER
+                                                                        colors::border()
                                                                     }
                                                                 })
                                                                 .bg(move || {
                                                                     if is_copied.get() {
-                                                                        colors::RAISED
+                                                                        colors::raised()
                                                                     } else {
-                                                                        colors::SURFACE
+                                                                        colors::surface()
                                                                     }
                                                                 })
                                                                 .flex_row()
@@ -2680,9 +3043,9 @@ fn wallet_card(
                                                                         .tint(move || {
                                                                             Tint::from(
                                                                                 if is_copied.get() {
-                                                                                    colors::ACCENT
+                                                                                    colors::accent()
                                                                                 } else {
-                                                                                    colors::MUTED
+                                                                                    colors::muted()
                                                                                 },
                                                                             )
                                                                         }),
@@ -2696,9 +3059,9 @@ fn wallet_card(
                                                                         )
                                                                         .text_color(move || {
                                                                             if is_copied.get() {
-                                                                                colors::ACCENT
+                                                                                colors::accent()
                                                                             } else {
-                                                                                colors::TEXT
+                                                                                colors::text()
                                                                             }
                                                                         }),
                                                                 ),
@@ -2738,12 +3101,12 @@ fn wallet_card(
                                                             .get()
                                                             .contains_key(&key_override_hl);
                                                         if overridden {
-                                                            colors::INFO
+                                                            colors::info()
                                                         } else {
-                                                            colors::LINE
+                                                            colors::line()
                                                         }
                                                     })
-                                                    .bg(colors::INSET)
+                                                    .bg(colors::inset())
                                                     .items_center()
                                                     .justify_center()
                                                     .child(
@@ -2759,7 +3122,7 @@ fn wallet_card(
                                                         })
                                                         .text_size(px(11.0))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(colors::MUTED),
+                                                        .text_color(colors::muted()),
                                                     ),
                                             ),
                                     ),

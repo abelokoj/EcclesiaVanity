@@ -4,7 +4,7 @@ pub mod controls;
 pub mod icons;
 mod parts;
 pub mod search_anim;
-pub(crate) mod theme;
+pub mod theme;
 pub(crate) mod workbench;
 
 pub(crate) use workbench::workbench;

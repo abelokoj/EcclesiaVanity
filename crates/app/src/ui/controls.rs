@@ -119,7 +119,7 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
         .rounded(px(13.0))
         .p(px(2.5))
         .border_1()
-        .border_color(colors::BORDER)
+        .border_color(colors::border())
         .finish_shadow(Finish::Track)
         .opacity(move || if props.disabled.get() { 0.45_f32 } else { 1.0 })
         .disabled(props.disabled)
@@ -150,7 +150,7 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
                 .rounded(px(12.0))
                 .pointer_events(PointerEvents::None)
                 .bind_background(
-                    &on.interpolate_colors(&[0.0, 1.0], &[colors::TRACK, colors::ACCENT_FILL]),
+                    &on.interpolate_colors(&[0.0, 1.0], &[colors::track(), colors::accent_fill()]),
                 ),
         )
         .child(
@@ -159,9 +159,9 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
                 .rounded(px(9.5))
                 .bg(move || {
                     if props.value.get() {
-                        colors::ON_ACCENT
+                        colors::on_accent()
                     } else {
-                        colors::KNOB
+                        colors::knob()
                     }
                 })
                 .bg_linear_to_b()
@@ -289,16 +289,16 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || {
                                 if selected.get() {
-                                    colors::TEXT
+                                    colors::text()
                                 } else {
-                                    colors::MUTED
+                                    colors::muted()
                                 }
                             }),
                     )
                     .children(option.count.map(|c| {
                         text(c.to_string())
                             .text_size(px(11.5))
-                            .text_color(colors::FAINT)
+                            .text_color(colors::faint())
                             .tabular_nums()
                     }))
             })
@@ -309,10 +309,10 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
         .flex_row()
         .p(px(3.0))
         .rounded(px(height / 2.0))
-        .bg(colors::INSET)
+        .bg(colors::inset())
         .adaptive_shadow(track_light.iter().copied(), track_dark.iter().copied())
         .border_1()
-        .border_color(colors::BORDER)
+        .border_color(colors::border())
         .opacity(move || if props.disabled.get() { 0.5_f32 } else { 1.0 })
         .role(AccessibilityRole::Tablist)
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))

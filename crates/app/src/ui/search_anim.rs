@@ -2,17 +2,17 @@
 //! while vanity grinding is active.
 //!
 //! Every candidate hex code (`0xC0DE`, `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xBADE`,
-//! `0xF00D`, `0xFADE`, `0x0000`, `0x0101`, ...) visibly shifts through three high-contrast
-//! lifecycle colors as it travels through the active scanning zone:
-//! - **Before (Incoming):** Sapphire Blue (`colors::INFO`) before entering the active search area.
-//! - **During (Scanning):** Vivid Citrus Lime (`colors::ACCENT`) while inside the magnifying lens,
-//!   radar radius, Ethereum prism aura, or horizontal Hex Tumbler lock-on row.
-//! - **After (Scanned):** Warm Amber Gold (`colors::WARN`) after passing through the active zone.
+//! `0xF00D`, `0xFADE`, `0x0000`, `0x0101`, ...) visibly shifts through three user-customizable
+//! high-contrast lifecycle colors as it travels through the active scanning zone:
+//! - **Before (Incoming):** default Sapphire Blue (`blue`), customizable via presets or `#RRGGBB`.
+//! - **Current (Active Zone):** default Vivid Citrus (`citrus`), customizable via presets or `#RRGGBB`.
+//! - **After (Scanned):** default Warm Amber (`amber`), customizable via presets or `#RRGGBB`.
 
 use std::f32::consts::{PI, TAU};
 
 use nsh_core::{
     canvas::{CanvasGradient, CanvasTextAlign, CanvasTextBaseline, LineCap, LineJoin},
+    element::{AdaptiveColor, rgb},
     geometry::{Bounds, point, size},
     prelude::*,
 };
@@ -32,14 +32,205 @@ pub const VANITY_BG_PREFIXES: [&str; 48] = [
     "0xB01D", "0xD011", "0x0DD0", "0x0007",
 ];
 
+/// Named Day/Night-adaptive color swatch available for Before, Current, and After animation zones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnimColorPreset {
+    /// Stable serialized token (e.g. `"blue"`, `"citrus"`, `"amber"`).
+    pub id: &'static str,
+    /// Human-readable swatch label shown in tooltips and accessibility names.
+    pub label: &'static str,
+    /// RGB hex value used in Light mode.
+    pub light_hex: u32,
+    /// RGB hex value used in Dark mode.
+    pub dark_hex: u32,
+}
+
+impl AnimColorPreset {
+    /// Converts this preset into an NSH Day/Night [`AdaptiveColor`].
+    #[must_use]
+    pub fn adaptive(self) -> AdaptiveColor {
+        AdaptiveColor::new(rgb(self.light_hex).to_hsla(), rgb(self.dark_hex).to_hsla())
+    }
+}
+
+/// Curated 8-color high-contrast palette usable for Before, Current, and After scan zones.
+pub const ANIM_COLOR_PRESETS: [AnimColorPreset; 8] = [
+    AnimColorPreset {
+        id: "blue",
+        label: "Blue",
+        light_hex: 0x3d63d1,
+        dark_hex: 0x7ea8ff,
+    },
+    AnimColorPreset {
+        id: "citrus",
+        label: "Citrus",
+        light_hex: 0x4a840a,
+        dark_hex: 0xc8f26d,
+    },
+    AnimColorPreset {
+        id: "amber",
+        label: "Amber",
+        light_hex: 0xb26a00,
+        dark_hex: 0xffb547,
+    },
+    AnimColorPreset {
+        id: "emerald",
+        label: "Emerald",
+        light_hex: 0x138a5a,
+        dark_hex: 0x45d49a,
+    },
+    AnimColorPreset {
+        id: "crimson",
+        label: "Crimson",
+        light_hex: 0xd43a4a,
+        dark_hex: 0xff6170,
+    },
+    AnimColorPreset {
+        id: "violet",
+        label: "Violet",
+        light_hex: 0x6d3bd1,
+        dark_hex: 0xb78cff,
+    },
+    AnimColorPreset {
+        id: "cyan",
+        label: "Cyan",
+        light_hex: 0x0a7e8c,
+        dark_hex: 0x38d9e8,
+    },
+    AnimColorPreset {
+        id: "slate",
+        label: "Slate",
+        light_hex: 0x525760,
+        dark_hex: 0xb4bac4,
+    },
+];
+
+/// Which lifecycle color slot is being edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimColorSlot {
+    /// Incoming candidates before entering the active search area.
+    Before,
+    /// Candidates currently inside the active search area.
+    Current,
+    /// Candidates after exiting the active search area.
+    After,
+}
+
+/// User-configurable color palette for the Before, Current, and After search animation zones.
+///
+/// Each field accepts either a named preset (`"blue"`, `"citrus"`, `"amber"`, `"emerald"`,
+/// `"crimson"`, `"violet"`, `"cyan"`, `"slate"`) or any custom 6-digit hex color (`"#RRGGBB"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchAnimPalette {
+    /// Color for incoming candidates before entering the active search area.
+    pub before: String,
+    /// Color for candidates currently inside the active search area.
+    pub current: String,
+    /// Color for candidates after exiting the active search area.
+    pub after: String,
+}
+
+impl Default for SearchAnimPalette {
+    fn default() -> Self {
+        Self {
+            before: "blue".to_owned(),
+            current: "citrus".to_owned(),
+            after: "amber".to_owned(),
+        }
+    }
+}
+
+impl SearchAnimPalette {
+    /// Normalizes all three slots, restoring defaults if any value is invalid.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        let def = Self::default();
+        self.before = normalize_anim_color(&self.before).unwrap_or(def.before);
+        self.current = normalize_anim_color(&self.current).unwrap_or(def.current);
+        self.after = normalize_anim_color(&self.after).unwrap_or(def.after);
+        self
+    }
+
+    /// Resolves the [`AdaptiveColor`] for the Before (incoming) zone.
+    #[must_use]
+    pub fn before_adaptive(&self) -> AdaptiveColor {
+        resolve_anim_color(&self.before, colors::info())
+    }
+
+    /// Resolves the [`AdaptiveColor`] for the Current (active) zone.
+    #[must_use]
+    pub fn current_adaptive(&self) -> AdaptiveColor {
+        resolve_anim_color(&self.current, colors::accent())
+    }
+
+    /// Resolves the [`AdaptiveColor`] for the After (scanned) zone.
+    #[must_use]
+    pub fn after_adaptive(&self) -> AdaptiveColor {
+        resolve_anim_color(&self.after, colors::warn())
+    }
+
+    fn resolve(&self) -> ResolvedAnimColors {
+        ResolvedAnimColors {
+            before: color(self.before_adaptive()),
+            current: color(self.current_adaptive()),
+            after: color(self.after_adaptive()),
+        }
+    }
+}
+
+/// Parses and normalizes a named preset or `#RRGGBB` / `RRGGBB` color token.
+#[must_use]
+pub fn normalize_anim_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ANIM_COLOR_PRESETS.iter().any(|p| p.id == lower) {
+        return Some(lower);
+    }
+    let hex = lower.strip_prefix('#').unwrap_or(&lower);
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("#{hex}"));
+    }
+    None
+}
+
+/// Resolves a preset token or `#RRGGBB` string into an [`AdaptiveColor`], falling back to
+/// `fallback` if invalid.
+#[must_use]
+pub fn resolve_anim_color(spec: &str, fallback: AdaptiveColor) -> AdaptiveColor {
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(preset) = ANIM_COLOR_PRESETS.iter().find(|p| p.id == lower) {
+        return preset.adaptive();
+    }
+    let hex = lower.strip_prefix('#').unwrap_or(&lower);
+    if hex.len() == 6
+        && let Ok(val) = u32::from_str_radix(hex, 16)
+    {
+        return AdaptiveColor::from(rgb(val));
+    }
+    fallback
+}
+
+/// Resolved concrete `Hsla` colors for the current frame's Dark/Light appearance.
+#[derive(Clone, Copy)]
+struct ResolvedAnimColors {
+    before: Hsla,
+    current: Hsla,
+    after: Hsla,
+}
+
 /// Lifecycle stage of a candidate relative to the active search area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanStage {
-    /// Incoming candidate approaching the active search area (Sapphire Blue).
+    /// Incoming candidate approaching the active search area.
     Before,
-    /// Candidate currently inside the active search zone (Vivid Citrus Lime).
+    /// Candidate currently inside the active search zone.
     During,
-    /// Candidate that has passed through the active search zone (Warm Amber Gold).
+    /// Candidate that has passed through the active search zone.
     After,
 }
 
@@ -83,13 +274,13 @@ impl ScanStage {
         }
     }
 
-    /// Resolves the Day/Night-adaptive foreground color for this lifecycle stage.
+    /// Resolves the active user-chosen color for this lifecycle stage.
     #[inline]
-    fn resolved_color(self) -> Hsla {
+    fn color_from(self, palette: ResolvedAnimColors) -> Hsla {
         match self {
-            Self::Before => color(colors::INFO),
-            Self::During => color(colors::ACCENT),
-            Self::After => color(colors::WARN),
+            Self::Before => palette.before,
+            Self::During => palette.current,
+            Self::After => palette.after,
         }
     }
 }
@@ -145,24 +336,26 @@ impl SearchAnimStyle {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::PageScanner => {
-                "Blue incoming hex cards turn Citrus inside the magnifying lens, then Amber after"
+                "Sharp hex cards shift Before -> Current inside the magnifying lens -> After"
             }
             Self::RadarSweep => {
-                "Blue stream ignites Citrus inside the radar radius, turning Amber once scanned"
+                "4-row EVM hex stream shifts Before -> Current inside the radar radius -> After"
             }
             Self::OrbitalPrism => {
-                "Blue candidates ignite Citrus through the Ethereum prism, then turn Amber after"
+                "Candidates shift Before -> Current through the 3D Ethereum prism -> After"
             }
             Self::HexTumbler => {
-                "Blue reels above turn Citrus inside the lock-on band, then Amber below"
+                "4 hex reels tumble Before (above) -> Current (lock-on band) -> After (below)"
             }
         }
     }
 }
 
-/// Renders an animated NSH [`CanvasView`] (`width` x `height`) for the active [`SearchAnimStyle`].
+/// Renders an animated NSH [`CanvasView`] (`width` x `height`) for the active [`SearchAnimStyle`]
+/// and user-selected [`SearchAnimPalette`].
 pub(crate) fn search_animation_canvas(
     style: Signal<SearchAnimStyle>,
+    palette: Signal<SearchAnimPalette>,
     phase: Signal<f32>,
     width: f32,
     height: f32,
@@ -170,7 +363,8 @@ pub(crate) fn search_animation_canvas(
     canvas(move || {
         let t = phase.get();
         let active = style.get();
-        draw_search_animation(active, t, width, height)
+        let colors = palette.get().resolve();
+        draw_search_animation(active, colors, t, width, height)
     })
     .w(px(width))
     .h(px(height))
@@ -179,13 +373,17 @@ pub(crate) fn search_animation_canvas(
 /// Renders a fixed-style preview [`CanvasView`] (used inside the Appearance selector).
 pub(crate) fn search_animation_preview(
     style: SearchAnimStyle,
+    palette: Signal<SearchAnimPalette>,
     phase: Signal<f32>,
     width: f32,
     height: f32,
 ) -> impl IntoElement {
-    canvas(move || draw_search_animation(style, phase.get(), width, height))
-        .w(px(width))
-        .h(px(height))
+    canvas(move || {
+        let colors = palette.get().resolve();
+        draw_search_animation(style, colors, phase.get(), width, height)
+    })
+    .w(px(width))
+    .h(px(height))
 }
 
 fn rect_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
@@ -203,20 +401,26 @@ pub(crate) fn prefix_for_slot(slot: i64) -> &'static str {
     VANITY_BG_PREFIXES[idx]
 }
 
-fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> Painter {
+fn draw_search_animation(
+    style: SearchAnimStyle,
+    pal: ResolvedAnimColors,
+    phase: f32,
+    w: f32,
+    h: f32,
+) -> Painter {
     let mut p = Painter::new()
         .line_cap(LineCap::Round)
         .line_join(LineJoin::Round);
 
     // 1. Shared OpenSwap-inspired radial glow + lifecycle-colored streaming EVM hex backdrop
-    p = draw_vanity_hex_backdrop(p, phase, w, h, style);
+    p = draw_vanity_hex_backdrop(p, pal, phase, w, h, style);
 
-    // 2. Foreground scanning animation with Before (Blue) -> During (Citrus) -> After (Amber)
+    // 2. Foreground scanning animation using the user's Before / Current / After colors
     p = match style {
-        SearchAnimStyle::PageScanner => draw_page_scanner(p, phase, w, h),
-        SearchAnimStyle::RadarSweep => draw_radar_sweep(p, phase, w, h),
-        SearchAnimStyle::OrbitalPrism => draw_orbital_prism(p, phase, w, h),
-        SearchAnimStyle::HexTumbler => draw_hex_tumbler(p, phase, w, h),
+        SearchAnimStyle::PageScanner => draw_page_scanner(p, pal, phase, w, h),
+        SearchAnimStyle::RadarSweep => draw_radar_sweep(p, pal, phase, w, h),
+        SearchAnimStyle::OrbitalPrism => draw_orbital_prism(p, pal, phase, w, h),
+        SearchAnimStyle::HexTumbler => draw_hex_tumbler(p, pal, phase, w, h),
     };
 
     // 3. Smooth OpenSwap-inspired left/right edge fade vignettes
@@ -227,14 +431,12 @@ fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> 
 /// catchy EVM vanity hex prefixes behind every search animation.
 fn draw_vanity_hex_backdrop(
     mut p: Painter,
+    pal: ResolvedAnimColors,
     phase: f32,
     w: f32,
     h: f32,
     style: SearchAnimStyle,
 ) -> Painter {
-    let accent = color(colors::ACCENT);
-    let info = color(colors::INFO);
-
     let cx = w * 0.5;
     let cy = h * 0.5;
     let glow_r = w.max(h) * 0.54;
@@ -244,9 +446,9 @@ fn draw_vanity_hex_backdrop(
         point(px(cx), px(cy)),
         px(glow_r),
     )
-    .add_color_stop(Percentage(0.0), accent.opacity(0.14))
-    .add_color_stop(Percentage(0.52), info.opacity(0.05))
-    .add_color_stop(Percentage(1.0), accent.opacity(0.0));
+    .add_color_stop(Percentage(0.0), pal.current.opacity(0.14))
+    .add_color_stop(Percentage(0.52), pal.before.opacity(0.05))
+    .add_color_stop(Percentage(1.0), pal.current.opacity(0.0));
 
     p = p.fill_style(spotlight).fill_rect(0.0, 0.0, w, h);
 
@@ -258,7 +460,6 @@ fn draw_vanity_hex_backdrop(
     };
     let token_pitch = if compact { 52.0_f32 } else { 70.0_f32 };
 
-    // Active zone geometry per animation so background prefixes change color cleanly in sync
     let lens_cx = w * 0.50 + (phase * TAU).sin() * (w * 0.05);
     let lens_r = (h * 0.34).clamp(18.0, 34.0);
     let radar_r = (w.min(h) * 0.44).max(12.0);
@@ -268,8 +469,6 @@ fn draw_vanity_hex_backdrop(
     let tumbler_scan_y =
         (tumbler_pad_y + tumbler_track_h * (0.5 + 0.28 * (phase * TAU * 0.5).sin())).round();
 
-    // Radar Sweep uses 4 crisp horizontal EVM wallet rows filling the circular scope;
-    // Orbital Prism uses 3 balanced rows; Page Scanner & Hex Tumbler use top/bottom framing rows.
     let lanes: &[(f32, f32, i64)] = match style {
         SearchAnimStyle::RadarSweep => &[
             (0.13, 0.55, 0),
@@ -329,7 +528,7 @@ fn draw_vanity_hex_backdrop(
             };
 
             p = p
-                .fill_color(stage.resolved_color().opacity(alpha))
+                .fill_color(stage.color_from(pal).opacity(alpha))
                 .fill_text(label, x, y);
         }
     }
@@ -339,7 +538,7 @@ fn draw_vanity_hex_backdrop(
 
 /// Draws smooth OpenSwap-style edge fade vignettes on the outer left/right edges of the viewport.
 fn draw_edge_fade(p: Painter, w: f32, h: f32) -> Painter {
-    let inset = color(colors::INSET);
+    let inset = color(colors::inset());
     let fade_w = (w * 0.09).clamp(10.0, 26.0);
 
     let left_grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(fade_w), px(0.0)))
@@ -357,14 +556,18 @@ fn draw_edge_fade(p: Painter, w: f32, h: f32) -> Painter {
 }
 
 /// Page Scanner: brisk, continuous conveyor of sharp 3-row EVM hex cards shifting color as they
-/// travel right-to-left: Sapphire Blue before the glass -> Vivid Citrus inside the glass ->
-/// Warm Amber after passing out of the glass.
-fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
-    let accent = color(colors::ACCENT);
-    let surface = color(colors::SURFACE);
-    let border = color(colors::BORDER);
-    let muted = color(colors::MUTED);
-    let text_col = color(colors::TEXT);
+/// travel right-to-left: `before` -> `current` inside the magnifying glass -> `after`.
+fn draw_page_scanner(
+    mut p: Painter,
+    pal: ResolvedAnimColors,
+    phase: f32,
+    w: f32,
+    h: f32,
+) -> Painter {
+    let surface = color(colors::surface());
+    let border = color(colors::border());
+    let muted = color(colors::muted());
+    let text_col = color(colors::text());
 
     let cy = (h * 0.50).round();
     let compact = h < 80.0;
@@ -419,7 +622,7 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         let is_during = card_stage == ScanStage::During;
 
         let card_fill = surface.opacity((if is_during { 0.98 } else { 0.93 }) * edge_fade);
-        let card_stroke = card_stage.resolved_color();
+        let card_stroke = card_stage.color_from(pal);
         let stroke_alpha = if is_during { 1.0 } else { 0.62 } * edge_fade;
 
         p = p
@@ -440,8 +643,6 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
             let row_y = (card_y + card_h * y_frac).round();
             let hex_code = prefix_for_slot(card_id * 3 + row_idx as i64);
 
-            // Evaluate each row individually against the circular magnifying lens so transitions
-            // cascade smoothly row-by-row as a card enters and exits the glass!
             let row_stage =
                 ScanStage::from_rtl_circle(card_cx, row_y, lens_cx, lens_cy, lens_r * 1.16);
             let row_alpha = match row_stage {
@@ -451,12 +652,11 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
             } * edge_fade;
 
             p = p
-                .fill_color(row_stage.resolved_color().opacity(row_alpha))
+                .fill_color(row_stage.color_from(pal).opacity(row_alpha))
                 .fill_text_max_width(hex_code, (base_x + pad_x).round(), row_y, px(inner_w));
         }
     }
 
-    // Magnifying glass handle (angled 42 deg down-right)
     let angle = 0.74_f32;
     let h_start_x = lens_cx + angle.cos() * (lens_r + 1.0);
     let h_start_y = lens_cy + angle.sin() * (lens_r + 1.0);
@@ -470,16 +670,15 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .move_to(h_start_x, h_start_y)
         .line_to(h_end_x, h_end_y)
         .stroke()
-        .stroke_color(accent)
+        .stroke_color(pal.current)
         .line_width(1.6)
         .begin_path()
         .move_to(h_start_x, h_start_y)
         .line_to(h_end_x, h_end_y)
         .stroke();
 
-    // Ultra-clear glass disc + crisp metallic rim + specular glare
     p = p
-        .fill_color(accent.opacity(0.06))
+        .fill_color(pal.current.opacity(0.06))
         .begin_path()
         .arc(lens_cx, lens_cy, lens_r, 0.0, TAU)
         .fill()
@@ -497,15 +696,17 @@ fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     p
 }
 
-/// Radar Sweep: concentric sonar scope where streaming hex codes turn Blue (incoming) -> Citrus
-/// (inside the radar radius) -> Amber (exited left), and blips shift Blue (approaching beam) ->
-/// Citrus (hit by beam) -> Amber (trailing after beam).
-fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
-    let accent = color(colors::ACCENT);
-    let info = color(colors::INFO);
-    let warn = color(colors::WARN);
-    let border = color(colors::BORDER);
-    let faint = color(colors::FAINT);
+/// Radar Sweep: concentric sonar scope where 4 streaming hex rows shift `before` -> `current`
+/// (inside radar radius) -> `after`, and blips cycle `before` -> `current` (hit) -> `after`.
+fn draw_radar_sweep(
+    mut p: Painter,
+    pal: ResolvedAnimColors,
+    phase: f32,
+    w: f32,
+    h: f32,
+) -> Painter {
+    let border = color(colors::border());
+    let faint = color(colors::faint());
     let compact = h < 80.0;
 
     let cx = w * 0.5;
@@ -513,10 +714,9 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let max_r = (w.min(h) * 0.44).max(12.0);
     let sweep = (phase * TAU) % TAU;
 
-    // Range rings (outer perimeter subtly tinted citrus to highlight the active radar boundary)
     for (idx, frac) in [0.35_f32, 0.68, 1.0].into_iter().enumerate() {
         let ring_col = if idx == 2 {
-            accent.opacity(0.45)
+            pal.current.opacity(0.48)
         } else {
             border.opacity(0.76)
         };
@@ -541,7 +741,7 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let pulse_r = max_r * pulse_frac;
     let pulse_alpha = (1.0 - pulse_frac) * 0.50;
     p = p
-        .stroke_color(accent.opacity(pulse_alpha))
+        .stroke_color(pal.current.opacity(pulse_alpha))
         .line_width(1.5)
         .begin_path()
         .arc(cx, cy, pulse_r.max(2.0), 0.0, TAU)
@@ -552,7 +752,7 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         let ang = sweep - lag;
         let alpha = (1.0 - (k as f32) / 8.0).powf(1.8) * 0.48;
         p = p
-            .stroke_color(accent.opacity(alpha))
+            .stroke_color(pal.current.opacity(alpha))
             .line_width(2.6 - (k as f32) * 0.2)
             .begin_path()
             .move_to(cx, cy)
@@ -561,7 +761,7 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     }
 
     p = p
-        .stroke_color(accent)
+        .stroke_color(pal.current)
         .line_width(2.0)
         .begin_path()
         .move_to(cx, cy)
@@ -588,20 +788,16 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     for (ang, dist, seed) in blips {
         let bx = cx + ang.cos() * (max_r * dist);
         let by = cy + ang.sin() * (max_r * dist);
-        // Angular distance behind the sweep needle (`0` = just hit, `TAU` = right ahead of needle)
         let lag = (sweep - ang).rem_euclid(TAU);
         let (col, intensity, show_tag) = if lag < 0.72 {
-            // DURING: actively hit by the sweep beam -> Vivid Citrus Lime
             let t = 1.0 - lag / 0.72;
-            (accent, 0.65 + t * 0.35, true)
+            (pal.current, 0.65 + t * 0.35, true)
         } else if lag < PI * 1.15 {
-            // AFTER: trailing behind the sweep beam -> Warm Amber Gold
             let t = 1.0 - (lag - 0.72) / (PI * 1.15 - 0.72);
-            (warn, 0.35 + t * 0.55, false)
+            (pal.after, 0.35 + t * 0.55, false)
         } else {
-            // BEFORE: queued ahead of the approaching sweep needle -> Sapphire Blue
             let ahead = (TAU - lag) / (TAU - PI * 1.15);
-            (info, 0.35 + (1.0 - ahead) * 0.45, false)
+            (pal.before, 0.35 + (1.0 - ahead) * 0.45, false)
         };
 
         p = p
@@ -617,32 +813,37 @@ fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         if !compact && show_tag {
             let tag = prefix_for_slot(seed + cycle_idx * 5);
             p = p
-                .fill_color(accent)
+                .fill_color(pal.current)
                 .fill_text(tag, (bx + 6.0).round(), by.round());
         }
     }
 
-    p.fill_color(accent)
+    p.fill_color(pal.current)
         .begin_path()
         .arc(cx, cy, 3.0, 0.0, TAU)
         .fill()
 }
 
 /// Orbital Prism: 3D-projected rotating Ethereum octahedron inside tilted orbital rings over the
-/// lifecycle-colored EVM hex stream (Blue incoming -> Citrus inside Ethereum aura -> Amber after).
-fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
-    let accent = color(colors::ACCENT);
-    let info = color(colors::INFO);
-    let warn = color(colors::WARN);
-    let text_col = color(colors::TEXT);
+/// lifecycle-colored EVM hex stream (`before` -> `current` through prism -> `after`).
+fn draw_orbital_prism(
+    mut p: Painter,
+    pal: ResolvedAnimColors,
+    phase: f32,
+    w: f32,
+    h: f32,
+) -> Painter {
+    let text_col = color(colors::text());
 
     let cx = w * 0.5;
     let cy = h * 0.5;
     let r = (w.min(h) * 0.40).max(12.0);
     let spin = phase * TAU;
 
-    // Two counter-rotating tilted orbital rings (Sapphire incoming ring & Warm Amber scanned ring)
-    for (tilt, speed, col) in [(0.42_f32, 1.0_f32, info), (-0.42_f32, -1.5_f32, warn)] {
+    for (tilt, speed, col) in [
+        (0.42_f32, 1.0_f32, pal.before),
+        (-0.42_f32, -1.5_f32, pal.after),
+    ] {
         let rx = r * 1.18;
         let ry = r * 0.39;
         let ct = tilt.cos();
@@ -696,9 +897,8 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let right_x = v0x.max(v1x).max(v2x).max(v3x);
     let ridge_x = if spin.sin() >= 0.0 { v0x } else { v2x };
 
-    // Vivid Citrus active Ethereum core
     p = p
-        .fill_color(accent.opacity(0.28))
+        .fill_color(pal.current.opacity(0.28))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(left_x, mid_y)
@@ -706,7 +906,7 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .line_to(ridge_x, mid_y)
         .close_path()
         .fill()
-        .fill_color(accent.opacity(0.52))
+        .fill_color(pal.current.opacity(0.52))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(right_x, mid_y)
@@ -724,7 +924,7 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
         .line_to(left_x, mid_y)
         .close_path()
         .stroke()
-        .stroke_color(accent)
+        .stroke_color(pal.current)
         .line_width(1.3)
         .begin_path()
         .move_to(cx, top_y)
@@ -736,12 +936,16 @@ fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
 }
 
 /// Hex Tumbler: cascading vertical hex reels tumbling downward through a framed horizontal lock-on
-/// band: Sapphire Blue above (before entering) -> Vivid Citrus inside the lock-on row -> Warm Amber
-/// below (after exiting).
-fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
-    let accent = color(colors::ACCENT);
-    let surface = color(colors::SURFACE);
-    let border = color(colors::BORDER);
+/// band: `before` above -> `current` inside the lock-on row -> `after` below.
+fn draw_hex_tumbler(
+    mut p: Painter,
+    pal: ResolvedAnimColors,
+    phase: f32,
+    w: f32,
+    h: f32,
+) -> Painter {
+    let surface = color(colors::surface());
+    let border = color(colors::border());
 
     let compact = h < 80.0;
     let cols = if w >= 240.0 { 4usize } else { 3usize };
@@ -790,16 +994,15 @@ fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
             .round_rect(slot_bounds, px(5.5))
             .clip();
 
-        // Framed Citrus lock-on highlight band drawn BEHIND the tumbling hex glyphs
         p = p
-            .fill_color(accent.opacity(0.16))
+            .fill_color(pal.current.opacity(0.16))
             .begin_path()
             .round_rect(
                 rect_bounds(x + 2.0, scan_y - band_h * 0.5, col_w - 4.0, band_h),
                 px(3.5),
             )
             .fill()
-            .stroke_color(accent.opacity(0.82))
+            .stroke_color(pal.current.opacity(0.82))
             .line_width(1.25)
             .begin_path()
             .move_to(x + 2.0, scan_y - band_h * 0.5)
@@ -822,7 +1025,6 @@ fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
             let row_id = base_row - r;
             let code = prefix_for_slot(row_id + col_salt);
 
-            // Top-to-bottom lifecycle: Before (Blue above) -> During (Citrus in band) -> After (Amber below)
             let stage = ScanStage::from_ttb_position(y, scan_y, band_half_h);
             let alpha = match stage {
                 ScanStage::During => 1.0,
@@ -831,15 +1033,14 @@ fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
             };
 
             p = p
-                .fill_color(stage.resolved_color().opacity(alpha))
+                .fill_color(stage.color_from(pal).opacity(alpha))
                 .fill_text_max_width(code, col_cx, y, px((col_w - 6.0).max(16.0)));
         }
 
         p = p.restore();
     }
 
-    // Crisp outer side ticks showing the active lock-on row without crossing any text
-    p.stroke_color(accent)
+    p.stroke_color(pal.current)
         .line_width(2.0)
         .begin_path()
         .move_to(3.0, scan_y)
@@ -871,6 +1072,28 @@ mod tests {
     }
 
     #[test]
+    fn palette_accepts_named_presets_and_custom_hex_and_normalizes_invalid() {
+        assert_eq!(normalize_anim_color("Blue"), Some("blue".to_owned()));
+        assert_eq!(
+            normalize_anim_color(" #FF00AA "),
+            Some("#ff00aa".to_owned())
+        );
+        assert_eq!(normalize_anim_color("00ff88"), Some("#00ff88".to_owned()));
+        assert_eq!(normalize_anim_color("not-a-color"), None);
+        assert_eq!(normalize_anim_color("#12345"), None);
+
+        let cleaned = SearchAnimPalette {
+            before: "CRIMSON".to_owned(),
+            current: "#00ffcc".to_owned(),
+            after: "bogus".to_owned(),
+        }
+        .normalized();
+        assert_eq!(cleaned.before, "crimson");
+        assert_eq!(cleaned.current, "#00ffcc");
+        assert_eq!(cleaned.after, "amber");
+    }
+
+    #[test]
     fn all_background_vanity_prefixes_are_valid_evm_hexadecimal() {
         assert!(VANITY_BG_PREFIXES.len() >= 32);
         for required in [
@@ -896,7 +1119,6 @@ mod tests {
 
     #[test]
     fn scan_stage_classifies_before_during_and_after_across_all_geometries() {
-        // Right-to-left horizontal scan (Page Scanner / Orbital Prism)
         assert_eq!(
             ScanStage::from_rtl_position(220.0, 150.0, 30.0),
             ScanStage::Before
@@ -910,7 +1132,6 @@ mod tests {
             ScanStage::After
         );
 
-        // Right-to-left circular scan (Magnifying Lens / Radar Scope)
         assert_eq!(
             ScanStage::from_rtl_circle(210.0, 50.0, 150.0, 50.0, 35.0),
             ScanStage::Before
@@ -924,7 +1145,6 @@ mod tests {
             ScanStage::After
         );
 
-        // Top-to-bottom vertical scan (Hex Tumbler reels)
         assert_eq!(
             ScanStage::from_ttb_position(20.0, 55.0, 12.0),
             ScanStage::Before

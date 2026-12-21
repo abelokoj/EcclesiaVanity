@@ -37,7 +37,10 @@ use crate::{
         AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MIN_CLIPBOARD_CLEAR_SECS, SIDEBAR_WIDTH_STEP,
         clamp_clipboard_clear_secs, clamp_sidebar_width,
     },
-    ui::search_anim::SearchAnimStyle,
+    ui::{
+        search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
+        theme::{self, AppTheme},
+    },
 };
 
 const MAX_PAIR_ROWS: usize = 16;
@@ -239,12 +242,26 @@ pub struct AppController {
     /// Per-item set of already-copied section indices for out-of-order copy feedback.
     pub copied_parts: Signal<HashMap<String, HashSet<usize>>>,
 
-    /// Dark appearance flag (`true` = dark graphite, `false` = crisp paper light).
+    /// Active desktop color theme (3 Dark themes + 3 Light themes).
+    pub theme: Signal<AppTheme>,
+    /// Last selected dark theme remembered for the quick Dark/Light toggle button.
+    last_dark_theme: Signal<AppTheme>,
+    /// Last selected light theme remembered for the quick Dark/Light toggle button.
+    last_light_theme: Signal<AppTheme>,
+    /// Dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: Signal<bool>,
     /// Selected desktop application icon family (follows Day/Night mode automatically).
     pub app_icon: Signal<AppIconStyle>,
     /// Active live search animation style.
     pub search_anim: Signal<SearchAnimStyle>,
+    /// User-configurable Before / Current / After scan-zone animation colors.
+    pub search_anim_colors: Signal<SearchAnimPalette>,
+    /// Editable custom color text for the Before (incoming) zone.
+    pub anim_before_text: Signal<String>,
+    /// Editable custom color text for the Current (active) zone.
+    pub anim_current_text: Signal<String>,
+    /// Editable custom color text for the After (scanned) zone.
+    pub anim_after_text: Signal<String>,
     /// Automatically cycle to the next search animation on each new search run.
     pub auto_cycle_search_anim: Signal<bool>,
     /// Continuous animation phase (`[0.0, 1000.0)`) driving 2D canvas search animations.
@@ -297,9 +314,12 @@ impl AppController {
     ) -> Self {
         let devices = list_devices().unwrap_or_default();
         let has_gpu = !devices.is_empty();
+        let initial_theme = saved.theme;
+        let initial_dark = initial_theme.is_dark();
+        theme::set_active_theme(initial_theme);
         let shield_report =
             privacy_shield::apply_screen_capture_protection(saved.prevent_screen_capture);
-        app_icon::set_active_icon_quiet(saved.app_icon, saved.dark_mode);
+        app_icon::set_active_icon_quiet(saved.app_icon, initial_dark);
         let initial_status = if has_gpu {
             format!(
                 "Ready - {} OpenCL GPU(s) detected | Privacy Shield {}",
@@ -326,6 +346,7 @@ impl AppController {
 
         let initial_clear_secs = clamp_clipboard_clear_secs(saved.clipboard_clear_secs);
         let initial_sidebar_w = clamp_sidebar_width(saved.sidebar_width);
+        let initial_anim_colors = saved.search_anim_colors.normalized();
 
         let ctrl = Self {
             mode_is_mnemonic: signal(true),
@@ -372,9 +393,24 @@ impl AppController {
             split_copy_parts: signal(normalize_split_parts(saved.split_copy_parts)),
             item_split_overrides: signal(HashMap::new()),
             copied_parts: signal(HashMap::new()),
-            dark_mode: signal(saved.dark_mode),
+            theme: signal(initial_theme),
+            last_dark_theme: signal(if initial_theme.is_dark() {
+                initial_theme
+            } else {
+                AppTheme::Graphite
+            }),
+            last_light_theme: signal(if initial_theme.is_dark() {
+                AppTheme::Paper
+            } else {
+                initial_theme
+            }),
+            dark_mode: signal(initial_dark),
             app_icon: signal(saved.app_icon),
             search_anim: signal(saved.search_anim),
+            anim_before_text: signal(initial_anim_colors.before.clone()),
+            anim_current_text: signal(initial_anim_colors.current.clone()),
+            anim_after_text: signal(initial_anim_colors.after.clone()),
+            search_anim_colors: signal(initial_anim_colors),
             auto_cycle_search_anim: signal(saved.auto_cycle_search_anim),
             anim_phase: signal(0.22_f32),
             anim_previewing: signal(false),
@@ -429,10 +465,12 @@ impl AppController {
                 self.clipboard_clear_secs.get_untracked(),
             ),
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
-            dark_mode: self.dark_mode.get_untracked(),
+            theme: self.theme.get_untracked(),
+            dark_mode: self.theme.get_untracked().is_dark(),
             app_icon: self.app_icon.get_untracked(),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
             search_anim: self.search_anim.get_untracked(),
+            search_anim_colors: self.search_anim_colors.get_untracked().normalized(),
             auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
             sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
             sidebar_width: clamp_sidebar_width(self.sidebar_width.get_untracked()),
@@ -867,6 +905,66 @@ impl AppController {
         }
     }
 
+    /// Selects a preset or custom `#RRGGBB` color for one of the animation scan zones (Before,
+    /// Current, or After) and persists the updated palette.
+    pub fn set_anim_color(&self, slot: AnimColorSlot, spec: impl Into<String>) {
+        let raw = spec.into();
+        let Some(norm) = normalize_anim_color(&raw) else {
+            return;
+        };
+        let slot_name = match slot {
+            AnimColorSlot::Before => "Before",
+            AnimColorSlot::Current => "Current",
+            AnimColorSlot::After => "After",
+        };
+        batch(|| {
+            self.search_anim_colors.update(|pal| match slot {
+                AnimColorSlot::Before => pal.before = norm.clone(),
+                AnimColorSlot::Current => pal.current = norm.clone(),
+                AnimColorSlot::After => pal.after = norm.clone(),
+            });
+            match slot {
+                AnimColorSlot::Before => self.anim_before_text.set(norm.clone()),
+                AnimColorSlot::Current => self.anim_current_text.set(norm.clone()),
+                AnimColorSlot::After => self.anim_after_text.set(norm.clone()),
+            }
+            self.status_message
+                .set(format!("Animation {slot_name} color set to {norm}"));
+        });
+        self.persist_settings();
+    }
+
+    /// Updates an editable animation color text field and applies it live whenever valid.
+    pub fn set_anim_color_text(&self, slot: AnimColorSlot, raw: String) {
+        match slot {
+            AnimColorSlot::Before => self.anim_before_text.set(raw.clone()),
+            AnimColorSlot::Current => self.anim_current_text.set(raw.clone()),
+            AnimColorSlot::After => self.anim_after_text.set(raw.clone()),
+        }
+        if let Some(norm) = normalize_anim_color(&raw) {
+            self.search_anim_colors.update(|pal| match slot {
+                AnimColorSlot::Before => pal.before = norm.clone(),
+                AnimColorSlot::Current => pal.current = norm.clone(),
+                AnimColorSlot::After => pal.after = norm.clone(),
+            });
+            self.persist_settings();
+        }
+    }
+
+    /// Restores the default animation scan colors (Before: Blue, Current: Citrus, After: Amber).
+    pub fn reset_anim_colors(&self) {
+        let def = SearchAnimPalette::default();
+        batch(|| {
+            self.anim_before_text.set(def.before.clone());
+            self.anim_current_text.set(def.current.clone());
+            self.anim_after_text.set(def.after.clone());
+            self.search_anim_colors.set(def);
+            self.status_message
+                .set("Animation colors reset to defaults (Blue / Citrus / Amber)".to_owned());
+        });
+        self.persist_settings();
+    }
+
     /// Starts (or refreshes) the 30 fps animation ticker while a search or preview is active.
     fn ensure_anim_loop(&self) {
         let my_gen = self.anim_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1030,26 +1128,45 @@ impl AppController {
         }
     }
 
-    /// Sets the active Day/Night appearance live, adapts the OS app icon (window, Start Menu,
-    /// Desktop, and Pinned Taskbar) to the matching Dark or Light artwork, and saves preferences.
-    pub fn set_dark_mode(&self, next_dark: bool) {
-        self.dark_mode.set(next_dark);
-        set_color_scheme(if next_dark {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        });
+    /// Switches to any of the six curated themes live, updates NSH tokens and color scheme,
+    /// adapts the OS app icon (window, Start Menu, Desktop, Pinned Taskbar) to the theme's
+    /// Day/Night artwork, and saves preferences.
+    pub fn set_theme(&self, next: AppTheme) {
+        let next_dark = next.is_dark();
+        theme::set_active_theme(next);
+        set_color_scheme(next.appearance());
+        set_tokens(next.tokens());
         let icon = self.app_icon.get_untracked();
         app_icon::apply_style_os_wide(icon, next_dark, true);
-        self.status_message.set(format!(
-            "Switched to {} mode ({} icon updated)",
-            if next_dark { "Dark" } else { "Light" },
-            icon.short_label()
-        ));
+        batch(|| {
+            if next_dark {
+                self.last_dark_theme.set(next);
+            } else {
+                self.last_light_theme.set(next);
+            }
+            self.dark_mode.set(next_dark);
+            self.theme.set(next);
+            self.status_message.set(format!(
+                "Theme switched to {} ({} mode, {} icon updated)",
+                next.label(),
+                if next_dark { "Dark" } else { "Light" },
+                icon.short_label()
+            ));
+        });
         self.persist_settings();
     }
 
-    /// Toggles dark/light theme live via NSH's color scheme controller and updates the app icon.
+    /// Sets the active Day/Night appearance live using the last chosen Dark or Light theme.
+    pub fn set_dark_mode(&self, next_dark: bool) {
+        let target = if next_dark {
+            self.last_dark_theme.get_untracked()
+        } else {
+            self.last_light_theme.get_untracked()
+        };
+        self.set_theme(target);
+    }
+
+    /// Toggles between the last chosen Dark and Light theme live and updates the app icon.
     pub fn toggle_appearance(&self) {
         let next_dark = !self.dark_mode.get_untracked();
         self.set_dark_mode(next_dark);
