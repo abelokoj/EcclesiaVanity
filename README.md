@@ -1,68 +1,151 @@
-# Ecclesia Vanity
+<div align="center">
 
-Generating custom Ethereum vanity addresses and deterministic contract deployment addresses requires high-throughput elliptic-curve and cryptographic hash computation alongside disciplined key management. Existing vanity tools frequently trade away at least one of three properties, namely cryptographic entropy hygiene (exemplified by the 2022 Profanity 32-bit pseudorandom seed flaw that enabled over \$160M in wallet drains, documented in the [1inch disclosure](https://blog.1inch.io/a-vulnerability-disclosed-in-profanity-an-ethereum-vanity-address-tool/)), build portability (requiring vendor-specific compile-time graphics software development kits (SDKs)), or workstation privacy (writing plaintext keys to disk, exposing secrets to clipboard histories, or omitting independent offline verification). **Ecclesia Vanity** addresses these limitations within a single offline Rust workspace built around a [Native Shell (`nsh`)](https://nsh.dev) cross-platform desktop user interface (UI) workbench and standalone command-line interface (CLI). An important feature of this architecture is that it combines three cryptographic generation modes, zero-SDK dynamic Open Computing Language (OpenCL) graphics processing unit (GPU) acceleration, Argon2id and Advanced Encryption Standard with 256-bit keys in Galois/Counter Mode (AES-256-GCM) encrypted SQLite storage, and built-in offline wallet verification without making any network calls.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.svg">
+  <img alt="Ecclesia Vanity" src="docs/images/banner-dark.svg" width="960">
+</picture>
 
-## What Is an Ethereum Vanity Address?
+### Offline. Provably Random. Yours.
 
-An Ethereum vanity address is a standard 20-byte hexadecimal address (`0x` followed by 40 hexadecimal characters) in which a chosen prefix, suffix, substring, or regular expression (regex) pattern appears at specific positions (for example, `0x0000a774F2750b297f5CA6BA284B7bD341196E12`, `0xdead...cafe`, or a mixed-case Ethereum Improvement Proposal 55 (EIP-55) checksummed prefix such as `0xDeadBeef...`). Because Ethereum addresses are derived from one-way cryptographic hashing (Keccak-256), finding a specific pattern requires testing candidate keys or deployment salts until an output matches the requested filter. Every additional fixed hexadecimal character multiplies expected search work by 16 (and case-sensitive EIP-55 matching further multiplies difficulty by 2 per alphabetic hexadecimal character).
+An offline Ethereum vanity address and EIP-1014 `CREATE2` salt generator built in Rust with [Native Shell (`nsh`)](https://nsh.dev), zero-SDK dynamic OpenCL GPU acceleration, Argon2id + AES-256-GCM vault encryption, and a standalone cross-platform CLI that never touches the network.
 
-## Interface Overview
+<a href="https://github.com/EccleSoftLabs/EcclesiaVanity/releases"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.1"></a>
+<a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-2563EB?style=flat-square" alt="Windows, macOS, and Linux"></a>
+<a href="#benchmarks"><img src="https://img.shields.io/badge/GPU-Zero--SDK_OpenCL-F59E0B?style=flat-square&logo=opencl&logoColor=white" alt="Zero-SDK OpenCL GPU"></a>
+<a href="#security"><img src="https://img.shields.io/badge/Network-100%25_Offline-10B981?style=flat-square" alt="100% Offline"></a>
+<a href="#security"><img src="https://img.shields.io/badge/Vault-Argon2id_%2B_AES--256--GCM-6366F1?style=flat-square" alt="Argon2id + AES-256-GCM Vault"></a>
+<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.100%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.100+"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="MIT License"></a>
 
-All interface captures below were generated on Windows against an isolated, throwaway demonstration database with screen-capture protection temporarily disabled for documentation purposes. Secrets remain masked by default, and the offline verification view uses the public standard Bitcoin Improvement Proposal 39 (BIP-39) test phrase.
+<br>
+
+<a href="#why-i-built-this">Why I built this</a> · <a href="#overview">Overview</a> · <a href="#screenshots">Screenshots</a> · <a href="#download">Download</a> · <a href="#modes">Modes</a> · <a href="#cli-usage">CLI Usage</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#examples">Examples</a> · <a href="#security">Security</a> · <a href="#faq">FAQ</a> · <a href="#build">Build</a>
+
+<br>
+
+<a href="https://github.com/EccleSoftLabs/EcclesiaVanity/releases"><img src="https://img.shields.io/badge/Download_Latest_Release-Windows_%7C_macOS_%7C_Linux-168349?style=for-the-badge&logo=github&logoColor=white" alt="Download Latest Release"></a>
+<a href="SECURITY.md"><img src="https://img.shields.io/badge/Read_Security_Model-SECURITY.md-1E293B?style=for-the-badge&logo=shield&logoColor=white" alt="Read Security Model"></a>
+
+</div>
+
+<p align="center">
+  <a href="docs/screenshots/01-workbench-graphite-dark.png"><img src="docs/screenshots/01-workbench-graphite-dark.png" width="24%" alt="Graphite Dark Workbench"></a>
+  <a href="docs/screenshots/02-workbench-quiet-light.png"><img src="docs/screenshots/02-workbench-quiet-light.png" width="24%" alt="Quiet Light Workbench"></a>
+  <a href="docs/screenshots/04-live-search-animation.png"><img src="docs/screenshots/04-live-search-animation.png" width="24%" alt="Live GPU Search Animation"></a>
+  <a href="docs/screenshots/05-settings-layout-theme.png"><img src="docs/screenshots/05-settings-layout-theme.png" width="24%" alt="Standalone Settings Window"></a>
+</p>
+
+---
+
+<a id="why-i-built-this"></a>
+
+## 💡 Why I built this
+
+Generating a custom Ethereum vanity address or deterministic contract deployment address sits at the intersection of high-speed cryptography and irreversible key custody. Existing vanity tools routinely force a trade-off on at least one of three essentials, namely cryptographic entropy hygiene (illustrated by the 2022 Profanity 32-bit pseudorandom seed flaw that enabled over \$160M in wallet drains, documented in the [1inch disclosure](https://blog.1inch.io/a-vulnerability-disclosed-in-profanity-an-ethereum-vanity-address-tool/)), build and runtime portability (requiring heavy vendor CUDA or OpenCL software development kits (SDKs) or a Rust toolchain), or workstation privacy (writing plaintext keys to disk, leaking copied phrases into clipboard history, or omitting offline verification).
+
+**Ecclesia Vanity** brings all three together inside one completely offline Rust workspace. Every GPU work-item and CPU worker draws an independent 256-bit base scalar from the host operating system (OS) cryptographically secure pseudorandom number generator (CSPRNG), every GPU candidate is independently re-derived and verified on the CPU before display or storage, and both the native desktop workbench (`ecclesia-vanity`) and standalone command-line tool (`ecclesia-vanity-cli`) ship as self-contained executables that detect installed NVIDIA, AMD, and Intel GPUs automatically without requiring Rust, Cargo, or a vendor graphics SDK.
+
+---
+
+<a id="overview"></a>
+
+## 🚀 Overview
+
+An Ethereum vanity address is a standard 20-byte hexadecimal address (`0x` followed by 40 hexadecimal characters) containing a chosen prefix, suffix, substring, or regular expression (regex) pattern (for example, `0x0000a774F2750b297f5CA6BA284B7bD341196E12`, `0xdead...cafe`, or a case-sensitive Ethereum Improvement Proposal 55 (EIP-55) checksummed prefix such as `0xDeadBeef...`). Each additional fixed hex character multiplies expected search work by 16, and exact EIP-55 casing multiplies difficulty by 2 per alphabetic hex character.
+
+<table>
+<tr>
+<td width="33%" valign="top"><h3>⚡ Zero-SDK GPU Speed</h3><p>Loads host OpenCL drivers dynamically at runtime across NVIDIA, AMD, and Intel GPUs, reaching <b>373M+ keys/s</b> in Private Key mode and <b>160K+ seeds/s</b> in BIP-39 Mnemonic mode, with automatic multi-core CPU fallback.</p></td>
+<td width="33%" valign="top"><h3>🔐 Provable Entropy &amp; Vault</h3><p>Independent 256-bit OS CSPRNG per lane (immune to Profanity), optional HKDF-SHA512 user entropy, Argon2id + AES-256-GCM encrypted SQLite storage, Memory-Only default, and EIP-1014 <code>CREATE2</code> post-quantum-ready salts.</p></td>
+<td width="33%" valign="top"><h3>🖥️ Native Workbench &amp; CLI</h3><p>Cross-platform Native Shell desktop workbench with Privacy Shield, 4 titlebar layouts, 8 themes, undockable Settings, sectioned copy, Offline Inspector, and a standalone colored CLI with live progress bars.</p></td>
+</tr>
+</table>
+
+### ✨ What Ecclesia Vanity includes
+
+| Area | Highlights |
+| :--- | :--- |
+| 🔑 **3 Generation Modes** | **Mode 1:** 12-word (128-bit) or 24-word (256-bit) Bitcoin Improvement Proposal 39 (BIP-39) mnemonics with NFKD passphrases and Bitcoin Improvement Proposal 44 (BIP-44) paths · **Mode 2:** Direct 256-bit `secp256k1` keys · **Mode 3:** [EIP-1014](https://eips.ethereum.org/EIPS/eip-1014) `CREATE2` smart-contract and post-quantum-upgradable smart-account salts. |
+| 🎯 **Advanced Filtering** | Comma-separated prefixes and suffixes, up to 32 GPU-accelerated disjunctive `--pair PREFIX:SUFFIX` rules, substring `--contains` (any or `--strict` all), case-sensitive EIP-55 matching, and multi-pattern regex across **RE2 (Fast DFA)**, **PCRE (`\1` and lookarounds)**, and **Oniguruma**. |
+| 🚀 **Dynamic OpenCL Compute** | Zero compile-time SDK required; supports single-GPU selection, concurrent `--all-gpus`, laptop thermal duty throttling (`100% Full`, `75% Cool`, `50% Quiet`), video random access memory (VRAM) zeroization on stop, and mandatory CPU re-verification of every GPU match. |
+| 🔒 **Encrypted Vault & Backups** | Memory-Only least-exposure default until encryption is enabled; SQLite write-ahead logging (WAL) vault with `PRAGMA secure_delete = ON`, Argon2id (`64 MiB`, `t=3`, `p=4`) + AES-256-GCM encryption, `.evault.json` backup/restore, [Ethereum Web3 Secret Storage V3](https://ethereum.org/developers/docs/data-structures-and-encoding/web3-secret-storage/) export, CSV/JSON export, and destructive vault reset. |
+| 🛡️ **Workstation Privacy** | Screen-capture Privacy Shield (`WDA_EXCLUDEFROMCAPTURE` on Windows; best-effort `NSWindowSharingNone` on macOS; transparently labeled on Linux), Clipboard History exclusion, out-of-order sectioned copy (`P1..PN`), SHA-256 verified auto-clear timer (default 30s), crash-dump suppression, and an air-gapped **Offline Wallet Inspector**. |
+| 🎨 **Desktop Customization** | Four merged titlebar layouts (Designs A, B, C, and Slim-Caption D with a fixed two-centimeter drag zone), eight themes (including **Quiet Dark** and **Quiet Light** patterned after [Quiet (`quiet.md`)](https://quiet.md)), undockable Settings window, eight live-switching app icons, independent UI/font scale (70 to 200 percent), system address font picker, four customizable canvas search animations, and named **Saved Runs**. |
+| 💻 **Standalone CLI** | Self-contained `ecclesia-vanity-cli` binary with styled startup banner, live animated progress bar, ANSI color-highlighted EIP-55 addresses, aligned result tables, secret-safe environment variables, and pure `--json` output for automation. |
+
+---
+
+<a id="screenshots"></a>
+
+## 🖼️ See the app in action
+
+All captures below were taken on Windows against an isolated, throwaway demonstration database with screen-capture protection temporarily disabled for documentation purposes. Secrets stay masked by default, and the Offline Inspector demonstrates the public standard BIP-39 test phrase. Select any image to view it at full resolution.
 
 | Main Workbench (Graphite Dark, Design D) | Main Workbench (Quiet Light, Design D) |
 | :---: | :---: |
-| ![Main desktop workbench in Graphite Dark theme with Design D Slim-Caption titlebar and SQLite vault cards](docs/screenshots/01-workbench-graphite-dark.png) | ![Main desktop workbench in Quiet Light theme patterned after Quiet with vault cards](docs/screenshots/02-workbench-quiet-light.png) |
+| [![Main desktop workbench in Graphite Dark theme with Design D Slim-Caption titlebar and SQLite vault cards](docs/screenshots/01-workbench-graphite-dark.png)](docs/screenshots/01-workbench-graphite-dark.png) | [![Main desktop workbench in Quiet Light theme patterned after Quiet with vault cards](docs/screenshots/02-workbench-quiet-light.png)](docs/screenshots/02-workbench-quiet-light.png) |
 | *Graphite Dark theme with Design D slim-caption chrome, live telemetry strip, left index rail, and four-part split-copy controls.* | *Quiet Light theme patterned after [Quiet (`quiet.md`)](https://quiet.md) with high-contrast card surfaces and masked vault secrets.* |
 
 | Full-Height Split Chrome (Quiet Dark, Design B) | Active Live Search Animation (Radar Sweep) |
 | :---: | :---: |
-| ![Quiet Dark theme using Design B Full-Height Split titlebar chrome](docs/screenshots/03-workbench-quiet-dark-split.png) | ![Active GPU vanity search showing Radar Sweep 2D canvas animation and live throughput telemetry](docs/screenshots/04-live-search-animation.png) |
-| *Design B full-height split layout in Quiet Dark, aligning the sidebar and workspace controls directly with the top window chrome.* | *Live GPU search displaying the Radar Sweep canvas animation with Before, Current, and After scan colors.* |
+| [![Quiet Dark theme using Design B Full-Height Split titlebar chrome](docs/screenshots/03-workbench-quiet-dark-split.png)](docs/screenshots/03-workbench-quiet-dark-split.png) | [![Active GPU vanity search showing Radar Sweep 2D canvas animation and live throughput telemetry](docs/screenshots/04-live-search-animation.png)](docs/screenshots/04-live-search-animation.png) |
+| *Design B full-height split layout in Quiet Dark, aligning the sidebar and workspace controls directly with the top window chrome.* | *Live GPU search displaying the Radar Sweep canvas animation with configurable Before, Current, and After scan colors.* |
+
+<details>
+<summary><b>📸 View 8 more screenshots (Settings, App Icons, Animations, Privacy Vault, Hardware, Inspector, CREATE2 &amp; Narrow Window)</b></summary>
+
+<br>
 
 | Standalone Settings Window (Layout and Theme) | App Icons and Display Scaling (Quiet Dark) |
 | :---: | :---: |
-| ![Popped-out standalone Settings window showing four header layouts and eight themes](docs/screenshots/05-settings-layout-theme.png) | ![Quiet Dark Settings window showing eight selectable app icons and independent UI and font scaling controls](docs/screenshots/05b-settings-scale-font-quiet-dark.png) |
+| [![Popped-out standalone Settings window showing four header layouts and eight themes](docs/screenshots/05-settings-layout-theme.png)](docs/screenshots/05-settings-layout-theme.png) | [![Quiet Dark Settings window showing eight selectable app icons and independent UI and font scaling controls](docs/screenshots/05b-settings-scale-font-quiet-dark.png)](docs/screenshots/05b-settings-scale-font-quiet-dark.png) |
 | *Quiet-patterned two-pane standalone Settings window supporting live docking and undocking, four titlebar styles, and eight themes.* | *Eight live-switchable application icons (updating windows, Start Menu, and pinned taskbar icons) paired with independent UI and font scale inputs (70 to 200 percent).* |
 
 | Settings: Search Animations and Scan Colors | Settings: Privacy, Clipboard, and Encrypted Vault |
 | :---: | :---: |
-| ![Settings Animations page showing four selectable live search animations and color controls](docs/screenshots/06-settings-animations.png) | ![Settings Privacy page showing screen-capture shield, clipboard auto-clear, sectioned copy, and AES-256-GCM vault encryption](docs/screenshots/07-settings-privacy-vault.png) |
+| [![Settings Animations page showing four selectable live search animations and color controls](docs/screenshots/06-settings-animations.png)](docs/screenshots/06-settings-animations.png) | [![Settings Privacy page showing screen-capture shield, clipboard auto-clear, sectioned copy, and AES-256-GCM vault encryption](docs/screenshots/07-settings-privacy-vault.png)](docs/screenshots/07-settings-privacy-vault.png) |
 | *Four selectable two-dimensional canvas animations (Page Scanner, Radar Sweep, Orbital Prism, and Hex Tumbler) with customizable scan-zone colors.* | *Screen-capture Privacy Shield, window-unfocus auto-masking, configurable clipboard timer, sectioned copy defaults, and Argon2id with AES-256-GCM vault encryption.* |
 
 | Settings: Compute Hardware and Thermal Duty | Offline Wallet Inspector and Verifier |
 | :---: | :---: |
-| ![Settings Hardware page showing OpenCL GPU selection and laptop thermal duty controls](docs/screenshots/07b-settings-hardware.png) | ![Offline Wallet Inspector verifying the public BIP-39 test phrase across five sequential accounts](docs/screenshots/08-offline-inspector.png) |
+| [![Settings Hardware page showing OpenCL GPU selection and laptop thermal duty controls](docs/screenshots/07b-settings-hardware.png)](docs/screenshots/07b-settings-hardware.png) | [![Offline Wallet Inspector verifying the public BIP-39 test phrase across five sequential accounts](docs/screenshots/08-offline-inspector.png)](docs/screenshots/08-offline-inspector.png) |
 | *Dynamic OpenCL GPU discovery, single-device or multi-GPU targeting, and laptop cooling duty limits (100, 75, and 50 percent).* | *Air-gapped Offline Wallet Inspector validating BIP-39 checksums, derivation path presets, and five sequential accounts with zero disk writes.* |
 
 | CREATE2 Deterministic Salt Mode | Responsive Narrow Window (860 by 640, Design B) |
 | :---: | :---: |
-| ![CREATE2 Salt mode sidebar for EIP-1014 deterministic contract address grinding alongside vault results](docs/screenshots/09-create2-salt-mode.png) | ![Shrunk 860 by 640 window in Design B demonstrating clean toolbar wrapping and collision-free caption controls](docs/screenshots/10-compact-narrow-responsive.png) |
+| [![CREATE2 Salt mode sidebar for EIP-1014 deterministic contract address grinding alongside vault results](docs/screenshots/09-create2-salt-mode.png)](docs/screenshots/09-create2-salt-mode.png) | [![Shrunk 860 by 640 window in Design B demonstrating clean toolbar wrapping and collision-free caption controls](docs/screenshots/10-compact-narrow-responsive.png)](docs/screenshots/10-compact-narrow-responsive.png) |
 | *Ethereum Improvement Proposal 1014 (EIP-1014) CREATE2 salt mode for deterministic smart contracts and post-quantum-upgradable smart accounts.* | *Narrow window layout in Design B confirming automatic tab relocation, compact icon utilities, clean toolbar wrapping, and full two-centimeter drag clearance.* |
 
-## Download and Installation
+</details>
 
-Neither the desktop workbench (`ecclesia-vanity`) nor the standalone CLI binary (`ecclesia-vanity-cli`) requires Rust, Cargo, or a vendor GPU SDK to run. Each release distributes self-contained native executables for Windows, macOS, and Linux through [GitHub Releases](https://github.com/EccleSoftLabs/EcclesiaVanity/releases). When placed on any supported system, both binaries detect installed NVIDIA, AMD, and Intel GPUs automatically by loading the host OpenCL installable client driver (ICD) at runtime, falling back to multi-core central processing unit (CPU) execution if no OpenCL device is available.
+---
 
-### Prebuilt Downloads (No Rust or Cargo Required)
+<a id="download"></a>
 
-| Platform | Download Asset | Contents and Installation |
+## 📥 Download and install
+
+Neither the desktop workbench (`ecclesia-vanity`) nor the standalone command-line interface (`ecclesia-vanity-cli`) requires Rust, Cargo, or a vendor graphics SDK to run. Download the prebuilt release for your operating system from [GitHub Releases](https://github.com/EccleSoftLabs/EcclesiaVanity/releases); both executables detect installed NVIDIA, AMD, and Intel GPUs automatically via the host OpenCL installable client driver (ICD) and fall back to multi-core central processing unit (CPU) execution if no GPU is present.
+
+### 📦 Which package?
+
+| Platform | Asset | Contents and Installation |
 | :--- | :--- | :--- |
-| **Windows (`x64`)** | `EcclesiaVanity-v<ver>-<date>-win-x64.exe` | Installer bundling `ecclesia-vanity.exe` and `ecclesia-vanity-cli.exe` with an optional task to add `ecclesia-vanity-cli` directly to user `PATH`. |
-| **Windows Portable (`x64`)** | `EcclesiaVanity-v<ver>-<date>-win-x64-portable.zip` | Extract anywhere and run `ecclesia-vanity.exe` or `ecclesia-vanity-cli.exe` directly. |
-| **macOS (`arm64` and `x64`)** | `EcclesiaVanity-v<ver>-<date>-macos-<arch>.tar.gz` | Extract and run `./ecclesia-vanity` or place `ecclesia-vanity-cli` on `PATH` (for example, `/usr/local/bin`). |
-| **Linux (`x64`)** | `EcclesiaVanity-v<ver>-<date>-linux-x64.tar.gz` | Extract and run `./ecclesia-vanity` or place `ecclesia-vanity-cli` anywhere on a desktop or headless GPU server (the CLI requires no graphical user interface (GUI) libraries). |
+| 🪟 **Windows (`x64`)** | `EcclesiaVanity-v<ver>-<date>-win-x64.exe` | Installer bundling `ecclesia-vanity.exe` and `ecclesia-vanity-cli.exe` with an optional checkbox to add `ecclesia-vanity-cli` to user `PATH`. |
+| 🪟 **Windows Portable (`x64`)** | `EcclesiaVanity-v<ver>-<date>-win-x64-portable.zip` | Extract anywhere and run `ecclesia-vanity.exe` or `ecclesia-vanity-cli.exe` directly with zero installation. |
+| 🍎 **macOS (`arm64` & `x64`)** | `EcclesiaVanity-v<ver>-<date>-macos-<arch>.tar.gz` | Extract and run `./ecclesia-vanity` or place `ecclesia-vanity-cli` on `PATH` (for example, `/usr/local/bin`). |
+| 🐧 **Linux (`x64`)** | `EcclesiaVanity-v<ver>-<date>-linux-x64.tar.gz` | Extract and run `./ecclesia-vanity` (desktop GIMP Toolkit (GTK) 4) or place `ecclesia-vanity-cli` anywhere on a desktop or headless GPU server (links no graphical user interface (GUI) libraries). |
 
-> **Beta Binaries Notice:** Pre-release `0.1.0-beta.x` installers and portable archives are currently unsigned. Verify downloaded assets against `SHA256SUMS.txt` before execution, or compile from source below.
+> **⚠️ Beta Binaries Notice:** Pre-release `0.1.0-beta.x` installers and archives are currently unsigned. Verify downloaded files against `SHA256SUMS.txt` before execution, or compile from source below.
 
-### Running Downloaded Binaries by Operating System
+### 🛠️ Step-by-step setup by operating system
 
-#### Windows (`x64`)
+#### 🪟 Windows (`x64`)
 
-1. Download either the installer (`EcclesiaVanity-v<ver>-<date>-win-x64.exe`) or the portable archive (`EcclesiaVanity-v<ver>-<date>-win-x64-portable.zip`) together with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/EccleSoftLabs/EcclesiaVanity/releases).
-2. Verify the Secure Hash Algorithm 256 (SHA-256) digest in PowerShell (`Get-FileHash .\EcclesiaVanity-*.exe -Algorithm SHA256` or `Get-FileHash .\EcclesiaVanity-*-portable.zip -Algorithm SHA256`) against `SHA256SUMS.txt`.
-3. For the installer, run the `.exe` and check **Add `ecclesia-vanity-cli` CLI to user PATH** so `ecclesia-vanity-cli` is available in any new terminal, then launch **Ecclesia Vanity** from the Start Menu.
-4. For the portable archive, extract it to any folder and launch either binary directly without installation:
+1. Download the installer (`EcclesiaVanity-v<ver>-<date>-win-x64.exe`) or portable ZIP (`EcclesiaVanity-v<ver>-<date>-win-x64-portable.zip`) together with `SHA256SUMS.txt`.
+2. Verify the Secure Hash Algorithm 256 (SHA-256) checksum in PowerShell (`Get-FileHash .\EcclesiaVanity-*.exe -Algorithm SHA256`) against `SHA256SUMS.txt`.
+3. For the installer, run the `.exe` and check **Add `ecclesia-vanity-cli` CLI to user PATH**, then launch **Ecclesia Vanity** from the Start Menu.
+4. For the portable ZIP, extract and run either binary directly:
 
 ```powershell
 # Extract the portable archive
@@ -76,10 +159,7 @@ Set-Location .\EcclesiaVanity
 .\ecclesia-vanity-cli.exe --gpu-list
 ```
 
-#### macOS (`arm64` Apple Silicon and `x64` Intel)
-
-1. Download `EcclesiaVanity-v<ver>-<date>-macos-arm64.tar.gz` (Apple Silicon) or `EcclesiaVanity-v<ver>-<date>-macos-x64.tar.gz` (Intel) together with `SHA256SUMS.txt`.
-2. Verify the archive digest, extract both standalone executables, and run them directly (or install `ecclesia-vanity-cli` onto `PATH`):
+#### 🍎 macOS (`arm64` Apple Silicon and `x64` Intel)
 
 ```bash
 # Verify SHA-256 checksum
@@ -89,21 +169,16 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf EcclesiaVanity-v0.1.0-beta.1-YYYY-MM-DD-macos-arm64.tar.gz
 chmod +x ./ecclesia-vanity ./ecclesia-vanity-cli
 
-# Clear the macOS quarantine attribute for unsigned beta binaries if Gatekeeper blocks execution
+# Clear the quarantine attribute for unsigned beta binaries if Gatekeeper blocks execution
 xattr -dr com.apple.quarantine ./ecclesia-vanity ./ecclesia-vanity-cli
 
-# Launch the desktop workbench
+# Launch the desktop workbench, or run/install the standalone CLI
 ./ecclesia-vanity
-
-# Run the standalone CLI directly (or install it onto PATH for system-wide invocation)
 ./ecclesia-vanity-cli --gpu-list
 sudo install -m 755 ./ecclesia-vanity-cli /usr/local/bin/ecclesia-vanity-cli
 ```
 
-#### Linux (`x64`)
-
-1. Download `EcclesiaVanity-v<ver>-<date>-linux-x64.tar.gz` together with `SHA256SUMS.txt`.
-2. Verify the archive digest, extract the binaries, and launch either executable. The desktop workbench (`ecclesia-vanity`) uses the host GIMP Toolkit (GTK) 4 runtime, whereas `ecclesia-vanity-cli` links no GUI libraries and runs directly on headless GPU servers:
+#### 🐧 Linux (`x64`, Desktop and Headless GPU Servers)
 
 ```bash
 # Verify SHA-256 checksum
@@ -113,49 +188,41 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf EcclesiaVanity-v0.1.0-beta.1-YYYY-MM-DD-linux-x64.tar.gz
 chmod +x ./ecclesia-vanity ./ecclesia-vanity-cli
 
-# Launch the desktop workbench (desktop systems with GTK 4 installed)
+# Launch the desktop workbench (systems with GTK 4 installed)
 ./ecclesia-vanity
 
-# Run the standalone CLI directly (desktop or headless GPU server)
+# Run the standalone CLI directly (desktop or headless GPU server; zero GUI dependencies)
 ./ecclesia-vanity-cli --gpu-list
 
-# Optional: install the CLI onto user PATH so `ecclesia-vanity-cli` works from any directory
+# Optional: install the CLI onto user PATH
 install -Dm755 ./ecclesia-vanity-cli "$HOME/.local/bin/ecclesia-vanity-cli"
 ```
 
-Platform-specific driver notes and runtime expectations are documented further in [platforms/README.md](platforms/README.md).
+Platform-specific driver details and runtime notes are documented in [platforms/README.md](platforms/README.md).
 
-### Building from Source (Optional, for Contributors and Audits)
+---
 
-End users do not need a Rust toolchain. Contributors or security auditors who prefer reproducible local compilation require Rust `1.100+` (edition 2024; pinned in `rust-toolchain.toml` to `1.100.1`), with no OpenCL SDK needed:
+<a id="modes"></a>
 
-```bash
-# Build standalone optimized release binaries (`target/release/ecclesia-vanity` and `target/release/ecclesia-vanity-cli`)
-cargo build --release --locked -p ecclesia-vanity-cli -p ecclesia-vanity-app
+## ⚙️ Generation modes
 
-# Run the full offline verification, Native Shell manifest check, and repository hygiene audit
-cargo xtask verify
-cargo xtask nsh-check
-cargo xtask audit
-```
+Ecclesia Vanity supports three cryptographic generation modes in both the desktop workbench and `ecclesia-vanity-cli`:
 
-## Generation Modes
-
-Ecclesia Vanity provides three cryptographic generation modes in both the desktop workbench and `ecclesia-vanity-cli`:
-
-| Mode Flag | Output Type | Compute Path | Best Use Case |
+| Mode | Output | Compute Engine | Best Use Case |
 | :--- | :--- | :--- | :--- |
-| **`--mode mnemonic`** *(default)* | 12-word (128-bit) or 24-word (256-bit) BIP-39 recovery phrase, optional passphrase(s), and derivation path (`m/44'/60'/0'/0/0`) | Multi-core CPU or OpenCL GPU (`--gpu`) | Everyday wallets and hardware-wallet recovery (24-word seeds provide approximately 128-bit post-quantum (PQ) entropy against Grover search). |
-| **`--mode privkey`** | Direct 256-bit `secp256k1` private key (no mnemonic phrase) | Multi-core CPU or OpenCL GPU (`--gpu`) | Maximum vanity throughput (hundreds of millions of keys per second on a single GPU) when importing a raw private key or Web3 Keystore V3 file. |
-| **`--mode create2`** | 32-byte EIP-1014 `CREATE2` deployment salt for a given `--deployer` and `--init-code-hash` | Stack-allocated multi-core CPU Keccak-256 engine | Deterministic smart-contract addresses and PQ-upgradable smart accounts (Ethereum Request for Comments 4337 (ERC-4337) or Ethereum Improvement Proposal 7702 (EIP-7702)) with no bound elliptic-curve key. |
+| 🌱 **`--mode mnemonic`** *(default)* | 12-word (128-bit) or 24-word (256-bit) BIP-39 recovery phrase, optional passphrase(s), and derivation path (`m/44'/60'/0'/0/0`) | Multi-core CPU or OpenCL GPU (`--gpu`) | Everyday wallets and hardware-wallet recovery (24-word seeds provide approximately 128-bit post-quantum (PQ) entropy against Grover search). |
+| ⚡ **`--mode privkey`** | Direct 256-bit `secp256k1` private key (no mnemonic phrase) | Multi-core CPU or OpenCL GPU (`--gpu`) | Maximum vanity throughput (hundreds of millions of keys per second on one GPU) for raw private key or Web3 Keystore V3 imports. |
+| 🏛️ **`--mode create2`** | 32-byte EIP-1014 `CREATE2` deployment salt for a given `--deployer` and `--init-code-hash` | Stack-allocated multi-core CPU Keccak-256 engine | Deterministic smart-contract addresses and PQ-upgradable smart accounts (Ethereum Request for Comments 4337 (ERC-4337) or Ethereum Improvement Proposal 7702 (EIP-7702)) with no bound elliptic-curve key. |
 
-Key security guarantees across modes:
-
-- **Mode 1 (`mnemonic`):** Implements full Unicode normalization form compatibility decomposition (NFKD) passphrase handling, single or multi-passphrase rotation (`--passphrase`, `EV_PASSPHRASE`, or `--passphrase-file`), and configurable Bitcoin Improvement Proposal 32 (BIP-32) and Bitcoin Improvement Proposal 44 (BIP-44) hierarchical deterministic (HD) derivation paths.
-- **Mode 2 (`privkey`):** Every GPU work-item and CPU worker thread draws an independent 256-bit base scalar directly from the host operating system (OS) cryptographically secure pseudorandom number generator (CSPRNG), optionally mixed with user-supplied entropy via hash-based message authentication code (HMAC) extract-and-expand key derivation with Secure Hash Algorithm 512 (HKDF-SHA512) and re-seeded every $2^{20}$ steps per lane. This design avoids the 32-bit seed-space collapse exploited in Profanity.
+- **Mode 1 (`mnemonic`):** Implements full Unicode normalization form compatibility decomposition (NFKD) passphrase handling, single or multi-passphrase rotation (`--passphrase`, `EV_PASSPHRASE`, or `--passphrase-file`), and configurable Bitcoin Improvement Proposal 32 (BIP-32) and BIP-44 hierarchical deterministic (HD) derivation paths.
+- **Mode 2 (`privkey`):** Every GPU work-item and CPU worker draws an independent 256-bit base scalar directly from the host OS CSPRNG, optionally mixed with extra user entropy via hash-based message authentication code (HMAC) extract-and-expand key derivation with Secure Hash Algorithm 512 (HKDF-SHA512) and re-seeded every $2^{20}$ steps per lane, avoiding the 32-bit seed-space collapse exploited in Profanity.
 - **Mode 3 (`create2`):** Computes $\mathrm{keccak256}(\mathrm{0xff} \parallel \mathrm{deployer} \parallel \mathrm{salt} \parallel \mathrm{init\_code\_hash})[12..32]$ directly. Because no elliptic-curve public key is bound to the address, upgradable smart accounts can later migrate to National Institute of Standards and Technology (NIST) Federal Information Processing Standards (FIPS) [FIPS 204 Module-Lattice-Based Digital Signature Algorithm (ML-DSA)](https://csrc.nist.gov/pubs/fips/204/final) or [FIPS 205 Stateless Hash-Based Digital Signature Algorithm (SLH-DSA)](https://csrc.nist.gov/pubs/fips/205/final) signatures while keeping the exact vanity address.
 
-## Command-Line Usage Reference
+---
+
+<a id="cli-usage"></a>
+
+## 💻 Command-line usage
 
 Invoke `ecclesia-vanity-cli` from any directory once placed on `PATH` (or prefix with `./ecclesia-vanity-cli` on macOS and Linux, and `.\ecclesia-vanity-cli.exe` on Windows):
 
@@ -214,33 +281,40 @@ Storage, Vault & Automation:
   -V, --version                Print version and ISO-8601 release date
 ```
 
-### Secret-Safe Environment Variables
+### 🔑 Secret-safe environment variables
 
-Passing passphrases, passwords, or extra entropy via environment variables or files keeps sensitive strings out of shell history and process listings:
+Passing passphrases, vault passwords, or extra entropy via environment variables or files keeps sensitive strings out of shell history and process lists:
 
-| Environment Variable | Purpose |
+| Variable | Purpose |
 | :--- | :--- |
 | `EV_PASSPHRASE` | Supplies one or more comma-separated BIP-39 passphrases in `--mode mnemonic` without passing `--passphrase` on the command line. |
 | `EV_EXTRA_ENTROPY` | Supplies extra user entropy mixed with the host OS CSPRNG via HKDF-SHA512. |
-| `EV_VAULT_PASSWORD` | Unlocks an Argon2id and AES-256-GCM encrypted SQLite vault (override variable name via `--vault-password-env`). |
-| `EV_BACKUP_PASSWORD` | Decrypts an `.evault.json` backup during `--restore-backup` (override variable name via `--backup-password-env`). |
+| `EV_VAULT_PASSWORD` | Unlocks an Argon2id and AES-256-GCM encrypted SQLite vault (override name with `--vault-password-env`). |
+| `EV_BACKUP_PASSWORD` | Decrypts an `.evault.json` backup during `--restore-backup` (override name with `--backup-password-env`). |
 
-On Windows PowerShell, assign variables before running the command and clear them immediately afterward (for example, `$env:EV_PASSPHRASE="alpha,beta"; .\ecclesia-vanity-cli.exe ...; Remove-Item Env:EV_PASSPHRASE`).
+On Windows PowerShell, set variables ahead of the command and clear them immediately afterward (for example, `$env:EV_PASSPHRASE="alpha,beta"; .\ecclesia-vanity-cli.exe ...; Remove-Item Env:EV_PASSPHRASE`).
 
-## Benchmarks
+---
 
-All throughput figures below were measured directly with the compiled release binary (`ecclesia-vanity-cli`) on an unthrottled Windows workstation equipped with an **AMD Ryzen 7 6800H** (16 logical threads) and an **NVIDIA GeForce RTX 3070 Laptop GPU** (40 compute units, 8 GiB video random access memory (VRAM), OpenCL 3.0 CUDA driver). Every GPU match emitted during live search is independently re-derived and verified on the CPU through `ecclesia-vanity-core` before output or storage.
+<a id="benchmarks"></a>
+
+## 📊 Benchmarks
+
+Measured directly with the compiled release binary (`ecclesia-vanity-cli`) on an unthrottled Windows workstation equipped with an **AMD Ryzen 7 6800H** (16 logical threads) and an **NVIDIA GeForce RTX 3070 Laptop GPU** (40 compute units, 8 GiB VRAM, OpenCL 3.0 CUDA driver). Every live GPU match is independently re-derived and verified on the CPU via `ecclesia-vanity-core` before output or storage.
 
 | Generation Mode | CPU (16 Threads) | OpenCL GPU (RTX 3070 Laptop) | Observed Speedup |
 | :--- | :---: | :---: | :---: |
-| **Mode 1: BIP-39 Mnemonic (12-word)** | 2,680 w/s | ~160,000 w/s | ~60x |
-| **Mode 1: BIP-39 Mnemonic (24-word + 3 passphrases)** | 2,391 w/s | 133,603 to 146,471 w/s | ~56x to 61x |
-| **Mode 2: Direct Private Key (`secp256k1`)** | 692,016 to 780,044 w/s | 348,665,073 to 373,439,490 w/s | ~450x to 540x |
-| **Mode 3: EIP-1014 `CREATE2` Salt (Keccak-256)** | 11,894,643 salts/s | Uses multi-core CPU engine automatically | Native CPU engine |
+| 🌱 **Mode 1: BIP-39 Mnemonic (12-word)** | `2,680 w/s` | **`~160,000 w/s`** | **~60x** |
+| 🌱 **Mode 1: BIP-39 Mnemonic (24-word + 3 passphrases)** | `2,391 w/s` | **`133,603 to 146,471 w/s`** | **~56x to 61x** |
+| ⚡ **Mode 2: Direct Private Key (`secp256k1`)** | `692,016 to 780,044 w/s` | **`348.67M to 373.44M w/s`** | **~450x to 540x** |
+| 🏛️ **Mode 3: EIP-1014 `CREATE2` Salt (Keccak-256)** | **`11.89M salts/s`** | Uses multi-core CPU engine automatically | Native CPU engine |
 
-> **Benchmarking Note:** When measuring pure hardware throughput with `--dry-run --duration <seconds>`, pass a high-difficulty prefix (such as `--prefix 0x00000000`) so CPU runs do not spend time constructing millions of candidate wallet structs. On laptops, sustained full-load runs can trigger GPU thermal throttling; use `--gpu-duty 75` (Cool) or `--gpu-duty 50` (Quiet) for quiet long-running sessions.
+> **💡 Tip:** When benchmarking raw throughput with `--dry-run --duration <seconds>`, pass a high-difficulty prefix (such as `--prefix 0x00000000`) so CPU runs do not spend time constructing millions of candidate wallet structs. On laptops, use `--gpu-duty 75` (Cool) or `--gpu-duty 50` (Quiet) for quiet long-running searches.
 
-### Reproducible Benchmark Commands and Sample Output
+<details>
+<summary><b>📋 Reproducible benchmark commands and raw measurements</b></summary>
+
+<br>
 
 #### Mode 1: BIP-39 24-Word Mnemonic with 3 Passphrases (CPU vs. GPU)
 
@@ -279,11 +353,17 @@ Difficulty: ~1099511627776 attempts/match
 Done: checked 95564357 wallets, matched 0 in 8.03s (11894643.28 w/s)
 ```
 
-## Command-Line Examples
+</details>
+
+---
+
+<a id="examples"></a>
+
+## 🧪 Command-line examples
 
 All keys and phrases printed in the sample outputs below were generated during ephemeral throwaway runs for documentation purposes only and must never be funded. In interactive terminals, `ecclesia-vanity-cli` renders a live progress bar, aligned result tables, and American National Standards Institute (ANSI) color highlighting on matched prefixes, suffixes, and throughput metrics (automatically disabled when piped, when `NO_COLOR` is set, or under `--json` or `--color never`).
 
-### 1. Inspect Detected OpenCL GPUs
+### 🔍 1. Inspect detected OpenCL GPUs
 
 ```console
 $ ecclesia-vanity-cli --gpu-list
@@ -292,9 +372,7 @@ Detected OpenCL GPU Devices:
 [1] gfx1035 (6 CUs, 6345 MiB, OpenCL 2.0 AMD-APP (3628.0))
 ```
 
-### 2. Basic 12-Word BIP-39 Vanity Search (Memory-Only)
-
-Generate two verified 12-word wallets starting with `0x00` without writing anything to disk:
+### 🌱 2. Basic 12-word BIP-39 vanity search (Memory-Only)
 
 ```console
 $ ecclesia-vanity-cli --mode mnemonic --prefix 0x00 -n 2 --memory-only
@@ -320,9 +398,7 @@ Total Checked  : 163
 Total Matched  : 2
 ```
 
-### 3. High-Throughput Direct Private Key Search on GPU
-
-Search direct `secp256k1` keys on the primary GPU, target a specific GPU index, combine all installed GPUs, or cap thermal duty for laptop cooling:
+### ⚡ 3. High-throughput Direct Private Key mode on GPU
 
 ```console
 # Primary GPU at 75% thermal duty, finding 5 addresses starting with 0x000000
@@ -333,7 +409,7 @@ $ ecclesia-vanity-cli --mode privkey --prefix 0xdead --suffix beef -n 3 --gpu-de
 $ ecclesia-vanity-cli --mode privkey --prefix 0x000000 -n 2 --all-gpus --memory-only
 ```
 
-Sample CPU output (`--mode privkey --prefix 0x0000 -n 2 --memory-only`):
+Sample formatted output (`--mode privkey --prefix 0x0000 -n 2 --memory-only`):
 
 ```console
 ==================== Ecclesia Vanity =======================
@@ -358,9 +434,7 @@ Total Checked  : 57,998
 Total Matched  : 2
 ```
 
-### 4. 24-Word BIP-39 Seed Phrase with Passphrases, Custom HD Path, and Extra Entropy
-
-Rotate across multiple BIP-39 passphrases (from `EV_PASSPHRASE` or a plain-text Unicode Transformation Format 8-bit (UTF-8) passphrase file), mix dice-roll user entropy via HKDF-SHA512, and optionally select an alternate HD derivation path (such as Ledger Live Account 2 `m/44'/60'/1'/0/0` or all-hardened `m/44'/60'/0'/0'/0'`):
+### 🔐 4. 24-word BIP-39 with passphrases, custom HD path, and extra entropy
 
 ```console
 $ EV_PASSPHRASE="alpha,beta,gamma" EV_EXTRA_ENTROPY="dice-415263-621435" \
@@ -386,40 +460,28 @@ Total Duration : 0.57s
 Total Checked  : 1,291
 Total Matched  : 2
 
-# Add --gpu for ~133K-146K w/s on RTX 3070 Laptop GPU, or load passphrases from a file with a custom HD path
+# Add --gpu for ~133K-146K w/s on RTX 3070 Laptop GPU, or load passphrases from a plain-text Unicode Transformation Format 8-bit (UTF-8) file with a custom HD path
 $ ecclesia-vanity-cli --mode mnemonic --bits 256 --passphrase-file passphrases.txt --hd-path "m/44'/60'/1'/0/0" --prefix 0x0000 -n 3 --gpu --memory-only
 ```
 
-### 5. Multi-Pair Prefix and Suffix Rules, Contains, Strict Mode, and Case-Sensitive EIP-55
-
-Combine comma-separated prefixes and suffixes, independent `--pair PREFIX:SUFFIX` clauses (GPU-accelerated up to 32 pairs), substring filters, and exact mixed-case EIP-55 checksum matching:
+### 🎯 5. Multi-pair rules, strict contains, EIP-55 case sensitivity, and 3-engine regex
 
 ```bash
-# Match addresses starting with 0xcccc AND ending with cccc, OR starting with 0xaaaa AND ending with aaaa
+# Disjunctive prefix/suffix pairs: (0xcccc...cccc) OR (0xaaaa...aaaa)
 ecclesia-vanity-cli --mode privkey --pair 0xcccc:cccc --pair 0xaaaa:aaaa -n 3 --gpu --memory-only
 
 # Require ALL substrings ("cafe" AND "babe") inside the address body
 ecclesia-vanity-cli --mode privkey --prefix 0x00 --contains cafe,babe --strict -n 2 --gpu --memory-only
 
-# Match exact EIP-55 uppercase/lowercase checksum letters ("0xDead" with capital D and lowercase ead)
+# Match exact mixed-case EIP-55 checksum letters ("0xDead" with capital D and lowercase ead)
 ecclesia-vanity-cli --mode privkey --prefix 0xDead --case-sensitive-hex -n 2 --gpu --memory-only
-```
 
-### 6. Regular Expressions Across Three Dialects (RE2, PCRE, and Oniguruma)
-
-Select linear-time Rust `regex` (RE2 deterministic finite automaton (DFA), resistant to regular expression denial of service (ReDoS)), Perl-compatible regular expressions (PCRE) with backreferences and lookarounds, or Oniguruma. Multiple `--regex` flags match any pattern by default, or all patterns when `--regex-all` is set:
-
-```bash
-# RE2 (default fast DFA): starts with 0x0000 and ends with cafe (anchored hex hints accelerate on GPU)
+# RE2 (default fast deterministic finite automaton (DFA), resistant to regular expression denial of service (ReDoS))
 ecclesia-vanity-cli --mode privkey --regex '^0x0000.*cafe$' -n 2 --gpu --memory-only
-
-# RE2 with --regex-eip55: exact mixed-case EIP-55 checksum prefix
 ecclesia-vanity-cli --mode privkey --regex '^0xDeadBeef' --regex-eip55 -n 1 --gpu --memory-only
 
-# PCRE (\1 backreference): matching four-character start and end bookends (pair with --prefix for GPU pre-filtering)
+# Perl-compatible regular expressions (PCRE) with backreferences (\1) and negative lookahead
 ecclesia-vanity-cli --mode privkey --prefix 0x00 --regex '^0x([0-9a-f]{4}).*\1$' --regex-engine pcre -n 2 --gpu --memory-only
-
-# PCRE (negative lookahead): exactly three leading zeros (fourth hex character is not 0)
 ecclesia-vanity-cli --mode privkey --prefix 0x000 --regex '^0x000(?!0)' --regex-engine pcre -n 2 --gpu --memory-only
 
 # Oniguruma (character-class intersection and named backreferences)
@@ -427,11 +489,7 @@ ecclesia-vanity-cli --mode privkey --regex '^0x[a-f&&[^bd]]{6}' --regex-engine o
 ecclesia-vanity-cli --mode privkey --regex '^0x(?<tag>[0-9a-f]{4}).*\k<tag>$' --regex-engine oniguruma -n 2 --memory-only
 ```
 
-The complete regex dialect matrix and GPU pre-filter guidance appear in [docs/SECURITY_AND_DERIVATION_PATHS.md](docs/SECURITY_AND_DERIVATION_PATHS.md).
-
-### 7. Mode 3: EIP-1014 `CREATE2` Deterministic Smart-Contract Salt Grinding
-
-Grind 32-byte deployment salts for a factory address (`--deployer`) and bytecode hash (`--init-code-hash`) to obtain a vanity smart-contract or upgradable smart-account address:
+### 🏛️ 6. Mode 3: EIP-1014 `CREATE2` deterministic salt grinding
 
 ```console
 $ ecclesia-vanity-cli --mode create2 \
@@ -460,12 +518,10 @@ Total Checked  : 69,120
 Total Matched  : 2
 ```
 
-### 8. Encrypted SQLite Vault, Backup Restore, Exports, Reset, and JSON Automation
-
-Store verified matches into SQLite write-ahead logging (WAL) vaults, export comma-separated values (CSV) or JavaScript Object Notation (JSON) files, suppress secrets on terminal output, or emit structured JSON lines for scripts:
+### 🗄️ 7. Encrypted SQLite vault, backups, exports, reset, and JSON automation
 
 ```console
-# Suppress secrets on stdout while emitting machine-readable JSON lines
+# Suppress secrets on stdout while emitting machine-readable JavaScript Object Notation (JSON) lines
 $ ecclesia-vanity-cli --mode privkey --prefix 0x000 -n 2 --memory-only --no-print-secrets --json
 {"address":"0x000431585f00a444ec75eee1ab29f23cf26700f9","checksum_address":"0x000431585F00A444Ec75eeE1ab29F23cf26700f9","bits":0}
 {"address":"0x0008725c236ba2efca4bf0f0a625a3285a778c63","checksum_address":"0x0008725C236bA2EfCA4BF0f0a625a3285a778C63","bits":0}
@@ -473,52 +529,115 @@ $ ecclesia-vanity-cli --mode privkey --prefix 0x000 -n 2 --memory-only --no-prin
 ```
 
 ```bash
-# Save verified matches into a named SQLite vault database (unlocking automatically via EV_VAULT_PASSWORD if encrypted)
+# Save verified matches into a named SQLite vault (unlocks automatically via EV_VAULT_PASSWORD if encrypted)
 EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db --mode mnemonic --bits 256 --prefix 0x0000 -n 5 --gpu
 
 # Restore an Argon2id + AES-256-GCM `.evault.json` backup into `--db`
 EV_VAULT_PASSWORD="<master>" EV_BACKUP_PASSWORD="<backup>" ecclesia-vanity-cli --db vanity_vault.db --restore-backup backup.evault.json
 
-# Export all wallets from `--db` to CSV or JSON without running a search (`-n 0`)
+# Export all wallets from `--db` to comma-separated values (CSV) or JSON without running a search (`-n 0`)
 EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db -n 0 --export-csv wallets.csv --export-json wallets.json
 
-# Permanently reset an encrypted vault (deletes saved wallets, removes encryption metadata, and scrubs SQLite pages)
+# Permanently reset an encrypted vault (deletes saved wallets, removes encryption, and scrubs SQLite pages)
 ecclesia-vanity-cli --db vanity_vault.db --reset-vault
 ```
 
-## Security Controls and Desktop Workbench
+---
 
-### Encrypted Vault and Cross-Platform Hardening
+<a id="security"></a>
 
-At-rest storage (`ecclesia_vanity.db`) and encrypted backups (`*.evault.json`) use Argon2id (`64 MiB`, `t=3`, `p=4`) key derivation paired with AES-256-GCM authenticated encryption with associated data (AEAD), providing approximately 128-bit PQ symmetric security aligned with [National Security Agency (NSA) Commercial National Security Algorithm Suite 2.0 (CNSA 2.0)](https://media.defense.gov/2022/Sep/07/2003071834/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS_.PDF). Until vault encryption is enabled, the desktop application defaults to **Memory-Only** mode, keeping verified matches strictly in random access memory (RAM) with zero disk writes. For interoperability with MetaMask, Geth, and Foundry `cast`, individual keys can also be exported in the standard [Ethereum Web3 Secret Storage V3](https://ethereum.org/developers/docs/data-structures-and-encoding/web3-secret-storage/) format (`keystore-*.json`).
+## 🛡️ Security and hardening
 
-Defense-in-depth protections extend across storage, memory, clipboard, and display boundaries:
+At-rest vaults (`ecclesia_vanity.db`) and encrypted backups (`*.evault.json`) use Argon2id (`64 MiB`, `t=3`, `p=4`) key derivation paired with AES-256-GCM authenticated encryption with associated data (AEAD), providing approximately 128-bit PQ symmetric security aligned with [National Security Agency (NSA) Commercial National Security Algorithm Suite 2.0 (CNSA 2.0)](https://media.defense.gov/2022/Sep/07/2003071834/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS_.PDF). Until encryption is enabled, the desktop application defaults to **Memory-Only** mode, keeping verified matches strictly in random access memory (RAM) with zero disk writes.
 
-- **Zero-SDK GPU memory hygiene:** The compute layer resolves host OpenCL drivers dynamically (`OpenCL.dll` loaded strictly through `LOAD_LIBRARY_SEARCH_SYSTEM32` on Windows, `libOpenCL.so.1` on Linux, and `OpenCL.framework/OpenCL` on macOS). On shutdown or interruption, the runner overwrites sensitive OpenCL VRAM buffers with zeros, and every candidate match is re-verified on the CPU before display or persistence.
-- **Forensic SQLite hygiene:** Every database connection activates `PRAGMA secure_delete = ON` and executes `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` after single-wallet deletion, vault clearing, or encryption migration. Directories (`0o700`) and sensitive files (`0o600`) are pre-created with owner-only permissions on Unix platforms, and Windows files receive `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`.
-- **Screen-capture Privacy Shield:** Enabled by default on Windows 10 and 11 via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`, applied as best-effort `NSWindowSharingNone` on macOS (explicitly labeled **Shield Best-Effort** because `ScreenCaptureKit` can bypass it), and transparently marked **Shield N/A** on Linux where no universal compositor capture-exclusion mechanism exists.
-- **Clipboard protection:** Copies on Windows attach Microsoft sensitive clipboard formats excluding Windows Clipboard History (`Win+V`) and Cloud Clipboard, while macOS tags pasteboard entries with `ConcealedType`, `TransientType`, and `AutoGeneratedType`. Sectioned out-of-order copying (`P1..PN`, three to six parts) and a configurable SHA-256 verified auto-clear timer (1 to 3600 seconds, default 30 seconds) further limit accidental leakage without overwriting unrelated later copies.
-- **Memory and verification guards:** Best-effort process crash-dump suppression (`SetErrorMode` and `WerSetFlags` on Windows; `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0` on Linux and Android; `RLIMIT_CORE=0` and release `PT_DENY_ATTACH` on macOS and iOS) pairs with optional RAM-only **Extra User Entropy** (mixed via HKDF-SHA512), the built-in **Offline Wallet Inspector** with wallet-compatibility HD path presets, and global keyboard shortcuts (`Ctrl/Cmd+Enter`, `Ctrl/Cmd+L`, `Ctrl/Cmd+,`, `Ctrl/Cmd+=/- /0`, and `Esc`).
+- **Zero-SDK GPU hygiene:** Loads `OpenCL.dll` strictly through `LOAD_LIBRARY_SEARCH_SYSTEM32` on Windows (`libOpenCL.so.1` on Linux, `OpenCL.framework/OpenCL` on macOS), overwrites sensitive OpenCL VRAM buffers with zeros on stop, and re-verifies every candidate match independently on the CPU.
+- **Forensic SQLite hygiene:** Activates `PRAGMA secure_delete = ON` on every connection, runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` after deletion or reset, applies `0o700` / `0o600` Unix permissions, and sets `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on Windows.
+- **Clipboard & display protection:** Windows copies exclude Clipboard History (`Win+V`) and Cloud Clipboard; macOS sets `ConcealedType`, `TransientType`, and `AutoGeneratedType`; sectioned out-of-order copying (`P1..PN`) and a SHA-256 verified auto-clear timer (1 to 3600 seconds, default 30s) limit accidental exposure.
+- **Memory & crash-dump guards:** Applies best-effort crash-dump suppression (`SetErrorMode` and `WerSetFlags` on Windows; `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0` on Linux and Android; `RLIMIT_CORE=0` and release `PT_DENY_ATTACH` on macOS and iOS) alongside the air-gapped **Offline Wallet Inspector**.
 
-### Desktop Workbench and Customization
+Full security documentation and threat boundaries:
 
-The desktop interface supports four live-switchable merged titlebar designs (Designs A, B, C, and Slim-Caption D, each reserving a fixed two-centimeter window-drag zone to the left of the native caption buttons), eight themes (four Dark and four Light, including **Quiet Dark** and **Quiet Light** patterned after [Quiet (`quiet.md`)](https://quiet.md)), and a Quiet-patterned Settings interface that opens in its own standalone OS window by default and docks or undocks on demand. Additional controls include eight selectable application icons (updating running windows, Start Menu shortcuts, and pinned taskbar icons live, with an optional theme auto-switch toggle set off by default), independent UI scale and font scale inputs (70 to 200 percent), a searchable OS system font selector for Ethereum address display with live EIP-55 confusable-glyph inspection, four selectable search animations with configurable Before, Current, and After scan colors, cursor-draggable sidebar resizing, responsive narrow-window compaction, and named **Saved Runs** for one-click reuse.
+- 📜 **[SECURITY.md](SECURITY.md):** Vulnerability disclosure policy, security controls inventory, threat-model boundaries, and audit commands.
+- 🧭 **[docs/SECURITY_AND_DERIVATION_PATHS.md](docs/SECURITY_AND_DERIVATION_PATHS.md):** Post-quantum analysis (Grover and Shor), AES-256-GCM versus legacy Web3 Keystore V3 (`aes-128-ctr`) rationale, Profanity immunity proof, BIP-32/BIP-44 path comparison table, complete regex matrix, and offline Foundry `cast` verification commands.
 
-## Workspace Architecture
+> Production keys should always be generated and stored on a trusted offline workstation. For long-horizon custody, prefer 24-word seed phrases (or `CREATE2` smart accounts), enable Argon2id + AES-256-GCM vault encryption (or stay in **Memory-Only** mode), and cross-verify high-value addresses offline before funding.
 
-This repository separates cryptographic primitives, dynamic GPU execution, encrypted storage, command-line tooling, UI presentation, and build automation into six workspace crates so each layer can be audited and tested independently.
+---
+
+<a id="faq"></a>
+
+## ❓ FAQ
+
+<details>
+<summary><b>Does Ecclesia Vanity ever connect to the internet?</b></summary>
+<br>
+No. Neither the desktop workbench nor <code>ecclesia-vanity-cli</code> makes any network requests, analytics calls, or update checks. Both behave identically on a completely air-gapped workstation.
+</details>
+
+<details>
+<summary><b>Is it immune to the 2022 Profanity private-key recovery vulnerability?</b></summary>
+<br>
+Yes. Profanity seeded a single 64-bit Mersenne Twister pseudorandom number generator (PRNG) with only 32 bits of entropy, allowing attackers to invert public keys in seconds. In Ecclesia Vanity Mode 2, every OpenCL GPU work-item and every CPU worker draws an independent 256-bit base scalar directly from the host OS CSPRNG (optionally mixed with user entropy via HKDF-SHA512) and re-seeds every 2<sup>20</sup> steps per lane. See the full proof in <a href="docs/SECURITY_AND_DERIVATION_PATHS.md">docs/SECURITY_AND_DERIVATION_PATHS.md</a>.
+</details>
+
+<details>
+<summary><b>Do I need Rust, Cargo, or the CUDA/OpenCL SDK installed to run it?</b></summary>
+<br>
+No. Prebuilt Windows, macOS, and Linux binaries ship as self-contained executables that load the host GPU driver's OpenCL runtime dynamically at runtime. Rust is only needed if you choose to compile from source.
+</details>
+
+<details>
+<summary><b>Can I run the CLI on a headless Linux GPU server without GTK or a desktop?</b></summary>
+<br>
+Yes. <code>ecclesia-vanity-cli</code> links zero GUI or GTK libraries and runs directly over SSH on headless NVIDIA, AMD ROCm, or Intel OpenCL servers.
+</details>
+
+<details>
+<summary><b>Why does Web3 Keystore V3 export use AES-128-CTR while the vault uses AES-256-GCM?</b></summary>
+<br>
+Mainstream Ethereum tools (MetaMask, Geth, Foundry <code>cast</code>) strictly require <code>"cipher": "aes-128-ctr"</code> under the legacy Web3 Secret Storage V3 specification and reject non-standard cipher strings. Ecclesia Vanity uses Argon2id + AES-256-GCM (~128-bit PQ symmetric security) for primary SQLite vaults and <code>.evault.json</code> backups, while offering optional Web3 Keystore V3 exports strictly for interoperability.
+</details>
+
+<details>
+<summary><b>Why do Windows SmartScreen or macOS Gatekeeper show a warning on beta releases?</b></summary>
+<br>
+Pre-release <code>0.1.0-beta.x</code> binaries are currently unsigned. Always verify the SHA-256 digest against <code>SHA256SUMS.txt</code> from the release page, or build reproducibly from source using <code>cargo build --release --locked</code>.
+</details>
+
+---
+
+<a id="build"></a>
+
+## 🏗️ Architecture and building from source
+
+End users do not need a Rust toolchain. Contributors or auditors compiling locally require Rust `1.100+` (edition 2024; pinned in `rust-toolchain.toml` to `1.100.1`), with no vendor OpenCL SDK required:
+
+```bash
+# Build standalone optimized release binaries (`target/release/ecclesia-vanity` and `target/release/ecclesia-vanity-cli`)
+cargo build --release --locked -p ecclesia-vanity-cli -p ecclesia-vanity-app
+
+# Run the full offline verification, Native Shell manifest check, and repository hygiene audit
+cargo xtask verify
+cargo xtask nsh-check
+cargo xtask audit
+```
+
+<details>
+<summary><b>📂 Workspace layout &amp; release versioning convention</b></summary>
+
+<br>
 
 ```text
 EcclesiaVanity/
 ├── app/                # Native Shell manifest (`nsh.json`) and design tokens (`themes/`)
 ├── crates/
-│   ├── core/           # Pure Rust cryptography (BIP-39, NFKD, PBKDF2, BIP-44, secp256k1, Keccak-256, EIP-1014 CREATE2, HKDF-SHA512) and CPU search engine
-│   ├── gpu/            # Zero-SDK dynamic OpenCL 1.2+ loader, kernels, multi-GPU scheduler, VRAM zeroization, thermal duty throttle, and CPU verification
-│   ├── store/          # Bundled SQLite3 WAL vault with PRAGMA secure_delete, Argon2id + AES-256-GCM encryption, `.evault.json`, Web3 V3, and CSV/JSON export
-│   ├── cli/            # Headless command-line binary (`ecclesia-vanity-cli`)
-│   ├── app/            # Cross-platform Native Shell desktop and mobile UI (`ecclesia-vanity`) and OS process/clipboard hardening
+│   ├── core/           # Pure Rust cryptography (BIP-39, NFKD, PBKDF2, BIP-44, secp256k1, Keccak-256, EIP-1014 CREATE2, HKDF-SHA512) and CPU engine
+│   ├── gpu/            # Zero-SDK dynamic OpenCL 1.2+ loader, kernels, multi-GPU scheduler, VRAM zeroization, thermal throttle, and CPU verification
+│   ├── store/          # Bundled SQLite3 WAL vault with PRAGMA secure_delete, Argon2id + AES-256-GCM encryption, `.evault.json`, Web3 V3, CSV/JSON export
+│   ├── cli/            # Standalone headless CLI (`ecclesia-vanity-cli`) with live progress bar, ANSI styling, and JSONL output
+│   ├── app/            # Cross-platform Native Shell desktop & mobile UI (`ecclesia-vanity`) and OS process/clipboard hardening
 │   └── xtask/          # Zero-dependency workspace automation (`cargo xtask verify|audit|build-release|build-installer`)
-├── docs/               # Security guide, post-quantum analysis, derivation path comparison, and release screenshots
+├── docs/               # Hero banners, release screenshots, security guide, post-quantum analysis, and derivation path comparison
 ├── platforms/          # Platform integration notes and Windows Inno Setup 6 packaging scripts
 ├── tests/              # Integration and verification suite documentation
 ├── vendor/             # Vendoring policy (zero vendored forks required)
@@ -526,22 +645,21 @@ EcclesiaVanity/
 └── THIRD_PARTY_NOTICES.md
 ```
 
-## Release and Versioning Convention
+Ecclesia Vanity follows [Semantic Versioning 2.0.0 (SemVer)](https://semver.org/) paired with an International Organization for Standardization 8601 (ISO-8601) coordinated universal time (UTC) release date (`YYYY-MM-DD`):
 
-Ecclesia Vanity uses [Semantic Versioning 2.0.0 (SemVer)](https://semver.org/) paired with an International Organization for Standardization 8601 (ISO-8601) coordinated universal time (UTC) release date (`YYYY-MM-DD`) wherever builds are surfaced:
+- **Git Tag:** `v0.1.0-beta.1`
+- **GitHub Release Title:** `Ecclesia Vanity v0.1.0-beta.1 (YYYY-MM-DD)`
+- **Asset Filenames:** `EcclesiaVanity-v0.1.0-beta.1-YYYY-MM-DD-<platform>.<ext>` + `SHA256SUMS.txt`
+- **In-App Settings & CLI `--version`:** `v0.1.0-beta.1 (YYYY-MM-DD)`
 
-- **Git Tag:** `v0.1.0-beta.1` (pure SemVer 2.0.0, URL-safe).
-- **GitHub Release Title:** `Ecclesia Vanity v0.1.0-beta.1 (YYYY-MM-DD)`.
-- **Installer and Asset Filenames:** `EcclesiaVanity-v0.1.0-beta.1-YYYY-MM-DD-<platform>.<ext>` (accompanied by `SHA256SUMS.txt`).
-- **In-App Settings and CLI `--version`:** `v0.1.0-beta.1 (YYYY-MM-DD)`.
+</details>
 
-## Security Documentation and Threat Boundaries
+---
 
-- **[SECURITY.md](SECURITY.md):** Vulnerability reporting process, security controls inventory (Argon2id and AES-256-GCM vault, HKDF-SHA512 entropy mixing, RAM and VRAM zeroization, OS crash-dump and clipboard hardening, Profanity immunity, and PQ posture), threat-model boundaries, and audit verification commands.
-- **[docs/SECURITY_AND_DERIVATION_PATHS.md](docs/SECURITY_AND_DERIVATION_PATHS.md):** Detailed PQ threat analysis (Grover and Shor algorithms, the rationale for using AES-256-GCM in Ecclesia Vanity while retaining `aes-128-ctr` for legacy Web3 Keystore V3 interoperability, and `CREATE2` smart-account migration paths), Profanity 32-bit pseudorandom number generator (PRNG) immunity proof, BIP-32 and BIP-44 derivation path comparison table, cross-platform OS hardening matrix, and offline Foundry `cast` verification commands.
+<a id="license"></a>
 
-Production keys should be generated and stored on a trusted offline workstation. For long-horizon custody, prefer 24-word seed phrases (or `CREATE2` smart accounts), enable Argon2id and AES-256-GCM vault encryption (or operate in **Memory-Only** mode), and cross-verify high-value addresses offline before funding.
+## 📜 Credits and license
 
-## License
+Built in Rust with [Native Shell (`nsh`)](https://nsh.dev), with Settings architecture and Quiet Light / Quiet Dark theme inspiration from [Quiet (`quiet.md`)](https://quiet.md) and CLI walkthrough inspiration from [Planxnx/ethereum-wallet-generator](https://github.com/Planxnx/ethereum-wallet-generator).
 
-MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Licensed under the **MIT License**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
