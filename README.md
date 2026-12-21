@@ -15,10 +15,10 @@ All interface captures below were generated on Windows against an isolated, thro
 | ![Main desktop workbench in Graphite Dark theme with Design D Slim-Caption titlebar and SQLite vault cards](docs/screenshots/01-workbench-graphite-dark.png) | ![Main desktop workbench in Quiet Light theme patterned after Quiet with vault cards](docs/screenshots/02-workbench-quiet-light.png) |
 | *Graphite Dark theme with Design D slim-caption chrome, live telemetry strip, left index rail, and four-part split-copy controls.* | *Quiet Light theme patterned after [Quiet (`quiet.md`)](https://quiet.md) with high-contrast card surfaces and masked vault secrets.* |
 
-| Full-Height Split Chrome (Parchment Light, Design B) | Active Live Search Animation (Radar Sweep) |
+| Full-Height Split Chrome (Quiet Dark, Design B) | Active Live Search Animation (Radar Sweep) |
 | :---: | :---: |
-| ![Parchment Light theme using Design B Full-Height Split titlebar chrome](docs/screenshots/03-workbench-parchment-split.png) | ![Active GPU vanity search showing Radar Sweep 2D canvas animation and live throughput telemetry](docs/screenshots/04-live-search-animation.png) |
-| *Design B full-height split layout in Parchment Light, bringing sidebar and workspace tabs to the top window edge.* | *Live GPU search displaying the Radar Sweep canvas animation with Before, Current, and After scan colors.* |
+| ![Quiet Dark theme using Design B Full-Height Split titlebar chrome](docs/screenshots/03-workbench-quiet-dark-split.png) | ![Active GPU vanity search showing Radar Sweep 2D canvas animation and live throughput telemetry](docs/screenshots/04-live-search-animation.png) |
+| *Design B full-height split layout in Quiet Dark, aligning the sidebar and workspace controls directly with the top window chrome.* | *Live GPU search displaying the Radar Sweep canvas animation with Before, Current, and After scan colors.* |
 
 | Standalone Settings Window (Layout and Theme) | App Icons and Display Scaling (Quiet Dark) |
 | :---: | :---: |
@@ -208,6 +208,8 @@ Storage, Vault & Automation:
   --reset-vault                Permanently delete saved wallets, clear vault encryption, scrub SQLite pages, and exit
   --no-print-secrets           Print only EIP-55 addresses to stdout (hide mnemonics, private keys, and passphrases)
   --json                       Emit verified matches and the final summary as newline-delimited JSON
+  --color <MODE>               Control ANSI terminal color output: auto, always, or never (respects NO_COLOR) [default: auto]
+  --no-progress                Disable live in-place progress bar animation (alias: --compatible)
   -h, --help                   Show command-line help summary
   -V, --version                Print version and ISO-8601 release date
 ```
@@ -236,7 +238,7 @@ All throughput figures below were measured directly with the compiled release bi
 | **Mode 2: Direct Private Key (`secp256k1`)** | 692,016 to 780,044 w/s | 348,665,073 to 373,439,490 w/s | ~450x to 540x |
 | **Mode 3: EIP-1014 `CREATE2` Salt (Keccak-256)** | 11,894,643 salts/s | Uses multi-core CPU engine automatically | Native CPU engine |
 
-> **Benchmarking Note:** When measuring pure hardware throughput with `--dry-run --duration <seconds>`, pass a high-difficulty prefix (such as `--prefix 0x00000000`) so CPU runs do not spend time formatting millions of stdout lines. On laptops, sustained full-load runs can trigger GPU thermal throttling; use `--gpu-duty 75` (Cool) or `--gpu-duty 50` (Quiet) for quiet long-running sessions.
+> **Benchmarking Note:** When measuring pure hardware throughput with `--dry-run --duration <seconds>`, pass a high-difficulty prefix (such as `--prefix 0x00000000`) so CPU runs do not spend time constructing millions of candidate wallet structs. On laptops, sustained full-load runs can trigger GPU thermal throttling; use `--gpu-duty 75` (Cool) or `--gpu-duty 50` (Quiet) for quiet long-running sessions.
 
 ### Reproducible Benchmark Commands and Sample Output
 
@@ -279,12 +281,13 @@ Done: checked 95564357 wallets, matched 0 in 8.03s (11894643.28 w/s)
 
 ## Command-Line Examples
 
-All keys and phrases printed in the sample outputs below were generated during ephemeral throwaway runs for documentation purposes only and must never be funded.
+All keys and phrases printed in the sample outputs below were generated during ephemeral throwaway runs for documentation purposes only and must never be funded. In interactive terminals, `ecclesia-vanity-cli` renders a live progress bar, aligned result tables, and American National Standards Institute (ANSI) color highlighting on matched prefixes, suffixes, and throughput metrics (automatically disabled when piped, when `NO_COLOR` is set, or under `--json` or `--color never`).
 
 ### 1. Inspect Detected OpenCL GPUs
 
 ```console
 $ ecclesia-vanity-cli --gpu-list
+Detected OpenCL GPU Devices:
 [0] NVIDIA GeForce RTX 3070 Laptop GPU (40 CUs, 8191 MiB, OpenCL 3.0 CUDA)
 [1] gfx1035 (6 CUs, 6345 MiB, OpenCL 2.0 AMD-APP (3628.0))
 ```
@@ -295,11 +298,26 @@ Generate two verified 12-word wallets starting with `0x00` without writing anyth
 
 ```console
 $ ecclesia-vanity-cli --mode mnemonic --prefix 0x00 -n 2 --memory-only
-Engine: CPU (16 threads)
-Difficulty: ~256 attempts/match
-MATCH | 0x0066e5a06F3bbcC9487e1fbbBe5E34Fb7A4051E0 | pass=- | path=m/44'/60'/0'/0/0 | seed=relax screen typical talk rigid minimum odor announce able embody always sample
-MATCH | 0x000EC3Dd3B03245E4Fe2CcCcaAccaCCE7d3aff56 | pass=- | path=m/44'/60'/0'/0/0 | seed=access barely hotel analyst enter million essay tired kiwi vocal rocket thrive
-Done: checked 87 wallets, matched 2 in 0.04s (2074.94 w/s)
+==================== Ecclesia Vanity =======================
+Version    : v0.1.0-beta.1 (2026-12-21)
+Mode       : Mode 1 (BIP-39 12-word Mnemonic, m/44'/60'/0'/0/0)
+Engine     : CPU (16 threads)
+Filter     : prefix=0x00 | limit=2
+Difficulty : ~256 attempts/match
+Storage    : Memory-Only (RAM only, zero disk writes)
+============================================================
+
+#     Address                                     Path              Seed Phrase
+----  ------------------------------------------  ----------------  ------------------------------------------------
+1     0x005b5Ec7168941A7A4Ad1934488e220B91be1e52  m/44'/60'/0'/0/0  food ecology cereal behave truth bonus lawn traffic scatter seed cube final
+2     0x00E5b533c67c3758B6E97FE3D53Bd61BfE085b12  m/44'/60'/0'/0/0  walk cool olympic harbor unfold present praise feature permit brisk sphere bracket
+
+[████████████████████████████████████] 100.00% | 2.07K w/s | checked: 163 | matched: 2 / 2 | 0.08s
+
+Resolved Speed : 2,072.47 w/s (2.07K w/s)
+Total Duration : 0.08s
+Total Checked  : 163
+Total Matched  : 2
 ```
 
 ### 3. High-Throughput Direct Private Key Search on GPU
@@ -318,11 +336,26 @@ $ ecclesia-vanity-cli --mode privkey --prefix 0x000000 -n 2 --all-gpus --memory-
 Sample CPU output (`--mode privkey --prefix 0x0000 -n 2 --memory-only`):
 
 ```console
-Engine: CPU (16 threads)
-Difficulty: ~65536 attempts/match
-MATCH | 0x00003A3dA2BeCa1934F617d310CDea37fFd43FF3 | privkey=a5a867702084c2a86cdc57436c2a557d3c94fe4a74ea661127cae4bdc8bd2b2b
-MATCH | 0x00008a76CaCbff37aABA6F9C0ba7bE2EEaA44418 | privkey=d3562ac82686e05028394040fcab4fc206d98ca1873b392c89fc438548c12414
-Done: checked 131169 wallets, matched 2 in 0.16s (796451.31 w/s)
+==================== Ecclesia Vanity =======================
+Version    : v0.1.0-beta.1 (2026-12-21)
+Mode       : Mode 2 (Direct 256-bit secp256k1 Private Key)
+Engine     : CPU (16 threads)
+Filter     : prefix=0x0000 | limit=2
+Difficulty : ~65,536 attempts/match
+Storage    : Memory-Only (RAM only, zero disk writes)
+============================================================
+
+#     Address                                     Private Key
+----  ------------------------------------------  ----------------------------------------------------------------
+1     0x000009C6b0edD28F3e81Da8128c7EA1F2ee66395  b28c43a09a47dc2a14da9af91a8a4f036828905b61fad2b3cd97703f71dc3d55
+2     0x00001cc65f7Ed49b3658e6865624c5e5f9aEFC91  39706b1f9d824d86de19693dbf5fe1ae23b8e95f4ee0d34d432133eb390a339b
+
+[████████████████████████████████████] 100.00% | 581.39K w/s | checked: 57,998 | matched: 2 / 2 | 0.10s
+
+Resolved Speed : 581,389.29 w/s (581.39K w/s)
+Total Duration : 0.10s
+Total Checked  : 57,998
+Total Matched  : 2
 ```
 
 ### 4. 24-Word BIP-39 Seed Phrase with Passphrases, Custom HD Path, and Extra Entropy
@@ -331,15 +364,29 @@ Rotate across multiple BIP-39 passphrases (from `EV_PASSPHRASE` or a plain-text 
 
 ```console
 $ EV_PASSPHRASE="alpha,beta,gamma" EV_EXTRA_ENTROPY="dice-415263-621435" \
-  ecclesia-vanity-cli --mode mnemonic --bits 256 --prefix 0x0000 -n 10 --gpu --memory-only
-Engine: OpenCL GPU ([0] NVIDIA GeForce RTX 3070 Laptop GPU (40 CUs, 8191 MiB, OpenCL 3.0 CUDA))
-Difficulty: ~65536 attempts/match
-MATCH | 0x00009057E0ef09027DAd896e722aeb39441DcF81 | pass=gamma | path=m/44'/60'/0'/0/0 | seed=debris weapon mercy dilemma bean portion glimpse mesh saddle solution oyster lyrics emerge mind hockey sail loan caught cradle rural nurse napkin dry trophy
-MATCH | 0x0000a774F2750b297f5CA6BA284B7bD341196E12 | pass=beta | path=m/44'/60'/0'/0/0 | seed=relax three need push attack champion gallery provide social civil away garlic trouble begin dignity predict buzz term weapon wage scene power whip quote
-... (8 additional matches omitted) ...
-Done: checked 962560 wallets, matched 10 in 6.57s (146471.28 w/s)
+  ecclesia-vanity-cli --mode mnemonic --bits 256 --prefix 0x00 -n 2 --memory-only
+==================== Ecclesia Vanity =======================
+Version    : v0.1.0-beta.1 (2026-12-21)
+Mode       : Mode 1 (BIP-39 24-word Mnemonic, m/44'/60'/0'/0/0, 3 passphrase(s))
+Engine     : CPU (16 threads)
+Filter     : prefix=0x00 | limit=2
+Difficulty : ~256 attempts/match
+Storage    : Memory-Only (RAM only, zero disk writes)
+============================================================
 
-# Load passphrases from a file (one per line) and use a custom HD derivation path
+#     Address                                     Passphrase    Path              Seed Phrase
+----  ------------------------------------------  ------------  ----------------  ------------------------------------------------
+1     0x00B104ff55166EbD3463c57c1f93cadEbe715154  beta          m/44'/60'/0'/0/0  bunker else truly front nuclear embark rotate panic there open topic myself mom bean asthma civil peace royal thing route crowd super symptom ring
+2     0x003634d96880f3349B621dB92fB57020Cadc7846  beta          m/44'/60'/0'/0/0  battle series urge ripple travel weather vintage hole neither isolate wish device power churn abandon unique amused oven indicate charge margin demise pole scare
+
+[████████████████████████████████████] 100.00% | 2.26K w/s | checked: 1,291 | matched: 2 / 2 | 0.57s
+
+Resolved Speed : 2,257.75 w/s (2.26K w/s)
+Total Duration : 0.57s
+Total Checked  : 1,291
+Total Matched  : 2
+
+# Add --gpu for ~133K-146K w/s on RTX 3070 Laptop GPU, or load passphrases from a file with a custom HD path
 $ ecclesia-vanity-cli --mode mnemonic --bits 256 --passphrase-file passphrases.txt --hd-path "m/44'/60'/1'/0/0" --prefix 0x0000 -n 3 --gpu --memory-only
 ```
 
@@ -391,11 +438,26 @@ $ ecclesia-vanity-cli --mode create2 \
   --deployer 0x4e59b44847b379578588920ca78fbf26c0b4956c \
   --init-code-hash 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --prefix 0x0000 -n 2 --memory-only
-Engine: CPU (16 threads)
-Difficulty: ~65536 attempts/match
-MATCH | 0x00005E1f7ECcCfc1e408bf6aF5de4cc07F0558f9 | CREATE2 salt=0x6efe28596c47a907baa687f06ad4aedb924e3fa9e7d6d467ee1696763add7640 | deployer=create2:0x4e59b44847b379578588920cA78FbF26c0B4956C
-MATCH | 0x0000a9407647128CaeEe9a44Fe5919782D8a064f | CREATE2 salt=0x5c25fdd5a06301dd971437876d8b51c0d4f22d564c789bf4044f908a3ad09e00 | deployer=create2:0x4e59b44847b379578588920cA78FbF26c0B4956C
-Done: checked 107254 wallets, matched 2 in 0.02s (5753105.76 w/s)
+==================== Ecclesia Vanity =======================
+Version    : v0.1.0-beta.1 (2026-12-21)
+Mode       : Mode 3 (EIP-1014 CREATE2 Deterministic Salt)
+Engine     : CPU (16 threads, native Keccak-256 engine)
+Filter     : prefix=0x0000 | limit=2
+Difficulty : ~65,536 attempts/match
+Storage    : Memory-Only (RAM only, zero disk writes)
+============================================================
+
+#     Address                                     CREATE2 Salt                                                        Deployer
+----  ------------------------------------------  ------------------------------------------------------------------  ------------------------------------------
+1     0x000074217868f9C2b7dD213E9f8AD29c8E7AD71E  0x8cec7b1103a1898ea0f1654b2afdf3c51af6ffdba2871d8efd800dd03e28754e  0x4e59b44847b379578588920cA78FbF26c0B4956C
+2     0x0000823764fe295737427d08786FD517A3F20596  0x2b2d4b1e107f32370af173e7a619ed3a20491c092671bb12a2e366c9b94e06da  0x4e59b44847b379578588920cA78FbF26c0B4956C
+
+[████████████████████████████████████] 100.00% | 6.20M w/s | checked: 69,120 | matched: 2 / 2 | 0.01s
+
+Resolved Speed : 6,202,051.20 w/s (6.20M w/s)
+Total Duration : 0.01s
+Total Checked  : 69,120
+Total Matched  : 2
 ```
 
 ### 8. Encrypted SQLite Vault, Backup Restore, Exports, Reset, and JSON Automation
