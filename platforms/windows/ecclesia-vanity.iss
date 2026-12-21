@@ -19,7 +19,7 @@
   #define OutputBase "EcclesiaVanity-v" + AppVersion + "-" + ReleaseDate + "-win-x64"
 #endif
 #define AppPublisher "Ecclesia Vanity Contributors"
-#define AppURL "https://github.com/abelokoj/EcclesiaVanity"
+#define AppURL "https://github.com/EccleSoftLabs/EcclesiaVanity"
 #define AppExeName "ecclesia-vanity.exe"
 #define CliExeName "ecclesia-vanity-cli.exe"
 
