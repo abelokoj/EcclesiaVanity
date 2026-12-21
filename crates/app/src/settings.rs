@@ -13,7 +13,7 @@ use crate::{
     secret_split::{DEFAULT_SPLIT_PARTS, normalize_split_parts},
     ui::{
         search_anim::{SearchAnimPalette, SearchAnimStyle},
-        theme::AppTheme,
+        theme::{AppTheme, HeaderStyle},
     },
 };
 
@@ -31,7 +31,7 @@ pub const MIN_SIDEBAR_WIDTH: u16 = 280;
 /// Default expanded left sidebar width in points.
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 384;
 /// Maximum expanded left sidebar width in points.
-pub const MAX_SIDEBAR_WIDTH: u16 = 520;
+pub const MAX_SIDEBAR_WIDTH: u16 = 560;
 /// Width increment/decrement step when shrinking or widening the left sidebar.
 pub const SIDEBAR_WIDTH_STEP: u16 = 44;
 
@@ -73,6 +73,8 @@ pub struct AppSettings {
     pub auto_mask_on_blur: bool,
     /// Active desktop color theme (3 Dark themes + 3 Light themes).
     pub theme: AppTheme,
+    /// Selected merged titlebar / header chrome layout style (Design A, B, C, or D).
+    pub header_style: HeaderStyle,
     /// Legacy dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: bool,
     /// Selected desktop application icon family (follows Day/Night mode automatically).
@@ -99,6 +101,7 @@ impl Default for AppSettings {
             clipboard_clear_secs: DEFAULT_CLIPBOARD_CLEAR_SECS,
             auto_mask_on_blur: true,
             theme: AppTheme::default(),
+            header_style: HeaderStyle::default(),
             dark_mode: true,
             app_icon: AppIconStyle::default(),
             split_copy_parts: DEFAULT_SPLIT_PARTS,
@@ -180,6 +183,7 @@ mod tests {
         assert!(defaults.auto_mask_on_blur);
         assert_eq!(defaults.clipboard_clear_secs, DEFAULT_CLIPBOARD_CLEAR_SECS);
         assert_eq!(defaults.theme, AppTheme::Graphite);
+        assert_eq!(defaults.header_style, HeaderStyle::SlimCaptionBrand);
         assert!(defaults.dark_mode);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
@@ -198,6 +202,7 @@ mod tests {
             clipboard_clear_secs: 45,
             auto_mask_on_blur: false,
             theme: AppTheme::Glacier,
+            header_style: HeaderStyle::FullHeightSplit,
             dark_mode: false,
             app_icon: AppIconStyle::RubyShield,
             split_copy_parts: 6,

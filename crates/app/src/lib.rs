@@ -10,6 +10,7 @@ pub mod state;
 pub mod ui;
 
 use nsh_core::{
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::{Root, desktop::window as app_window},
     prelude::*,
 };
@@ -36,14 +37,25 @@ fn native(registry: &mut Registry) {
     registry.register::<Icon>();
 }
 
+fn hidden_titlebar_attrs(style: theme::HeaderStyle) -> WindowAttributes {
+    let mut tb = TitleBarOptions::default();
+    tb.style = TitleBarStyle::Hidden;
+    tb.height = Some(px(style.caption_height()));
+    let mut attrs = WindowAttributes::default();
+    attrs.title_bar = Some(tb);
+    attrs
+}
+
 /// Root NSH desktop component for Ecclesia Vanity.
 ///
 /// Activates OS screen-capture protection ("Privacy Shield") on mount and on the first painted
-/// frame, installs the window-unfocus secret auto-mask guard, and renders the tactile workbench.
+/// frame, installs the window-unfocus secret auto-mask guard, wires live hidden titlebar caption
+/// height switching (Designs A, B, C, and Slim-Caption D), and renders the tactile workbench.
 #[component]
 pub fn App() -> impl IntoElement {
     let ctrl = AppController::new();
     ctrl.install_lifecycle_privacy_guard();
+    let header_sig = ctrl.header_style;
 
     let content = move || {
         // Apply OS window display affinity and active Day/Night app icon immediately and again on
@@ -62,6 +74,7 @@ pub fn App() -> impl IntoElement {
         .id("main")
         .title("Ecclesia Vanity")
         .default_size(size(px(1280.0), px(820.0)))
+        .attributes(move || hidden_titlebar_attrs(header_sig.get()))
         .content(content)
 }
 
@@ -98,10 +111,12 @@ mod tests {
             Some(dir.join("settings.json")),
             AppSettings::default(),
         );
+        let header_sig = ctrl.header_style;
         app_window()
             .id("isolated-gallery")
             .title("Ecclesia Vanity")
             .default_size(size(px(1280.0), px(820.0)))
+            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
             .content(move || ui::workbench(ctrl.clone()))
     }
 
@@ -131,12 +146,8 @@ mod tests {
             .expect("renders mode config card");
         app.wait_for("2. Vanity Filter & Target")
             .expect("renders filter config card");
-        app.wait_for("3. Compute Hardware")
-            .expect("renders hardware config card");
-        app.wait_for("4. Privacy & Capture Shield")
-            .expect("renders privacy shield card");
-        app.wait_for("5. Appearance & App Icon")
-            .expect("renders app icon selector card");
+        app.wait_for("Settings")
+            .expect("renders dedicated Settings trigger in merged titlebar");
 
         // Switch between Mnemonic and Private Key modes via spring Segmented control.
         app.press("Private Key Only")
@@ -146,8 +157,31 @@ mod tests {
         app.wait_for("Seed Length")
             .expect("shows seed length selector in mnemonic mode");
 
-        // Switch app icon to Ruby Shield and verify all 6 Dark/Light themes update the active
-        // theme palette and Day/Night OS icon variant live.
+        // Collapse and restore left sidebar via moved Toggle sidebar icon at (4).
+        app.press("Toggle sidebar")
+            .expect("collapses left sidebar to slim rail from (4)");
+        app.press("Expand sidebar")
+            .expect("expands left sidebar back from slim rail");
+        app.wait_for("Configuration")
+            .expect("restores full sidebar header after expand");
+
+        // Open dedicated Settings drawer and verify all 4 Header Styles, 6 Themes, App Icons,
+        // Search Animations, Privacy, and Compute Hardware tabs.
+        app.press("Settings")
+            .expect("opens dedicated Settings drawer");
+        app.wait_for("Header & Titlebar Style")
+            .expect("renders Header & Titlebar Style section on Layout & Theme tab");
+
+        for style in theme::HeaderStyle::ALL {
+            app.press(style.label())
+                .unwrap_or_else(|e| panic!("switches to {}: {e}", style.label()));
+        }
+        // Return to default Slim-Caption Design D.
+        app.press(theme::HeaderStyle::SlimCaptionBrand.label())
+            .expect("selects Design D Slim-Caption C");
+
+        // Switch app icon to Ruby Shield and verify all 6 Dark/Light themes update live while
+        // the Settings drawer stays open.
         app.press("Ruby Shield").expect("selects Ruby Shield icon");
         assert_eq!(
             app_icon::active_icon_variant().0,
@@ -191,6 +225,44 @@ mod tests {
             app_icon::AppIconStyle::Monolith
         );
 
+        // Animations tab inside dedicated Settings drawer.
+        app.press("Animations")
+            .expect("switches Settings drawer to Animations tab");
+        app.press("Radar Sweep")
+            .expect("selects Radar Sweep live search animation");
+        app.wait_for("Auto-cycle animation each run")
+            .expect("renders auto-cycle animation toggle");
+        app.press("Before color Violet")
+            .expect("sets Before animation color to Violet");
+        app.press("Current color Cyan")
+            .expect("sets Current animation color to Cyan");
+        app.press("After color Crimson")
+            .expect("sets After animation color to Crimson");
+        app.press("Reset")
+            .expect("resets Before/Current/After animation colors to defaults");
+
+        // Privacy tab inside dedicated Settings drawer.
+        app.press("Privacy")
+            .expect("switches Settings drawer to Privacy tab");
+        app.wait_for("Privacy & Capture Shield")
+            .expect("renders privacy shield card inside Settings");
+        app.press("Set clipboard timer 60s")
+            .expect("updates clipboard auto-clear delay to 60s");
+        app.wait_for("Auto-Clear Clipboard (60s)")
+            .expect("displays updated 60s clipboard clear delay");
+        app.press("Set clipboard timer 30s")
+            .expect("restores default 30s clipboard clear delay");
+
+        // Hardware tab inside dedicated Settings drawer.
+        app.press("Hardware")
+            .expect("switches Settings drawer to Hardware tab");
+        app.wait_for("Compute Hardware")
+            .expect("renders compute hardware card inside Settings");
+
+        // Close Settings drawer and continue working in the clean main workspace.
+        app.press("Close settings")
+            .expect("closes dedicated Settings drawer");
+
         // Toggle secrets visibility and verify Privacy Lock re-masks them cleanly.
         app.press("Reveal Secrets").expect("reveals secrets");
         app.wait_for("Hide Secrets")
@@ -199,7 +271,7 @@ mod tests {
         app.wait_for("Reveal Secrets")
             .expect("Privacy Lock re-masks secrets");
 
-        // Toggle OS Privacy Shield directly from the top bar pill.
+        // Toggle OS Privacy Shield directly from the merged titlebar pill.
         app.press("Shield ON")
             .expect("disables Privacy Shield from header");
         app.wait_for("Shield OFF")
@@ -222,43 +294,6 @@ mod tests {
             .expect("switches regex engine to PCRE backtracking mode");
         app.wait_for(ecclesia_vanity_core::RegexEngine::PcreBackref.detail())
             .expect("displays active PCRE engine capability summary");
-
-        // Global split copy setting, search animation picker, and Before/Current/After colors.
-        app.press("Radar Sweep")
-            .expect("selects Radar Sweep live search animation");
-        app.wait_for("Auto-cycle animation each run")
-            .expect("renders auto-cycle animation toggle");
-        app.press("Before color Violet")
-            .expect("sets Before animation color to Violet");
-        app.press("Current color Cyan")
-            .expect("sets Current animation color to Cyan");
-        app.press("After color Crimson")
-            .expect("sets After animation color to Crimson");
-        app.press("Reset")
-            .expect("resets Before/Current/After animation colors to defaults");
-
-        // Custom clipboard auto-clear seconds preset + left sidebar shrink/widen/collapse/expand.
-        app.press("Set clipboard timer 60s")
-            .expect("updates clipboard auto-clear delay to 60s");
-        app.wait_for("Auto-Clear Clipboard (60s)")
-            .expect("displays updated 60s clipboard clear delay");
-        app.press("Set clipboard timer 30s")
-            .expect("restores default 30s clipboard clear delay");
-
-        app.press("Shrink sidebar")
-            .expect("shrinks left sidebar width");
-        app.wait_for("340px")
-            .expect("displays narrowed sidebar width");
-        app.press("Widen sidebar")
-            .expect("restores default sidebar width");
-        app.wait_for("384px")
-            .expect("displays restored 384px sidebar width");
-        app.press("Collapse sidebar")
-            .expect("collapses left sidebar to slim rail");
-        app.press("Expand sidebar")
-            .expect("expands left sidebar back from slim rail");
-        app.wait_for("Configuration")
-            .expect("restores full sidebar header after expand");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
@@ -331,10 +366,31 @@ mod tests {
             75,
             "invalid 0s input must preserve last valid delay"
         );
+        ctrl.set_sidebar_width(452, true);
+        assert_eq!(ctrl.sidebar_width.get_untracked(), 452);
         ctrl.shrink_sidebar();
-        assert_eq!(ctrl.sidebar_width.get_untracked(), 340);
+        assert_eq!(ctrl.sidebar_width.get_untracked(), 408);
         ctrl.set_sidebar_collapsed(true);
         assert!(ctrl.sidebar_collapsed.get_untracked());
+
+        // Verify all 4 header styles and dedicated Settings drawer controls.
+        assert_eq!(
+            ctrl.header_style.get_untracked(),
+            theme::HeaderStyle::SlimCaptionBrand
+        );
+        ctrl.set_header_style(theme::HeaderStyle::FullHeightSplit);
+        assert_eq!(
+            ctrl.header_style.get_untracked(),
+            theme::HeaderStyle::FullHeightSplit
+        );
+        ctrl.open_settings(state::SettingsTab::Privacy);
+        assert!(ctrl.settings_open.get_untracked());
+        assert_eq!(
+            ctrl.settings_tab.get_untracked(),
+            state::SettingsTab::Privacy
+        );
+        ctrl.close_settings();
+        assert!(!ctrl.settings_open.get_untracked());
 
         // Verify 6-theme switching remembers last dark & light theme and persists cleanly.
         ctrl.set_theme(theme::AppTheme::RubyForge);
@@ -374,6 +430,7 @@ mod tests {
         let reloaded = AppSettings::load_from(&settings_path);
         assert_eq!(reloaded.split_copy_parts, 5);
         assert_eq!(reloaded.theme, theme::AppTheme::Parchment);
+        assert_eq!(reloaded.header_style, theme::HeaderStyle::FullHeightSplit);
         assert!(!reloaded.dark_mode);
         assert_eq!(
             reloaded.search_anim,
@@ -384,7 +441,7 @@ mod tests {
         assert_eq!(reloaded.search_anim_colors.after, "crimson");
         assert!(reloaded.auto_cycle_search_anim);
         assert_eq!(reloaded.clipboard_clear_secs, 75);
-        assert_eq!(reloaded.sidebar_width, 340);
+        assert_eq!(reloaded.sidebar_width, 408);
         assert!(reloaded.sidebar_collapsed);
 
         ctrl.reset_anim_colors();
@@ -445,10 +502,12 @@ mod tests {
         ctrl.set_pair_prefix(p0_id, "0x0".to_owned());
         ctrl.set_pair_suffix(p0_id, String::new());
 
+        let header_sig = ctrl.header_style;
         app_window()
             .id("isolated-e2e")
             .title("Ecclesia Vanity Test")
             .default_size(size(px(1280.0), px(820.0)))
+            .attributes(move || hidden_titlebar_attrs(header_sig.get()))
             .content(move || ui::workbench(ctrl.clone()))
     }
 
@@ -469,14 +528,22 @@ mod tests {
         app.wait_for("Start Search")
             .expect("workbench mounts Start Search CTA");
 
-        // Regression guard: dynamically add & swap Pair/Regex rows, switch themes (which
-        // rebuilds workbench_body), and verify Start Search + difficulty/ETA stay 100% live!
+        // Regression guard: dynamically add Pair/Regex rows, open Settings, switch themes AND
+        // header styles (both of which rebuild workbench_body), close Settings, and verify
+        // Start Search + difficulty/ETA stay 100% live!
         app.press("Add Pair").expect("adds dynamic pair row #2");
         app.press("Add Regex").expect("adds dynamic regex row #2");
+        app.press("Settings").expect("opens Settings drawer");
         app.press("Parchment")
             .expect("switches theme to Parchment after adding dynamic rows");
+        app.press(theme::HeaderStyle::FullHeightSplit.label())
+            .expect("switches header style to Design B after adding dynamic rows");
         app.press("Obsidian")
             .expect("switches theme to Obsidian after adding dynamic rows");
+        app.press(theme::HeaderStyle::SlimCaptionBrand.label())
+            .expect("switches header style back to Design D");
+        app.press("Close settings")
+            .expect("closes Settings drawer before starting search");
 
         // Run #1: start search and wait for Run #1 completion with 2 indexed matches (#1, #2).
         app.press("Start Search").expect("start Run #1");

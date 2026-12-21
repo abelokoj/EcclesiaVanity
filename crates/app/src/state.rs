@@ -39,7 +39,7 @@ use crate::{
     },
     ui::{
         search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
-        theme::{self, AppTheme},
+        theme::{self, AppTheme, HeaderStyle},
     },
 };
 
@@ -56,6 +56,20 @@ pub enum ResultsTab {
     LiveMatches,
     /// Persistent SQLite vault history.
     Vault,
+}
+
+/// Active section inside the dedicated Settings drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    /// Header layout (A/B/C/D), 6 Dark/Light themes, and App Icon style.
+    #[default]
+    LayoutAndTheme,
+    /// Search animation style, motion preview, and Before/Current/After scan colors.
+    Animations,
+    /// Privacy Shield, auto-clear clipboard delay, auto-mask on blur, and global split copy.
+    Privacy,
+    /// OpenCL GPU / Multi-Core CPU device targeting and batch/thread tuning.
+    Hardware,
 }
 
 /// GPU device target selection in the desktop UI.
@@ -244,6 +258,12 @@ pub struct AppController {
 
     /// Active desktop color theme (3 Dark themes + 3 Light themes).
     pub theme: Signal<AppTheme>,
+    /// Active merged titlebar & header chrome style (Design A, B, C, or D).
+    pub header_style: Signal<HeaderStyle>,
+    /// Whether the dedicated Settings slide-over drawer is currently open.
+    pub settings_open: Signal<bool>,
+    /// Active category tab inside the dedicated Settings drawer.
+    pub settings_tab: Signal<SettingsTab>,
     /// Last selected dark theme remembered for the quick Dark/Light toggle button.
     last_dark_theme: Signal<AppTheme>,
     /// Last selected light theme remembered for the quick Dark/Light toggle button.
@@ -394,6 +414,9 @@ impl AppController {
             item_split_overrides: signal(HashMap::new()),
             copied_parts: signal(HashMap::new()),
             theme: signal(initial_theme),
+            header_style: signal(saved.header_style),
+            settings_open: signal(false),
+            settings_tab: signal(SettingsTab::LayoutAndTheme),
             last_dark_theme: signal(if initial_theme.is_dark() {
                 initial_theme
             } else {
@@ -466,6 +489,7 @@ impl AppController {
             ),
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
             theme: self.theme.get_untracked(),
+            header_style: self.header_style.get_untracked(),
             dark_mode: self.theme.get_untracked().is_dark(),
             app_icon: self.app_icon.get_untracked(),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
@@ -817,6 +841,22 @@ impl AppController {
             )
         });
         self.persist_settings();
+    }
+
+    /// Sets the expanded left sidebar width directly (used by cursor drag on the splitter border).
+    pub fn set_sidebar_width(&self, width: u16, persist: bool) {
+        let clamped = clamp_sidebar_width(width);
+        self.sidebar_width.set(clamped);
+        if persist {
+            self.status_message
+                .set(format!("Left sidebar width set to {clamped}px"));
+            self.persist_settings();
+        }
+    }
+
+    /// Resets the expanded left sidebar width to the comfortable default (`384px`).
+    pub fn reset_sidebar_width(&self) {
+        self.set_sidebar_width(crate::settings::DEFAULT_SIDEBAR_WIDTH, true);
     }
 
     /// Shrinks the expanded left sidebar width by one step (`44px`, down to `280px`).
@@ -1197,6 +1237,34 @@ impl AppController {
     pub fn toggle_appearance(&self) {
         let next_dark = !self.dark_mode.get_untracked();
         self.set_dark_mode(next_dark);
+    }
+
+    /// Selects one of the four merged titlebar / header chrome designs (A, B, C, or D) live and
+    /// persists the choice.
+    pub fn set_header_style(&self, style: HeaderStyle) {
+        self.header_style.set(style);
+        self.status_message
+            .set(format!("Header layout set to {}", style.label()));
+        self.persist_settings();
+    }
+
+    /// Toggles the dedicated Settings slide-over drawer open or closed.
+    pub fn toggle_settings(&self) {
+        let next = !self.settings_open.get_untracked();
+        self.settings_open.set(next);
+    }
+
+    /// Opens the dedicated Settings drawer directly to `tab`.
+    pub fn open_settings(&self, tab: SettingsTab) {
+        batch(|| {
+            self.settings_tab.set(tab);
+            self.settings_open.set(true);
+        });
+    }
+
+    /// Closes the dedicated Settings drawer.
+    pub fn close_settings(&self) {
+        self.settings_open.set(false);
     }
 
     /// Selects a new application icon family, immediately hot-swaps all open OS window icons,

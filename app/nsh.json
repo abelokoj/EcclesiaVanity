@@ -5,6 +5,13 @@
   "build": 1,
   "icon": "icon.png",
   "appearance": "system",
+  "window": {
+    "title": "Ecclesia Vanity",
+    "titleBar": {
+      "style": "hidden",
+      "height": 32
+    }
+  },
   "theme": "themes/default.json",
   "rust": "../crates/app",
   "root": "App",

@@ -65,6 +65,8 @@ pub enum IconName {
     ChevronRight,
     /// Left sidebar panel glyph.
     PanelLeft,
+    /// Settings gear glyph.
+    Settings,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -247,6 +249,18 @@ impl IconName {
             Self::PanelLeft => {
                 let c = round_box(c, 3.0, 3.5, 14.0, 13.0, 2.2);
                 stroke_poly(c, &[8.0, 3.5, 8.0, 16.5])
+            }
+            Self::Settings => {
+                let c = ring(c, 10.0, 10.0, 2.7, false);
+                let c = ring(c, 10.0, 10.0, 5.5, false);
+                let c = stroke_poly(c, &[10.0, 2.3, 10.0, 4.3]);
+                let c = stroke_poly(c, &[10.0, 15.7, 10.0, 17.7]);
+                let c = stroke_poly(c, &[2.3, 10.0, 4.3, 10.0]);
+                let c = stroke_poly(c, &[15.7, 10.0, 17.7, 10.0]);
+                let c = stroke_poly(c, &[4.6, 4.6, 6.0, 6.0]);
+                let c = stroke_poly(c, &[14.0, 14.0, 15.4, 15.4]);
+                let c = stroke_poly(c, &[15.4, 4.6, 14.0, 6.0]);
+                stroke_poly(c, &[6.0, 14.0, 4.6, 15.4])
             }
         }
     }

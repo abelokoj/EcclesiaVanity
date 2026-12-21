@@ -35,6 +35,85 @@ const fn solid_a(hex: u32, alpha: f32) -> AdaptiveColor {
     AdaptiveColor { light: c, dark: c }
 }
 
+/// Selectable merged titlebar and top-chrome layout style (switchable live in Settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeaderStyle {
+    /// Design A: Compact 48px single-row merged titlebar with inline GPU pill.
+    UnifiedStudio,
+    /// Design B: 50px full-height split chrome where sidebar and workspace reach the top edge.
+    FullHeightSplit,
+    /// Design C: 56px two-line brand chrome with centered status pill and full-height window controls.
+    TwoLineBrand,
+    /// Design D: Design C's 56px header with slim 32px top-right native window controls (default).
+    #[default]
+    SlimCaptionBrand,
+}
+
+impl HeaderStyle {
+    /// All four selectable header styles in Settings display order.
+    pub const ALL: [Self; 4] = [
+        Self::UnifiedStudio,
+        Self::FullHeightSplit,
+        Self::TwoLineBrand,
+        Self::SlimCaptionBrand,
+    ];
+
+    /// Short letter tag shown on layout cards (`Design A`..`Design D`).
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::UnifiedStudio => "Design A",
+            Self::FullHeightSplit => "Design B",
+            Self::TwoLineBrand => "Design C",
+            Self::SlimCaptionBrand => "Design D",
+        }
+    }
+
+    /// Display name shown on the Settings picker tile and status line.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UnifiedStudio => "Design A: Unified Studio",
+            Self::FullHeightSplit => "Design B: Full-Height Split",
+            Self::TwoLineBrand => "Design C: Two-Line Brand",
+            Self::SlimCaptionBrand => "Design D: Slim-Caption C",
+        }
+    }
+
+    /// Concise architectural summary shown under each Settings card.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::UnifiedStudio => "48px single-row bar with inline GPU pill & 2cm drag zone",
+            Self::FullHeightSplit => "50px split top bar; sidebar & tabs reach window top edge",
+            Self::TwoLineBrand => "56px 2-line brand + centered status pill (56px controls)",
+            Self::SlimCaptionBrand => "56px Design C header with slim 32px top-right controls",
+        }
+    }
+
+    /// Total height of the merged top header bar in points.
+    #[must_use]
+    pub const fn bar_height(self) -> f32 {
+        match self {
+            Self::UnifiedStudio => 48.0,
+            Self::FullHeightSplit => 50.0,
+            Self::TwoLineBrand | Self::SlimCaptionBrand => 56.0,
+        }
+    }
+
+    /// Height requested for the native OS window caption buttons (`-`, `[]`, `x`) in points.
+    #[must_use]
+    pub const fn caption_height(self) -> f32 {
+        match self {
+            Self::UnifiedStudio => 48.0,
+            Self::FullHeightSplit => 50.0,
+            Self::TwoLineBrand => 56.0,
+            Self::SlimCaptionBrand => 32.0,
+        }
+    }
+}
+
 /// Selectable desktop application theme (3 Dark themes + 3 Light themes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1003,6 +1082,25 @@ mod tests {
             );
             // Verify NSH tokens JSON parses cleanly for every theme.
             let _ = theme.tokens();
+        }
+    }
+
+    #[test]
+    fn four_header_styles_expose_expected_bar_and_caption_heights() {
+        assert_eq!(HeaderStyle::ALL.len(), 4);
+        assert_eq!(HeaderStyle::default(), HeaderStyle::SlimCaptionBrand);
+        assert_eq!(HeaderStyle::UnifiedStudio.bar_height(), 48.0);
+        assert_eq!(HeaderStyle::UnifiedStudio.caption_height(), 48.0);
+        assert_eq!(HeaderStyle::FullHeightSplit.bar_height(), 50.0);
+        assert_eq!(HeaderStyle::FullHeightSplit.caption_height(), 50.0);
+        assert_eq!(HeaderStyle::TwoLineBrand.bar_height(), 56.0);
+        assert_eq!(HeaderStyle::TwoLineBrand.caption_height(), 56.0);
+        assert_eq!(HeaderStyle::SlimCaptionBrand.bar_height(), 56.0);
+        assert_eq!(HeaderStyle::SlimCaptionBrand.caption_height(), 32.0);
+        for style in HeaderStyle::ALL {
+            assert!(!style.badge().is_empty());
+            assert!(!style.label().is_empty());
+            assert!(!style.summary().is_empty());
         }
     }
 

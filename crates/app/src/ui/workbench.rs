@@ -5,8 +5,12 @@
 use std::time::Duration;
 
 use ecclesia_vanity_core::RegexEngine;
-use nsh_base::{SelectEntry, SelectItem, input, select, tooltip};
-use nsh_core::{element::rgb, prelude::*};
+use nsh_base::{ResizeHandleState, SelectEntry, SelectItem, input, resize_handle, select, tooltip};
+use nsh_core::{
+    element::{desktop, percentage, rgb},
+    geometry::Axis,
+    prelude::*,
+};
 
 use crate::{
     app_icon::AppIconStyle,
@@ -18,9 +22,10 @@ use crate::{
     privacy_shield,
     secret_split::{ALLOWED_SPLIT_PARTS, split_parts_short_label, split_secret},
     settings::{
-        MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH, MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
+        DEFAULT_SIDEBAR_WIDTH, MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH,
+        MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
     },
-    state::{AppController, GpuTargetChoice, ResultsTab},
+    state::{AppController, GpuTargetChoice, ResultsTab, SettingsTab},
 };
 
 use super::{
@@ -34,37 +39,114 @@ use super::{
         ANIM_COLOR_PRESETS, AnimColorSlot, SearchAnimStyle, search_animation_canvas,
         search_animation_preview,
     },
-    theme::{AppTheme, Finish, Finished, Tone, colors, radius},
+    theme::{AppTheme, Finish, Finished, HeaderStyle, Tone, colors, radius, rgb_a},
 };
 
-/// Renders the complete desktop workbench: elevated header + split configuration & vault workspace.
+/// Fixed 2.0 cm (76pt at 96 DPI) dedicated empty window-drag buffer placed immediately to the
+/// left of the native OS window controls (`-`, `[]`, `x`) across all four header designs.
+const FIXED_DRAG_BUFFER_PT: f32 = 76.0;
+
+/// Renders the complete desktop workbench: native merged titlebar (Design A, B, C, or D),
+/// resizable configuration sidebar, results workspace, and dedicated Settings drawer.
 ///
-/// Keying the body on `ctrl.theme` repaints every surface, gradient, border, button, and canvas
-/// instantaneously when switching across the six built-in Dark/Light themes while preserving all
-/// reactive search runs, filters, and vault state inside [`AppController`].
+/// Keying the body on `(ctrl.theme, ctrl.header_style)` repaints every surface, header layout,
+/// gradient, border, button, and canvas instantaneously when switching themes or header styles
+/// while preserving all reactive search runs, filters, Settings drawer state, and vault data
+/// inside [`AppController`].
 pub(crate) fn workbench(ctrl: AppController) -> impl IntoElement {
     let theme_sig = ctrl.theme;
+    let header_sig = ctrl.header_style;
     view().flex_1().flex_col().child(each(
-        move || vec![theme_sig.get()],
-        |t| *t,
+        move || vec![(theme_sig.get(), header_sig.get())],
+        |key| *key,
         move |_, _| workbench_body(ctrl.clone()),
     ))
 }
 
 fn workbench_body(ctrl: AppController) -> impl IntoElement {
-    view()
-        .flex_1()
-        .flex_col()
-        .bg(colors::background())
-        .child(header_bar(ctrl.clone()))
-        .child(
+    let style = ctrl.header_style.get_untracked();
+    match style {
+        HeaderStyle::FullHeightSplit => {
+            // Design B: sidebar reaches window top edge; workspace owns the top-right merged bar
+            // (with tabs + actions + 2cm drag buffer + native window controls).
             view()
                 .flex_1()
-                .flex_row()
                 .min_h(px(0.0))
-                .child(config_sidebar(ctrl.clone()))
-                .child(results_workspace(ctrl)),
-        )
+                .flex_row()
+                .bg(colors::background())
+                .child(config_sidebar(ctrl.clone(), true))
+                .child(sidebar_resize_divider(ctrl.clone()))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .child(split_workspace_titlebar(ctrl.clone()))
+                        .child(body_with_settings_overlay(
+                            ctrl.clone(),
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex_col()
+                                .child(telemetry_strip_band(ctrl.clone()))
+                                .child(results_workspace(ctrl, false)),
+                        )),
+                )
+        }
+        HeaderStyle::UnifiedStudio | HeaderStyle::TwoLineBrand | HeaderStyle::SlimCaptionBrand => {
+            // Designs A, C, and Slim-Caption D: full-width merged titlebar on top, Settings drawer
+            // mounted below it so switching A/B/C/D updates the live header right in view.
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_col()
+                .bg(colors::background())
+                .child(merged_titlebar(ctrl.clone(), style))
+                .child(body_with_settings_overlay(
+                    ctrl.clone(),
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .child(telemetry_strip_band(ctrl.clone()))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex_row()
+                                .child(config_sidebar(ctrl.clone(), false))
+                                .child(sidebar_resize_divider(ctrl.clone()))
+                                .child(results_workspace(ctrl, true)),
+                        ),
+                ))
+        }
+    }
+}
+
+/// Wraps the workspace body below the merged titlebar so the dedicated Settings slide-over drawer
+/// never covers or dims the live titlebar while previewing Header Styles A, B, C, and D.
+fn body_with_settings_overlay(ctrl: AppController, body: impl IntoElement) -> impl IntoElement {
+    let open = ctrl.settings_open;
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .relative()
+        .flex_col()
+        .child(body)
+        .child(when(
+            move || open.get(),
+            move || settings_drawer_overlay(ctrl.clone()),
+        ))
+}
+
+/// Guaranteed 2.0 cm (76pt) empty drag handle immediately to the left of `-`, `[]`, `x`.
+fn fixed_drag_buffer() -> impl IntoElement {
+    view()
+        .w(px(FIXED_DRAG_BUFFER_PT))
+        .flex_shrink_0()
+        .h_full()
+        .window_drag(true)
 }
 
 /// Builds a consistent, Day/Night-adaptive tooltip bubble for hover hints.
@@ -154,210 +236,453 @@ where
         )
 }
 
-fn header_bar(ctrl: AppController) -> impl IntoElement {
+/// Renders the shared right-side action cluster inside merged titlebars (`Lock`, `Light/Dark`,
+/// `Settings`, `Start/Stop Search`, and optionally `Shield ON/OFF` for Designs A and B).
+fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> impl IntoElement {
+    let c_shield_toggle = ctrl.clone();
+    let c_shield_lbl = ctrl.clone();
+    let c_lock = ctrl.clone();
+    let c_theme_btn = ctrl.clone();
+    let c_theme_lbl = ctrl.clone();
+    let c_theme_icon = ctrl.clone();
+    let c_settings_click = ctrl.clone();
+    let settings_open = ctrl.settings_open;
+    let c_action_variant = ctrl.clone();
+    let c_action_icon = ctrl.clone();
+    let c_action_lbl = ctrl.clone();
+    let c_action_click = ctrl;
+
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .window_drag(false);
+
+    if include_shield_button {
+        row = row.child(
+            Button::new(
+                move || {
+                    if c_shield_lbl.prevent_screen_capture.get() {
+                        "Shield ON"
+                    } else {
+                        "Shield OFF"
+                    }
+                },
+                move || c_shield_toggle.toggle_privacy_shield(),
+            )
+            .compact()
+            .icon(move || {
+                if c_shield_lbl.prevent_screen_capture.get() {
+                    IconName::Shield
+                } else {
+                    IconName::ShieldOff
+                }
+            })
+            .variant(ButtonVariant::Secondary),
+        );
+    }
+
+    row.child(
+        Button::new("Lock", move || c_lock.lock_privacy())
+            .compact()
+            .icon(IconName::Lock)
+            .variant(ButtonVariant::Secondary),
+    )
+    .child(
+        Button::new(
+            move || {
+                if c_theme_lbl.dark_mode.get() {
+                    "Light"
+                } else {
+                    "Dark"
+                }
+            },
+            move || c_theme_btn.toggle_appearance(),
+        )
+        .compact()
+        .icon(move || {
+            if c_theme_icon.dark_mode.get() {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            }
+        })
+        .variant(ButtonVariant::Secondary),
+    )
+    .child(
+        Button::new("Settings", move || c_settings_click.toggle_settings())
+            .compact()
+            .icon(IconName::Settings)
+            .variant(move || {
+                if settings_open.get() {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                }
+            }),
+    )
+    .child(
+        Button::new(
+            move || {
+                if c_action_lbl.running.get() {
+                    "Stop Search"
+                } else {
+                    "Start Search"
+                }
+            },
+            move || {
+                if c_action_click.running.get_untracked() {
+                    c_action_click.stop_search();
+                } else {
+                    c_action_click.start_search();
+                }
+            },
+        )
+        .compact()
+        .icon(move || {
+            if c_action_icon.running.get() {
+                IconName::Stop
+            } else {
+                IconName::Play
+            }
+        })
+        .variant(move || {
+            if c_action_variant.running.get() {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Accent
+            }
+        }),
+    )
+}
+
+/// Clickable centered status pill used by Design C (Two-Line Brand) and Design D (Slim-Caption C).
+fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
+    let shield_sig = ctrl.prevent_screen_capture;
+    let use_gpu = ctrl.use_gpu;
+    let devices = ctrl.gpu_devices;
+    let c_shield = ctrl.clone();
+    let c_hw = ctrl;
+
+    view()
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(999.0))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(colors::border())
+        .bg(colors::inset())
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .window_drag(false)
+        .child(
+            press()
+                .label(move || {
+                    Some(SharedString::from(if shield_sig.get() {
+                        "Shield ON"
+                    } else {
+                        "Shield OFF"
+                    }))
+                })
+                .on_press(move || c_shield.toggle_privacy_shield())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(view().w(px(7.5)).h(px(7.5)).rounded(px(4.0)).bg(move || {
+                            if shield_sig.get() {
+                                colors::up()
+                            } else {
+                                colors::warn()
+                            }
+                        }))
+                        .child(
+                            text(move || {
+                                if shield_sig.get() {
+                                    "Shield ON"
+                                } else {
+                                    "Shield OFF"
+                                }
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::text()),
+                        ),
+                ),
+        )
+        .child(view().w(px(1.0)).h(px(14.0)).bg(colors::line()))
+        .child(
+            press()
+                .label(Some(SharedString::from("Open hardware settings")))
+                .on_press(move || c_hw.open_settings(SettingsTab::Hardware))
+                .child(
+                    text(move || {
+                        if use_gpu.get() && !devices.get().is_empty() {
+                            "OpenCL Ready"
+                        } else if use_gpu.get() {
+                            "No OpenCL GPU"
+                        } else {
+                            "CPU Ready"
+                        }
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors::muted()),
+                ),
+        )
+}
+
+/// Merged full-width native titlebar for Design A (`48px`), Design C (`56px`), and Design D
+/// (`56px` content paired with exact slim `32px` top-right OS window buttons).
+fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement {
+    let c_brand_icon = ctrl.clone();
     let c_badge = ctrl.clone();
+    let c_hw = ctrl.clone();
+    let is_compact = style == HeaderStyle::UnifiedStudio;
+    let icon_sz = if is_compact { 28.0 } else { 34.0 };
+    let icon_rad = if is_compact { 7.0 } else { 8.0 };
+
+    let brand_group = if is_compact {
+        // Design A: single-row brand + inline GPU/CPU pill.
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(9.0))
+            .window_drag(false)
+            .child(
+                view()
+                    .w(px(icon_sz))
+                    .h(px(icon_sz))
+                    .rounded(px(icon_rad))
+                    .border_curve(BorderCurve::Continuous)
+                    .overflow_hidden()
+                    .child(
+                        image(move || {
+                            c_brand_icon
+                                .app_icon
+                                .get()
+                                .data_uri(c_brand_icon.dark_mode.get())
+                        })
+                        .w(px(icon_sz))
+                        .h(px(icon_sz))
+                        .object_fit(ResizeMode::Contain),
+                    ),
+            )
+            .child(
+                text("Ecclesia Vanity")
+                    .number_of_lines(1)
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(colors::text()),
+            )
+            .child(
+                press()
+                    .label(Some(SharedString::from("Open compute hardware settings")))
+                    .on_press(move || c_hw.open_settings(SettingsTab::Hardware))
+                    .child(
+                        view()
+                            .h(px(24.0))
+                            .max_w(px(235.0))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .border_curve(BorderCurve::Continuous)
+                            .border_1()
+                            .border_color(colors::line())
+                            .bg(colors::inset())
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                icon()
+                                    .name(IconName::Cpu)
+                                    .size(12.0)
+                                    .tint(Tint::from(colors::accent())),
+                            )
+                            .child(
+                                text(move || c_badge.engine_badge())
+                                    .number_of_lines(1)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::muted()),
+                            ),
+                    ),
+            )
+    } else {
+        // Designs C & D: 56px two-line brand + full GPU readout.
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .window_drag(false)
+            .child(
+                view()
+                    .w(px(icon_sz))
+                    .h(px(icon_sz))
+                    .rounded(px(icon_rad))
+                    .border_curve(BorderCurve::Continuous)
+                    .overflow_hidden()
+                    .child(
+                        image(move || {
+                            c_brand_icon
+                                .app_icon
+                                .get()
+                                .data_uri(c_brand_icon.dark_mode.get())
+                        })
+                        .w(px(icon_sz))
+                        .h(px(icon_sz))
+                        .object_fit(ResizeMode::Contain),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        text("Ecclesia Vanity")
+                            .number_of_lines(1)
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(colors::text()),
+                    )
+                    .child(
+                        text(move || c_badge.engine_badge())
+                            .number_of_lines(1)
+                            .text_size(px(11.5))
+                            .text_color(colors::muted()),
+                    ),
+            )
+    };
+
+    let mut bar = view()
+        .h(px(style.bar_height()))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .pl(move || Length::from(px(desktop::title_bar().left.0 + 14.0)))
+        .pr(move || Length::from(desktop::title_bar().right))
+        .border_b_1()
+        .border_b_color(colors::border())
+        .bg(colors::surface())
+        .finish_fill(Finish::Card)
+        .window_drag(true)
+        .child(brand_group)
+        .child(view().flex_1().min_w(px(12.0)).h_full().window_drag(true));
+
+    if !is_compact {
+        bar = bar
+            .child(centered_status_pill(ctrl.clone()))
+            .child(view().flex_1().min_w(px(12.0)).h_full().window_drag(true));
+    }
+
+    bar.child(header_action_cluster(ctrl, is_compact))
+        .child(fixed_drag_buffer())
+}
+
+/// Workspace-side merged top bar for Design B (`FullHeightSplit`, `50px` tall): holds `Live Matches
+/// | SQLite Vault` tabs, flexible drag space, compact actions, fixed 2 cm drag buffer, and right
+/// clearance for `-`, `[]`, `x`.
+fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
+    let tab = ctrl.active_tab;
+    let vault_total = ctrl.vault_total;
+    let collapsed = ctrl.sidebar_collapsed;
+    let c_brand_icon = ctrl.clone();
+    let c_count = ctrl.clone();
+    let c_tab = ctrl.clone();
+
+    view()
+        .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .pl(px(14.0))
+        .pr(move || Length::from(desktop::title_bar().right))
+        .border_b_1()
+        .border_b_color(colors::border())
+        .bg(colors::surface())
+        .finish_fill(Finish::Card)
+        .window_drag(true)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .window_drag(false)
+                .child(when(
+                    move || collapsed.get(),
+                    move || {
+                        let c_ic = c_brand_icon.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                image(move || c_ic.app_icon.get().data_uri(c_ic.dark_mode.get()))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .object_fit(ResizeMode::Contain),
+                            )
+                            .child(
+                                text("Ecclesia Vanity")
+                                    .number_of_lines(1)
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors::text()),
+                            )
+                    },
+                ))
+                .child(
+                    view().w(px(276.0)).child(
+                        segmented()
+                            .options(move || {
+                                vec![
+                                    Segment::new("Live Matches")
+                                        .count(c_count.live_match_count() as u32),
+                                    Segment::new("SQLite Vault").count(vault_total.get() as u32),
+                                ]
+                            })
+                            .selected(move || u32::from(tab.get() == ResultsTab::Vault))
+                            .on_change(move |&idx: &u32| {
+                                if idx == 1 {
+                                    tab.set(ResultsTab::Vault);
+                                    c_tab.refresh_vault();
+                                } else {
+                                    tab.set(ResultsTab::LiveMatches);
+                                }
+                            }),
+                    ),
+                ),
+        )
+        .child(view().flex_1().min_w(px(14.0)).h_full().window_drag(true))
+        .child(header_action_cluster(ctrl, true))
+        .child(fixed_drag_buffer())
+}
+
+/// Recessed tabular telemetry strip (`RATE`, `CHECKED`, `MATCHED`, `ELAPSED`, `EST. ETA`) plus
+/// optional bounded progress meter.
+fn telemetry_strip_band(ctrl: AppController) -> impl IntoElement {
     let c_rate = ctrl.clone();
     let c_checked = ctrl.clone();
     let c_matched = ctrl.clone();
     let c_elapsed = ctrl.clone();
     let c_eta = ctrl.clone();
     let c_meter = ctrl.clone();
-    let c_meter_vis = ctrl.clone();
-    let c_shield_toggle = ctrl.clone();
-    let c_shield_lbl = ctrl.clone();
-    let c_brand_icon = ctrl.clone();
-    let c_lock = ctrl.clone();
-    let c_theme_btn = ctrl.clone();
-    let c_theme_lbl = ctrl.clone();
-    let c_theme_icon = ctrl.clone();
-    let c_action_variant = ctrl.clone();
-    let c_action_icon = ctrl.clone();
-    let c_action_lbl = ctrl.clone();
-    let c_action_click = ctrl.clone();
-    let sidebar_collapsed = ctrl.sidebar_collapsed;
-    let c_sidebar_toggle = ctrl.clone();
+    let c_meter_vis = ctrl;
 
     view()
-        .flex_col()
-        .gap_2()
-        .px_4()
-        .py_3()
+        .px_3()
+        .py(px(7.0))
         .border_b_1()
         .border_b_color(colors::border())
         .bg(colors::surface())
-        .finish_fill(Finish::Card)
         .child(
-            // Row 1: Sidebar toggle, Brand mark, instant Privacy Shield pill, theme toggle, and Start/Stop CTA.
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            view()
-                                .tooltip(styled_tooltip(
-                                    move || {
-                                        if sidebar_collapsed.get() {
-                                            "Expand Left Sidebar"
-                                        } else {
-                                            "Collapse Left Sidebar"
-                                        }
-                                    },
-                                    "Toggle the left configuration sidebar between full and slim rail mode",
-                                    None,
-                                ))
-                                .child(compact_icon_button(
-                                    IconName::PanelLeft,
-                                    move || {
-                                        if sidebar_collapsed.get() {
-                                            colors::accent()
-                                        } else {
-                                            colors::text()
-                                        }
-                                    },
-                                    move || sidebar_collapsed.get(),
-                                    false,
-                                    "Toggle sidebar",
-                                    move || c_sidebar_toggle.toggle_sidebar_collapsed(),
-                                )),
-                        )
-                        .child(
-                            view()
-                                .w(px(40.0))
-                                .h(px(40.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(9.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .overflow_hidden()
-                                .child(
-                                    image(move || {
-                                        c_brand_icon
-                                            .app_icon
-                                            .get()
-                                            .data_uri(c_brand_icon.dark_mode.get())
-                                    })
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .object_fit(ResizeMode::Contain),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    text("Ecclesia Vanity")
-                                        .text_size(px(17.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(colors::text()),
-                                )
-                                .child(
-                                    text(move || c_badge.engine_badge())
-                                        .text_size(px(12.0))
-                                        .text_color(colors::muted()),
-                                ),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new(
-                                move || {
-                                    if c_shield_lbl.prevent_screen_capture.get() {
-                                        "Shield ON"
-                                    } else {
-                                        "Shield OFF"
-                                    }
-                                },
-                                move || c_shield_toggle.toggle_privacy_shield(),
-                            )
-                            .compact()
-                            .icon(move || {
-                                if c_shield_lbl.prevent_screen_capture.get() {
-                                    IconName::Shield
-                                } else {
-                                    IconName::ShieldOff
-                                }
-                            })
-                            .variant(ButtonVariant::Secondary),
-                        )
-                        .child(
-                            Button::new("Lock", move || c_lock.lock_privacy())
-                                .compact()
-                                .icon(IconName::Lock)
-                                .variant(ButtonVariant::Secondary),
-                        )
-                        .child(
-                            Button::new(
-                                move || {
-                                    if c_theme_lbl.dark_mode.get() {
-                                        "Light"
-                                    } else {
-                                        "Dark"
-                                    }
-                                },
-                                move || c_theme_btn.toggle_appearance(),
-                            )
-                            .compact()
-                            .icon(move || {
-                                if c_theme_icon.dark_mode.get() {
-                                    IconName::Sun
-                                } else {
-                                    IconName::Moon
-                                }
-                            })
-                            .variant(ButtonVariant::Secondary),
-                        )
-                        .child(
-                            Button::new(
-                                move || {
-                                    if c_action_lbl.running.get() {
-                                        "Stop Search"
-                                    } else {
-                                        "Start Search"
-                                    }
-                                },
-                                move || {
-                                    if c_action_click.running.get_untracked() {
-                                        c_action_click.stop_search();
-                                    } else {
-                                        c_action_click.start_search();
-                                    }
-                                },
-                            )
-                            .icon(move || {
-                                if c_action_icon.running.get() {
-                                    IconName::Stop
-                                } else {
-                                    IconName::Play
-                                }
-                            })
-                            .variant(move || {
-                                if c_action_variant.running.get() {
-                                    ButtonVariant::Danger
-                                } else {
-                                    ButtonVariant::Accent
-                                }
-                            }),
-                        ),
-                ),
-        )
-        .child(
-            // Row 2: Recessed tabular telemetry bar + optional bounded progress meter.
             Inset::new()
-                .padding(8.0)
-                .gap(6.0)
+                .padding(7.0)
+                .gap(5.0)
                 .child(
                     view()
                         .flex_row()
@@ -410,7 +735,72 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
         )
 }
 
-fn config_sidebar(ctrl: AppController) -> impl IntoElement {
+/// Cursor-draggable vertical border `(5)` separating the configuration sidebar from the results
+/// workspace. Uses NSH's native [`resize_handle`] with `col-resize` cursor and live persistence.
+fn sidebar_resize_divider(ctrl: AppController) -> impl IntoElement {
+    let collapsed = ctrl.sidebar_collapsed;
+    let width_sig = ctrl.sidebar_width;
+    let handle_state = signal(ResizeHandleState::Idle);
+    let drag_start_w = stored(0u16);
+    let c_move = ctrl.clone();
+    let c_end = ctrl;
+
+    view()
+        .w(px(1.0))
+        .flex_shrink_0()
+        .relative()
+        .bg(move || match handle_state.get() {
+            ResizeHandleState::Idle => colors::border(),
+            ResizeHandleState::Hovered
+            | ResizeHandleState::Pressed
+            | ResizeHandleState::Dragging => colors::accent(),
+        })
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                let c_m = c_move.clone();
+                let c_e = c_end.clone();
+                resize_handle()
+                    .axis(Axis::Horizontal)
+                    .accessibility_label(Some(SharedString::from("Resize configuration sidebar")))
+                    .on_state_change(move |st: &ResizeHandleState| handle_state.set(*st))
+                    .on_drag_start(move || {
+                        drag_start_w.replace(width_sig.get_untracked());
+                    })
+                    .on_drag_move(move |offset: &Points| {
+                        let base = f32::from(drag_start_w.get());
+                        let next = (base + offset.0)
+                            .round()
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+                            as u16;
+                        c_m.set_sidebar_width(next, false);
+                    })
+                    .on_drag_end(move |offset: &Points| {
+                        let base = f32::from(drag_start_w.get());
+                        let next = (base + offset.0)
+                            .round()
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+                            as u16;
+                        c_e.set_sidebar_width(next, true);
+                    })
+                    .child(
+                        view()
+                            .w(move || match handle_state.get() {
+                                ResizeHandleState::Idle => px(1.0),
+                                ResizeHandleState::Hovered => px(2.0),
+                                ResizeHandleState::Pressed | ResizeHandleState::Dragging => px(3.0),
+                            })
+                            .h_full()
+                            .bg(move || match handle_state.get() {
+                                ResizeHandleState::Idle => colors::border(),
+                                _ => colors::accent(),
+                            }),
+                    )
+            },
+        ))
+}
+
+fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElement {
     let collapsed = ctrl.sidebar_collapsed;
     let width = ctrl.sidebar_width;
     let c_expanded = ctrl.clone();
@@ -425,168 +815,313 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
             }
         })
         .flex_shrink_0()
+        .min_h(px(0.0))
         .flex_col()
-        .border_r_1()
-        .border_r_color(colors::border())
         .bg(colors::background())
         .child(when(
             move || collapsed.get(),
             move || {
                 let c_exp = c_collapsed.clone();
-                let rail_sections: [(IconName, &'static str, AdaptiveColor); 5] = [
-                    (IconName::Key, "1. Wallet Mode & Derivation", colors::accent()),
-                    (IconName::Search, "2. Vanity Filter & Target", colors::info()),
-                    (IconName::Cpu, "3. Compute Hardware", colors::up()),
-                    (IconName::Shield, "4. Privacy & Capture Shield", colors::accent()),
-                    (IconName::Moon, "5. Appearance & App Icon", colors::info()),
-                ];
+                let c_mode = c_collapsed.clone();
+                let c_filter = c_collapsed.clone();
+                let c_set_layout = c_collapsed.clone();
+                let c_set_priv = c_collapsed.clone();
+                let c_set_hw = c_collapsed.clone();
 
                 let mut rail = view()
                     .flex_1()
                     .flex_col()
                     .items_center()
-                    .gap_2()
-                    .py_3()
-                    .bg(colors::surface())
-                    .child(
+                    .bg(colors::surface());
+
+                if include_brand_top {
+                    rail = rail.child(
                         view()
+                            .w_full()
+                            .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .border_b_1()
+                            .border_b_color(colors::border())
+                            .finish_fill(Finish::Card)
+                            .window_drag(true)
+                            .child(
+                                view()
+                                    .window_drag(false)
+                                    .tooltip(styled_tooltip(
+                                        "Expand Sidebar",
+                                        "Restore the left configuration sidebar",
+                                        None,
+                                    ))
+                                    .child(compact_icon_button(
+                                        IconName::PanelLeft,
+                                        colors::accent(),
+                                        true,
+                                        false,
+                                        "Expand sidebar",
+                                        move || c_exp.set_sidebar_collapsed(false),
+                                    )),
+                            ),
+                    );
+                } else {
+                    rail = rail.child(
+                        view()
+                            .pt_3()
+                            .pb_2()
                             .tooltip(styled_tooltip(
                                 "Expand Sidebar",
-                                "Restore the full configuration sidebar",
+                                "Restore the left configuration sidebar",
                                 None,
                             ))
                             .child(compact_icon_button(
-                                IconName::ChevronRight,
+                                IconName::PanelLeft,
                                 colors::accent(),
                                 true,
                                 false,
                                 "Expand sidebar",
                                 move || c_exp.set_sidebar_collapsed(false),
                             )),
-                    )
-                    .child(view().w(px(28.0)).h(px(1.0)).bg(colors::line()));
-
-                for (ic, label, tint) in rail_sections {
-                    let c_open = c_collapsed.clone();
-                    rail = rail.child(
-                        view()
-                            .tooltip(styled_tooltip(
-                                label,
-                                "Click to expand sidebar and edit this section",
-                                None,
-                            ))
-                            .child(compact_icon_button(
-                                ic,
-                                tint,
-                                false,
-                                false,
-                                format!("Open {label}"),
-                                move || c_open.set_sidebar_collapsed(false),
-                            )),
                     );
                 }
 
-                rail
+                rail.child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .child(view().w(px(28.0)).h(px(1.0)).bg(colors::line()))
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "1. Wallet Mode & Derivation",
+                                    "Click to expand sidebar and edit wallet mode",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Key,
+                                    colors::accent(),
+                                    false,
+                                    false,
+                                    "Open 1. Wallet Mode & Derivation",
+                                    move || c_mode.set_sidebar_collapsed(false),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "2. Vanity Filter & Target",
+                                    "Click to expand sidebar and edit vanity filters",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Search,
+                                    colors::info(),
+                                    false,
+                                    false,
+                                    "Open 2. Vanity Filter & Target",
+                                    move || c_filter.set_sidebar_collapsed(false),
+                                )),
+                        )
+                        .child(view().w(px(28.0)).h(px(1.0)).bg(colors::line()))
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "Settings: Layout & Theme",
+                                    "Open dedicated Settings drawer for header styles, themes, and icons",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Settings,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Open Layout Settings",
+                                    move || c_set_layout.open_settings(SettingsTab::LayoutAndTheme),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "Settings: Privacy",
+                                    "Open Privacy Shield, clipboard timer, and split-copy settings",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Shield,
+                                    colors::accent(),
+                                    false,
+                                    false,
+                                    "Open Privacy Settings",
+                                    move || c_set_priv.open_settings(SettingsTab::Privacy),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "Settings: Hardware",
+                                    "Open OpenCL GPU and CPU worker settings",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::Cpu,
+                                    colors::up(),
+                                    false,
+                                    false,
+                                    "Open Hardware Settings",
+                                    move || c_set_hw.open_settings(SettingsTab::Hardware),
+                                )),
+                        ),
+                )
             },
         ))
         .child(when(
             move || !collapsed.get(),
             move || {
-                let c_shrink = c_expanded.clone();
-                let c_widen = c_expanded.clone();
-                let c_collapse = c_expanded.clone();
+                let c_toggle = c_expanded.clone();
                 let c_body = c_expanded.clone();
+                let c_open_settings = c_expanded.clone();
+                let c_brand_icon = c_expanded.clone();
+                let c_badge = c_expanded.clone();
+
+                let top_header = if include_brand_top {
+                    // Design B: 50px full-height sidebar top bar with [PanelLeft] at (4) + Brand.
+                    view()
+                        .h(px(HeaderStyle::FullHeightSplit.bar_height()))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pl(move || Length::from(px(desktop::title_bar().left.0 + 10.0)))
+                        .pr_3()
+                        .border_b_1()
+                        .border_b_color(colors::border())
+                        .bg(colors::surface())
+                        .finish_fill(Finish::Card)
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .window_drag(false)
+                                .tooltip(styled_tooltip(
+                                    "Hide Left Sidebar",
+                                    "Collapse the sidebar into a slim 52px icon rail",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::PanelLeft,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Toggle sidebar",
+                                    move || c_toggle.toggle_sidebar_collapsed(),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .window_drag(true)
+                                .child(
+                                    view()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(7.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .overflow_hidden()
+                                        .child(
+                                            image(move || {
+                                                c_brand_icon
+                                                    .app_icon
+                                                    .get()
+                                                    .data_uri(c_brand_icon.dark_mode.get())
+                                            })
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .object_fit(ResizeMode::Contain),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            text("Ecclesia Vanity")
+                                                .number_of_lines(1)
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(colors::text()),
+                                        )
+                                        .child(
+                                            text(move || c_badge.engine_badge())
+                                                .number_of_lines(1)
+                                                .text_size(px(10.5))
+                                                .text_color(colors::muted()),
+                                        ),
+                                ),
+                        )
+                } else {
+                    // Designs A, C, and D: [PanelLeft] moved to (4) left of "Configuration",
+                    // with area (6) completely cleared (drag vertical border (5) to resize).
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_b_color(colors::line())
+                        .bg(colors::surface())
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .tooltip(styled_tooltip(
+                                            "Hide Left Sidebar",
+                                            "Collapse the sidebar into a slim 52px icon rail",
+                                            None,
+                                        ))
+                                        .child(compact_icon_button(
+                                            IconName::PanelLeft,
+                                            colors::text(),
+                                            false,
+                                            false,
+                                            "Toggle sidebar",
+                                            move || c_toggle.toggle_sidebar_collapsed(),
+                                        )),
+                                )
+                                .child(
+                                    text("Configuration")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    text(move || format!("{}px", width.get()))
+                                        .app_class("font-mono")
+                                        .text_size(px(10.5))
+                                        .text_color(colors::faint())
+                                        .tabular_nums(),
+                                ),
+                        )
+                };
 
                 view()
                     .flex_1()
                     .min_h(px(0.0))
                     .flex_col()
-                    .child(
-                        // Sidebar width & collapse control bar
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_b_color(colors::line())
-                            .bg(colors::surface())
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text("Configuration")
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::text()),
-                                    )
-                                    .child(
-                                        text(move || format!("{}px", width.get()))
-                                            .app_class("font-mono")
-                                            .text_size(px(10.5))
-                                            .text_color(colors::faint())
-                                            .tabular_nums(),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        view()
-                                            .tooltip(styled_tooltip(
-                                                "Shrink Sidebar",
-                                                "Narrow the left sidebar to give more room to results",
-                                                None,
-                                            ))
-                                            .child(compact_icon_button(
-                                                IconName::Minus,
-                                                colors::text(),
-                                                false,
-                                                move || width.get() <= MIN_SIDEBAR_WIDTH,
-                                                "Shrink sidebar",
-                                                move || c_shrink.shrink_sidebar(),
-                                            )),
-                                    )
-                                    .child(
-                                        view()
-                                            .tooltip(styled_tooltip(
-                                                "Widen Sidebar",
-                                                "Expand the left sidebar width for longer filters and paths",
-                                                None,
-                                            ))
-                                            .child(compact_icon_button(
-                                                IconName::Plus,
-                                                colors::text(),
-                                                false,
-                                                move || width.get() >= MAX_SIDEBAR_WIDTH,
-                                                "Widen sidebar",
-                                                move || c_widen.widen_sidebar(),
-                                            )),
-                                    )
-                                    .child(
-                                        view()
-                                            .tooltip(styled_tooltip(
-                                                "Collapse Sidebar",
-                                                "Collapse the sidebar into a slim 52px icon rail",
-                                                None,
-                                            ))
-                                            .child(compact_icon_button(
-                                                IconName::ChevronLeft,
-                                                colors::muted(),
-                                                false,
-                                                false,
-                                                "Collapse sidebar",
-                                                move || c_collapse.set_sidebar_collapsed(true),
-                                            )),
-                                    ),
-                            ),
-                    )
+                    .child(top_header)
                     .child(
                         scroll()
                             .flex_1()
@@ -597,10 +1132,61 @@ fn config_sidebar(ctrl: AppController) -> impl IntoElement {
                                     .gap_3()
                                     .p_3()
                                     .child(mode_card(c_body.clone()))
-                                    .child(vanity_card(c_body.clone()))
-                                    .child(engine_card(c_body.clone()))
-                                    .child(privacy_card(c_body.clone()))
-                                    .child(appearance_card(c_body)),
+                                    .child(vanity_card(c_body))
+                                    .child(
+                                        // Clean shortcut to the dedicated Settings area for
+                                        // infrequent layout, theme, privacy & hardware options.
+                                        press()
+                                            .label(Some(SharedString::from(
+                                                "Open dedicated Settings",
+                                            )))
+                                            .on_press(move || {
+                                                c_open_settings
+                                                    .open_settings(SettingsTab::LayoutAndTheme);
+                                            })
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .px_3()
+                                                    .py(px(9.0))
+                                                    .rounded(px(radius::CONTROL))
+                                                    .border_curve(BorderCurve::Continuous)
+                                                    .border_1()
+                                                    .border_color(colors::line())
+                                                    .bg(colors::surface())
+                                                    .child(
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                icon()
+                                                                    .name(IconName::Settings)
+                                                                    .size(14.0)
+                                                                    .tint(Tint::from(
+                                                                        colors::accent(),
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                text(
+                                                                    "Layouts, Themes, Privacy & Hardware",
+                                                                )
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(colors::muted()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        icon()
+                                                            .name(IconName::ChevronRight)
+                                                            .size(14.0)
+                                                            .tint(Tint::from(colors::faint())),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                     )
             },
@@ -1242,7 +1828,7 @@ fn engine_card(ctrl: AppController) -> impl IntoElement {
     Card::new()
         .icon(IconName::Cpu)
         .icon_tint(colors::up())
-        .title("3. Compute Hardware")
+        .title("Compute Hardware")
         .subtitle("Zero-SDK dynamic OpenCL GPU or multi-core CPU")
         .right(
             Button::new("Refresh", move || c_refresh.refresh_gpus())
@@ -1359,7 +1945,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
     Card::new()
         .icon(IconName::Shield)
         .icon_tint(colors::accent())
-        .title("4. Privacy & Capture Shield")
+        .title("Privacy & Capture Shield")
         .subtitle("OS-level anti-screenshot and anti-clipboard-monitor defense")
         .right(Badge::new(move || shield_mode.get()).tone(move || {
             if shield_sig.get() {
@@ -1844,18 +2430,356 @@ fn anim_color_slot_row(
         .child(swatches)
 }
 
-fn appearance_card(ctrl: AppController) -> impl IntoElement {
+/// Interactive schematic preview tile for one of the four live-switchable header styles.
+fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElement {
+    let active_sig = ctrl.header_style;
+    let is_split = style == HeaderStyle::FullHeightSplit;
+    let is_slim_cap = style == HeaderStyle::SlimCaptionBrand;
+    let is_two_line = matches!(
+        style,
+        HeaderStyle::TwoLineBrand | HeaderStyle::SlimCaptionBrand
+    );
+    let cap_badge = format!(
+        "{}px bar | {}px -[]x",
+        style.bar_height() as u32,
+        style.caption_height() as u32
+    );
+
+    // Mini wireframe diagram depicting the exact bar architecture, 2cm drag space, and caption
+    // button height so the user can tell all four designs apart at a glance.
+    let top_strip = if is_split {
+        view()
+            .w_full()
+            .h(px(16.0))
+            .flex_row()
+            .border_b_1()
+            .border_b_color(colors::border())
+            .child(
+                view()
+                    .w(px(54.0))
+                    .h_full()
+                    .px(px(4.0))
+                    .border_r_1()
+                    .border_r_color(colors::border())
+                    .bg(colors::raised())
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(2.0))
+                            .bg(colors::accent()),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(colors::muted()),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .h_full()
+                    .px(px(4.0))
+                    .bg(colors::surface())
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .w(px(28.0))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(colors::border()),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(
+                                view()
+                                    .w(px(14.0))
+                                    .h(px(6.0))
+                                    .rounded(px(2.0))
+                                    .bg(colors::accent()),
+                            )
+                            .child(
+                                view()
+                                    .w(px(12.0))
+                                    .h(px(4.0))
+                                    .rounded(px(1.0))
+                                    .bg(colors::line()),
+                            )
+                            .child(
+                                view()
+                                    .w(px(16.0))
+                                    .h(px(10.0))
+                                    .rounded(px(2.0))
+                                    .bg(colors::muted()),
+                            ),
+                    ),
+            )
+    } else {
+        let strip_h = if is_two_line { 20.0 } else { 15.0 };
+        let cap_h = if is_slim_cap { 10.0 } else { strip_h - 4.0 };
+        view()
+            .w_full()
+            .h(px(strip_h))
+            .px(px(4.0))
+            .border_b_1()
+            .border_b_color(colors::border())
+            .bg(colors::raised())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(2.0))
+                            .bg(colors::accent()),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .w(px(30.0))
+                                    .h(px(3.5))
+                                    .rounded(px(1.5))
+                                    .bg(colors::text()),
+                            )
+                            .when(is_two_line, |v| {
+                                v.child(
+                                    view()
+                                        .w(px(22.0))
+                                        .h(px(2.5))
+                                        .rounded(px(1.0))
+                                        .bg(colors::muted()),
+                                )
+                            }),
+                    ),
+            )
+            .when(is_two_line, |v| {
+                v.child(
+                    view()
+                        .w(px(28.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(colors::border()),
+                )
+            })
+            .child(
+                view()
+                    .h_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(3.0))
+                    .child(
+                        view().h_full().items_center().justify_center().child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(6.0))
+                                .rounded(px(2.0))
+                                .bg(colors::accent()),
+                        ),
+                    )
+                    .child(
+                        view().h_full().items_center().justify_center().child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(4.0))
+                                .rounded(px(1.0))
+                                .bg(colors::line()),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .w(px(18.0))
+                            .h(px(cap_h))
+                            .mt(if is_slim_cap { px(0.0) } else { px(2.0) })
+                            .rounded(px(2.0))
+                            .bg(if is_slim_cap {
+                                colors::accent()
+                            } else {
+                                colors::muted()
+                            }),
+                    ),
+            )
+    };
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(5.0))
+        .p(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(move || {
+            if active_sig.get() == style {
+                colors::accent()
+            } else {
+                colors::border()
+            }
+        })
+        .bg(move || {
+            if active_sig.get() == style {
+                colors::raised()
+            } else {
+                colors::surface()
+            }
+        })
+        .role(AccessibilityRole::Button)
+        .label(style.label())
+        .tooltip(styled_tooltip(style.label(), style.summary(), None))
+        .on_press(move || ctrl.set_header_style(style))
+        .child(
+            // Mini app window preview box
+            view()
+                .w_full()
+                .h(px(42.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(colors::line())
+                .bg(colors::inset())
+                .overflow_hidden()
+                .flex_col()
+                .child(top_strip)
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .child(
+                            view()
+                                .w(px(54.0))
+                                .h_full()
+                                .border_r_1()
+                                .border_r_color(colors::line())
+                                .bg(colors::surface()),
+                        )
+                        .child(view().flex_1().h_full().bg(colors::inset())),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    text(style.label())
+                        .number_of_lines(1)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if active_sig.get() == style {
+                                colors::text()
+                            } else {
+                                colors::muted()
+                            }
+                        }),
+                ),
+        )
+        .child(
+            text(cap_badge)
+                .app_class("font-mono")
+                .text_size(px(10.0))
+                .text_color(colors::accent()),
+        )
+        .child(
+            text(style.summary())
+                .text_size(px(10.5))
+                .text_color(colors::faint()),
+        )
+}
+
+fn header_layout_card(ctrl: AppController) -> impl IntoElement {
+    let header_sig = ctrl.header_style;
+    let width_sig = ctrl.sidebar_width;
+    let c_reset_w = ctrl.clone();
+
+    Card::new()
+        .icon(IconName::PanelLeft)
+        .icon_tint(colors::accent())
+        .title("Header & Titlebar Style")
+        .subtitle(
+            "Switch live between all 4 merged titlebar designs (each includes a fixed 2 cm drag zone left of -, [], x)",
+        )
+        .right(Badge::new(move || header_sig.get().badge()).tone(Tone::Accent))
+        .child(
+            view()
+                .flex_col()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(header_style_tile(ctrl.clone(), HeaderStyle::UnifiedStudio))
+                        .child(header_style_tile(ctrl.clone(), HeaderStyle::FullHeightSplit)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(header_style_tile(ctrl.clone(), HeaderStyle::TwoLineBrand))
+                        .child(header_style_tile(
+                            ctrl.clone(),
+                            HeaderStyle::SlimCaptionBrand,
+                        )),
+                ),
+        )
+        .child(
+            Row::new(false)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text(move || {
+                                format!("Sidebar Width ({}px)", width_sig.get())
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::text()),
+                        )
+                        .child(
+                            text(
+                                "Drag the vertical border between sidebar and results to resize smoothly",
+                            )
+                            .text_size(px(11.0))
+                            .text_color(colors::muted()),
+                        ),
+                )
+                .child(
+                    Button::new(format!("Reset ({DEFAULT_SIDEBAR_WIDTH}px)"), move || {
+                        c_reset_w.reset_sidebar_width();
+                    })
+                    .compact()
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(move || width_sig.get() == DEFAULT_SIDEBAR_WIDTH),
+                ),
+        )
+}
+
+fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
     let dark_sig = ctrl.dark_mode;
     let theme_sig = ctrl.theme;
     let icon_sig = ctrl.app_icon;
-    let anim_sig = ctrl.search_anim;
-    let anim_colors = ctrl.search_anim_colors;
-    let auto_cycle_sig = ctrl.auto_cycle_search_anim;
-    let anim_phase = ctrl.anim_phase;
-    let previewing = ctrl.anim_previewing;
-    let c_preview = ctrl.clone();
-    let c_cycle_toggle = ctrl.clone();
-    let c_reset_colors = ctrl.clone();
 
     let mut dark_theme_row = view().flex_row().gap_2();
     for theme in AppTheme::ALL_DARK {
@@ -1927,6 +2851,40 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
         }
     }
 
+    Card::new()
+        .icon(IconName::Moon)
+        .icon_tint(colors::info())
+        .title("Theme & App Icon")
+        .subtitle("6 Themes (3 Dark, 3 Light) and live Start Menu / Taskbar app icon")
+        .right(Badge::new(move || theme_sig.get().label()).tone(Tone::Accent))
+        .child(field_label("Dark Themes (3)"))
+        .child(dark_theme_row)
+        .child(field_label("Light Themes (3)"))
+        .child(light_theme_row)
+        .child(
+            view()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_t_color(colors::line())
+                .flex_col()
+                .gap_2()
+                .child(field_label(
+                    "App Icon Style (updates Start Menu & Pinned Taskbar)",
+                ))
+                .child(view().flex_col().gap_2().child(row_top).child(row_bot)),
+        )
+}
+
+fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
+    let anim_sig = ctrl.search_anim;
+    let anim_colors = ctrl.search_anim_colors;
+    let auto_cycle_sig = ctrl.auto_cycle_search_anim;
+    let anim_phase = ctrl.anim_phase;
+    let previewing = ctrl.anim_previewing;
+    let c_preview = ctrl.clone();
+    let c_cycle_toggle = ctrl.clone();
+    let c_reset_colors = ctrl.clone();
+
     let mut anim_top = view().flex_row().gap_2();
     let mut anim_bot = view().flex_row().gap_2();
 
@@ -1964,7 +2922,7 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
             .child(
                 view()
                     .w_full()
-                    .h(px(70.0))
+                    .h(px(74.0))
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
@@ -1974,13 +2932,13 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
                         style,
                         anim_colors,
                         anim_phase,
-                        150.0,
-                        68.0,
+                        180.0,
+                        72.0,
                     )),
             )
             .child(
                 text(style.label())
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if anim_sig.get() == style {
@@ -1999,126 +2957,254 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
     }
 
     Card::new()
-        .icon(IconName::Moon)
-        .icon_tint(colors::info())
-        .title("5. Appearance & App Icon")
-        .subtitle("6 Themes (3 Dark, 3 Light), app icon, and custom animation colors")
-        .right(Badge::new(move || theme_sig.get().label()).tone(Tone::Accent))
-        .child(field_label("Dark Themes (3)"))
-        .child(dark_theme_row)
-        .child(field_label("Light Themes (3)"))
-        .child(light_theme_row)
+        .icon(IconName::Search)
+        .icon_tint(colors::accent())
+        .title("Live Search Animations & Scan Colors")
+        .subtitle(
+            "Pick your active search visual and customize Before / Current / After hex colors",
+        )
+        .right(
+            Button::new(
+                move || {
+                    if previewing.get() {
+                        "Stop Preview"
+                    } else {
+                        "Preview Motion"
+                    }
+                },
+                move || c_preview.toggle_anim_preview(),
+            )
+            .compact()
+            .icon(move || {
+                if previewing.get() {
+                    IconName::Stop
+                } else {
+                    IconName::Play
+                }
+            })
+            .variant(ButtonVariant::Ghost),
+        )
+        .child(view().flex_col().gap_2().child(anim_top).child(anim_bot))
+        .child(
+            Row::new(false)
+                .child(
+                    text("Auto-cycle animation each run")
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(colors::text()),
+                )
+                .child(
+                    toggle()
+                        .value(move || auto_cycle_sig.get())
+                        .label(Some(SharedString::from("Auto-cycle animation each run")))
+                        .on_change(move |&v: &bool| {
+                            c_cycle_toggle.set_auto_cycle_search_anim(v);
+                        }),
+                ),
+        )
         .child(
             view()
                 .pt(px(6.0))
                 .border_t_1()
                 .border_t_color(colors::line())
                 .flex_col()
-                .gap_2()
-                .child(field_label(
-                    "App Icon Style (updates Start Menu & Pinned Taskbar)",
-                ))
-                .child(view().flex_col().gap_2().child(row_top).child(row_bot)),
-        )
-        .child(
-            view()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_t_color(colors::line())
-                .flex_col()
-                .gap_2()
+                .gap(px(6.0))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(field_label("Search Animation Style"))
+                        .child(field_label(
+                            "Animation Scan Colors (Before / Current / After)",
+                        ))
                         .child(
-                            Button::new(
-                                move || {
-                                    if previewing.get() {
-                                        "Stop Preview"
-                                    } else {
-                                        "Preview Motion"
-                                    }
-                                },
-                                move || c_preview.toggle_anim_preview(),
-                            )
-                            .compact()
-                            .icon(move || {
-                                if previewing.get() {
-                                    IconName::Stop
-                                } else {
-                                    IconName::Play
-                                }
+                            Button::new("Reset", move || {
+                                c_reset_colors.reset_anim_colors();
                             })
+                            .compact()
                             .variant(ButtonVariant::Ghost),
                         ),
                 )
-                .child(view().flex_col().gap_2().child(anim_top).child(anim_bot))
+                .child(anim_color_slot_row(
+                    ctrl.clone(),
+                    AnimColorSlot::Before,
+                    "Before",
+                    "Incoming candidates approaching the active search area",
+                    ctrl.anim_before_text,
+                ))
+                .child(anim_color_slot_row(
+                    ctrl.clone(),
+                    AnimColorSlot::Current,
+                    "Current",
+                    "Candidates currently inside the active search zone",
+                    ctrl.anim_current_text,
+                ))
+                .child(anim_color_slot_row(
+                    ctrl.clone(),
+                    AnimColorSlot::After,
+                    "After",
+                    "Candidates that have exited the active search area",
+                    ctrl.anim_after_text,
+                )),
+        )
+}
+
+/// Dedicated right-side slide-over Settings sheet mounted below the merged titlebar so switching
+/// between Header Designs A, B, C, and D updates the live window header directly in view.
+fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
+    let tab_sig = ctrl.settings_tab;
+    let c_scrim = ctrl.clone();
+    let c_close = ctrl.clone();
+    let c_layout = ctrl.clone();
+    let c_anim = ctrl.clone();
+    let c_priv = ctrl.clone();
+    let c_hw = ctrl;
+
+    let scrim_bg = AdaptiveColor {
+        light: rgb_a(0x0f172a, 0.22).to_hsla(),
+        dark: rgb_a(0x020617, 0.54).to_hsla(),
+    };
+
+    view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex_row()
+        .child(
+            // Translucent click-outside backdrop
+            view()
+                .flex_1()
+                .h_full()
+                .bg(scrim_bg)
+                .on_press(move || c_scrim.close_settings()),
+        )
+        .child(
+            // Dedicated Settings Sheet Panel
+            view()
+                .w(px(508.0))
+                .max_w(percentage(0.92))
+                .h_full()
+                .flex_col()
+                .border_l_1()
+                .border_l_color(colors::border())
+                .bg(colors::background())
                 .child(
-                    Row::new(true)
-                        .child(
-                            text("Auto-cycle animation each run")
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            toggle()
-                                .value(move || auto_cycle_sig.get())
-                                .label(Some(SharedString::from("Auto-cycle animation each run")))
-                                .on_change(move |&v: &bool| {
-                                    c_cycle_toggle.set_auto_cycle_search_anim(v);
-                                }),
-                        ),
-                )
-                .child(
+                    // Drawer header
                     view()
-                        .pt(px(6.0))
-                        .border_t_1()
-                        .border_t_color(colors::line())
-                        .flex_col()
-                        .gap(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_b_color(colors::border())
+                        .bg(colors::surface())
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(field_label(
-                                    "Animation Scan Colors (Before / Current / After)",
-                                ))
+                                .gap(px(10.0))
                                 .child(
-                                    Button::new("Reset", move || {
-                                        c_reset_colors.reset_anim_colors();
-                                    })
-                                    .compact()
-                                    .variant(ButtonVariant::Ghost),
+                                    IconTile::new(IconName::Settings)
+                                        .size(30.0)
+                                        .tint(colors::accent()),
+                                )
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            text("Settings")
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(colors::text()),
+                                        )
+                                        .child(
+                                            text(
+                                                "Header layouts, themes, animations, privacy & compute hardware",
+                                            )
+                                            .text_size(px(11.5))
+                                            .text_color(colors::muted()),
+                                        ),
                                 ),
                         )
-                        .child(anim_color_slot_row(
-                            ctrl.clone(),
-                            AnimColorSlot::Before,
-                            "Before",
-                            "Incoming candidates approaching the active search area",
-                            ctrl.anim_before_text,
-                        ))
-                        .child(anim_color_slot_row(
-                            ctrl.clone(),
-                            AnimColorSlot::Current,
-                            "Current",
-                            "Candidates currently inside the active search zone",
-                            ctrl.anim_current_text,
-                        ))
-                        .child(anim_color_slot_row(
-                            ctrl.clone(),
-                            AnimColorSlot::After,
-                            "After",
-                            "Candidates that have exited the active search area",
-                            ctrl.anim_after_text,
+                        .child(compact_icon_button(
+                            IconName::X,
+                            colors::text(),
+                            false,
+                            false,
+                            "Close settings",
+                            move || c_close.close_settings(),
                         )),
+                )
+                .child(
+                    // 4-category segmented bar
+                    view()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_b_color(colors::line())
+                        .bg(colors::surface())
+                        .child(
+                            segmented()
+                                .options(vec![
+                                    Segment::new("Layout & Theme"),
+                                    Segment::new("Animations"),
+                                    Segment::new("Privacy"),
+                                    Segment::new("Hardware"),
+                                ])
+                                .selected(move || match tab_sig.get() {
+                                    SettingsTab::LayoutAndTheme => 0u32,
+                                    SettingsTab::Animations => 1u32,
+                                    SettingsTab::Privacy => 2u32,
+                                    SettingsTab::Hardware => 3u32,
+                                })
+                                .on_change(move |&idx: &u32| {
+                                    tab_sig.set(match idx {
+                                        1 => SettingsTab::Animations,
+                                        2 => SettingsTab::Privacy,
+                                        3 => SettingsTab::Hardware,
+                                        _ => SettingsTab::LayoutAndTheme,
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    scroll()
+                        .flex_1()
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap_3()
+                                .p_4()
+                                .child(when(
+                                    move || tab_sig.get() == SettingsTab::LayoutAndTheme,
+                                    move || {
+                                        view()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(header_layout_card(c_layout.clone()))
+                                            .child(theme_and_icon_card(c_layout.clone()))
+                                    },
+                                ))
+                                .child(when(
+                                    move || tab_sig.get() == SettingsTab::Animations,
+                                    move || animations_settings_card(c_anim.clone()),
+                                ))
+                                .child(when(
+                                    move || tab_sig.get() == SettingsTab::Privacy,
+                                    move || privacy_card(c_priv.clone()),
+                                ))
+                                .child(when(
+                                    move || tab_sig.get() == SettingsTab::Hardware,
+                                    move || engine_card(c_hw.clone()),
+                                )),
+                        ),
                 ),
         )
 }
@@ -2272,7 +3358,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
     )
 }
 
-fn results_workspace(ctrl: AppController) -> impl IntoElement {
+fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let tab = ctrl.active_tab;
     let reveal = ctrl.reveal_secrets;
     let running = ctrl.running;
@@ -2294,9 +3380,41 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
     let c_live_row = ctrl.clone();
     let c_vault_row = ctrl.clone();
 
+    let left_toolbar = if show_tabs {
+        view().w(px(300.0)).child(
+            segmented()
+                .options(move || {
+                    vec![
+                        Segment::new("Live Matches").count(c_count.live_match_count() as u32),
+                        Segment::new("SQLite Vault").count(vault_total.get() as u32),
+                    ]
+                })
+                .selected(move || u32::from(tab.get() == ResultsTab::Vault))
+                .on_change(move |&idx: &u32| {
+                    if idx == 1 {
+                        tab.set(ResultsTab::Vault);
+                        c_tab.refresh_vault();
+                    } else {
+                        tab.set(ResultsTab::LiveMatches);
+                    }
+                }),
+        )
+    } else {
+        view().flex_row().items_center().gap_2().child(
+            text(move || match tab.get() {
+                ResultsTab::LiveMatches => "Live Matches",
+                ResultsTab::Vault => "SQLite Vault",
+            })
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors::text()),
+        )
+    };
+
     view()
         .flex_1()
         .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_col()
         .bg(colors::background())
         .child(
@@ -2305,7 +3423,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                 .flex_col()
                 .gap_2()
                 .px_4()
-                .py_3()
+                .py(px(9.0))
                 .border_b_1()
                 .border_b_color(colors::border())
                 .bg(colors::surface())
@@ -2316,28 +3434,7 @@ fn results_workspace(ctrl: AppController) -> impl IntoElement {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            view().w(px(300.0)).child(
-                                segmented()
-                                    .options(move || {
-                                        vec![
-                                            Segment::new("Live Matches")
-                                                .count(c_count.live_match_count() as u32),
-                                            Segment::new("SQLite Vault")
-                                                .count(vault_total.get() as u32),
-                                        ]
-                                    })
-                                    .selected(move || u32::from(tab.get() == ResultsTab::Vault))
-                                    .on_change(move |&idx: &u32| {
-                                        if idx == 1 {
-                                            tab.set(ResultsTab::Vault);
-                                            c_tab.refresh_vault();
-                                        } else {
-                                            tab.set(ResultsTab::LiveMatches);
-                                        }
-                                    }),
-                            ),
-                        )
+                        .child(left_toolbar)
                         .child(
                             view()
                                 .flex_row()
