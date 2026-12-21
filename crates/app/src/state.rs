@@ -82,24 +82,24 @@ impl GpuTargetChoice {
     }
 }
 
-/// Reactive state for one independent Prefix/Suffix filter pair row.
-#[derive(Clone, PartialEq)]
+/// State for one independent Prefix/Suffix filter pair row (plain value so it survives theme rebuilds).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairRowState {
     /// Stable row identifier for keyed reactive list rendering.
     pub id: u64,
     /// Comma-separated hexadecimal prefixes for this rule row.
-    pub prefix: Signal<String>,
+    pub prefix: String,
     /// Comma-separated hexadecimal suffixes for this rule row.
-    pub suffix: Signal<String>,
+    pub suffix: String,
 }
 
-/// Reactive state for one regular expression pattern row.
-#[derive(Clone, PartialEq)]
+/// State for one regular expression pattern row (plain value so it survives theme rebuilds).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexRowState {
     /// Stable row identifier for keyed reactive list rendering.
     pub id: u64,
     /// Regular expression pattern text.
-    pub pattern: Signal<String>,
+    pub pattern: String,
 }
 
 /// One matched wallet indexed within its originating search run (`1..=N`).
@@ -336,12 +336,12 @@ impl AppController {
         let default_hd = "m/44'/60'/0'/0/0";
         let initial_pairs = vec![PairRowState {
             id: 1,
-            prefix: signal("0x000".to_owned()),
-            suffix: signal(String::new()),
+            prefix: "0x000".to_owned(),
+            suffix: String::new(),
         }];
         let initial_regexes = vec![RegexRowState {
             id: 2,
-            pattern: signal(String::new()),
+            pattern: String::new(),
         }];
 
         let initial_clear_secs = clamp_clipboard_clear_secs(saved.clipboard_clear_secs);
@@ -515,8 +515,8 @@ impl AppController {
                 let id = self.next_row_id.fetch_add(1, Ordering::Relaxed);
                 rows.push(PairRowState {
                     id,
-                    prefix: signal(String::new()),
-                    suffix: signal(String::new()),
+                    prefix: String::new(),
+                    suffix: String::new(),
                 });
                 added = true;
             }
@@ -527,6 +527,24 @@ impl AppController {
         }
     }
 
+    /// Updates the comma-separated prefix text for pair row `id`.
+    pub fn set_pair_prefix(&self, id: u64, value: String) {
+        self.pair_rows.update(|rows| {
+            if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+                row.prefix = value;
+            }
+        });
+    }
+
+    /// Updates the comma-separated suffix text for pair row `id`.
+    pub fn set_pair_suffix(&self, id: u64, value: String) {
+        self.pair_rows.update(|rows| {
+            if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+                row.suffix = value;
+            }
+        });
+    }
+
     /// Removes a Prefix/Suffix pair row by ID (if it is the last row, clears its inputs instead).
     pub fn remove_pair_row(&self, id: u64) {
         if self.running.get_untracked() {
@@ -534,9 +552,9 @@ impl AppController {
         }
         self.pair_rows.update(|rows| {
             if rows.len() <= 1 {
-                if let Some(first) = rows.first() {
-                    first.prefix.set(String::new());
-                    first.suffix.set(String::new());
+                if let Some(first) = rows.first_mut() {
+                    first.prefix.clear();
+                    first.suffix.clear();
                 }
             } else {
                 rows.retain(|r| r.id != id);
@@ -555,7 +573,7 @@ impl AppController {
                 let id = self.next_row_id.fetch_add(1, Ordering::Relaxed);
                 rows.push(RegexRowState {
                     id,
-                    pattern: signal(String::new()),
+                    pattern: String::new(),
                 });
                 added = true;
             }
@@ -566,6 +584,15 @@ impl AppController {
         }
     }
 
+    /// Updates the regular expression text for regex row `id`.
+    pub fn set_regex_pattern(&self, id: u64, value: String) {
+        self.regex_rows.update(|rows| {
+            if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+                row.pattern = value;
+            }
+        });
+    }
+
     /// Removes a regular expression row by ID (or clears it when only one row exists).
     pub fn remove_regex_row(&self, id: u64) {
         if self.running.get_untracked() {
@@ -573,8 +600,8 @@ impl AppController {
         }
         self.regex_rows.update(|rows| {
             if rows.len() <= 1 {
-                if let Some(first) = rows.first() {
-                    first.pattern.set(String::new());
+                if let Some(first) = rows.first_mut() {
+                    first.pattern.clear();
                 }
             } else {
                 rows.retain(|r| r.id != id);
@@ -1004,7 +1031,7 @@ impl AppController {
             .pair_rows
             .get()
             .into_iter()
-            .map(|row| PrefixSuffixRule::from_csv(&row.prefix.get(), &row.suffix.get()))
+            .map(|row| PrefixSuffixRule::from_csv(&row.prefix, &row.suffix))
             .filter(|rule| !rule.is_empty())
             .collect();
 
@@ -1021,7 +1048,7 @@ impl AppController {
             .regex_rows
             .get()
             .into_iter()
-            .map(|row| row.pattern.get())
+            .map(|row| row.pattern)
             .filter(|p| !p.trim().is_empty())
             .collect();
 
@@ -1398,7 +1425,12 @@ impl AppController {
         let filter = match CompiledFilter::compile(&spec) {
             Ok(f) => f,
             Err(err) => {
-                self.error_message.set(Some(err.to_string()));
+                let msg = err.to_string();
+                batch(|| {
+                    self.error_message.set(Some(msg.clone()));
+                    self.status_message
+                        .set(format!("Cannot start search: {msg}"));
+                });
                 return;
             }
         };

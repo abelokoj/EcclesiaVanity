@@ -876,8 +876,10 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
     let dry_run = ctrl.dry_run;
 
     let c_add_pair = ctrl.clone();
+    let c_edit_pair = ctrl.clone();
     let c_rm_pair = ctrl.clone();
     let c_add_regex = ctrl.clone();
+    let c_edit_regex = ctrl.clone();
     let c_rm_regex = ctrl.clone();
     let c_engine = ctrl.clone();
     let c_diff = ctrl.clone();
@@ -907,8 +909,9 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
             move || pair_rows.get(),
             |row| row.id,
             move |row_sig, idx_sig| {
-                let row = row_sig.get_untracked();
-                let row_id = row.id;
+                let row_id = row_sig.get_untracked().id;
+                let c_pfx = c_edit_pair.clone();
+                let c_sfx = c_edit_pair.clone();
                 let c_rm = c_rm_pair.clone();
 
                 view()
@@ -942,7 +945,24 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                     .flex_col()
                                     .gap(px(3.0))
                                     .child(field_label("Prefix"))
-                                    .child(styled_input(row.prefix, "0x000, 0xdead", running)),
+                                    .child(
+                                        input()
+                                            .value(move || row_sig.get().prefix)
+                                            .on_change(move |v: &str| {
+                                                c_pfx.set_pair_prefix(row_id, v.to_owned());
+                                            })
+                                            .disabled(move || running.get())
+                                            .placeholder("0x000, 0xdead")
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .rounded(px(radius::CONTROL))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::surface())
+                                            .text_size(px(13.0))
+                                            .text_color(colors::text()),
+                                    ),
                             )
                             .child(
                                 view()
@@ -951,7 +971,24 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                                     .flex_col()
                                     .gap(px(3.0))
                                     .child(field_label("Suffix"))
-                                    .child(styled_input(row.suffix, "cafe, beef", running)),
+                                    .child(
+                                        input()
+                                            .value(move || row_sig.get().suffix)
+                                            .on_change(move |v: &str| {
+                                                c_sfx.set_pair_suffix(row_id, v.to_owned());
+                                            })
+                                            .disabled(move || running.get())
+                                            .placeholder("cafe, beef")
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .rounded(px(radius::CONTROL))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::surface())
+                                            .text_size(px(13.0))
+                                            .text_color(colors::text()),
+                                    ),
                             )
                             .child(when(
                                 move || pair_rows.get().len() > 1,
@@ -1048,19 +1085,34 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                     move || regex_rows.get(),
                     |row| row.id,
                     move |row_sig, _| {
-                        let row = row_sig.get_untracked();
-                        let row_id = row.id;
+                        let row_id = row_sig.get_untracked().id;
+                        let c_re = c_edit_regex.clone();
                         let c_rm = c_rm_regex.clone();
 
                         view()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(view().flex_1().min_w(px(0.0)).child(styled_input(
-                                row.pattern,
-                                "^0x00.*cafe$ or ^0x([0-9a-f]{4}).*\\1$",
-                                running,
-                            )))
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(
+                                    input()
+                                        .value(move || row_sig.get().pattern)
+                                        .on_change(move |v: &str| {
+                                            c_re.set_regex_pattern(row_id, v.to_owned());
+                                        })
+                                        .disabled(move || running.get())
+                                        .placeholder("^0x00.*cafe$ or ^0x([0-9a-f]{4}).*\\1$")
+                                        .h(px(34.0))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(13.0))
+                                        .text_color(colors::text()),
+                                ),
+                            )
                             .child(when(
                                 move || regex_rows.get().len() > 1,
                                 move || {

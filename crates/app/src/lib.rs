@@ -83,6 +83,28 @@ mod tests {
 
     use super::*;
 
+    #[component]
+    fn IsolatedGalleryHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_gallery_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            Some(dir.join("settings.json")),
+            AppSettings::default(),
+        );
+        app_window()
+            .id("isolated-gallery")
+            .title("Ecclesia Vanity")
+            .default_size(size(px(1280.0), px(820.0)))
+            .content(move || ui::workbench(ctrl.clone()))
+    }
+
     #[test]
     fn headless_workbench_renders_gallery_controls_and_privacy_shield() {
         let _guard = theme::THEME_TEST_LOCK
@@ -91,7 +113,13 @@ mod tests {
         let prev_shield = privacy_shield::is_active();
         let (prev_icon, prev_dark) = app_icon::active_icon_variant();
         let prev_theme = theme::active_theme();
-        let mut cfg = EngineConfig::new(root());
+        theme::set_active_theme(theme::AppTheme::Graphite);
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<IsolatedGalleryHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
         cfg.viewport = Size::new(px(1280.0), px(820.0));
         let mut app = Headless::start(cfg).expect("start headless NSH engine");
 
@@ -281,19 +309,13 @@ mod tests {
         assert_eq!(ctrl.hd_path.get_untracked(), "m/44'/60'/7'/0/9");
 
         // Verify multi-pair disjoint filter compilation via controller signals.
-        ctrl.pair_rows.get_untracked()[0]
-            .prefix
-            .set("0xcccc".to_owned());
-        ctrl.pair_rows.get_untracked()[0]
-            .suffix
-            .set("cccc".to_owned());
+        let p0_id = ctrl.pair_rows.get_untracked()[0].id;
+        ctrl.set_pair_prefix(p0_id, "0xcccc".to_owned());
+        ctrl.set_pair_suffix(p0_id, "cccc".to_owned());
         ctrl.add_pair_row();
-        ctrl.pair_rows.get_untracked()[1]
-            .prefix
-            .set("0xaaaa".to_owned());
-        ctrl.pair_rows.get_untracked()[1]
-            .suffix
-            .set("aaaa".to_owned());
+        let p1_id = ctrl.pair_rows.get_untracked()[1].id;
+        ctrl.set_pair_prefix(p1_id, "0xaaaa".to_owned());
+        ctrl.set_pair_suffix(p1_id, "aaaa".to_owned());
         let diff = ctrl
             .compiled_difficulty()
             .expect("multi-pair filter compiles");
@@ -419,10 +441,9 @@ mod tests {
         ctrl.mode_is_mnemonic.set(false);
         ctrl.dry_run.set(true);
         ctrl.limit_text.set("2".to_owned());
-        ctrl.pair_rows.get_untracked()[0]
-            .prefix
-            .set("0x0".to_owned());
-        ctrl.pair_rows.get_untracked()[0].suffix.set(String::new());
+        let p0_id = ctrl.pair_rows.get_untracked()[0].id;
+        ctrl.set_pair_prefix(p0_id, "0x0".to_owned());
+        ctrl.set_pair_suffix(p0_id, String::new());
 
         app_window()
             .id("isolated-e2e")
@@ -447,6 +468,15 @@ mod tests {
 
         app.wait_for("Start Search")
             .expect("workbench mounts Start Search CTA");
+
+        // Regression guard: dynamically add & swap Pair/Regex rows, switch themes (which
+        // rebuilds workbench_body), and verify Start Search + difficulty/ETA stay 100% live!
+        app.press("Add Pair").expect("adds dynamic pair row #2");
+        app.press("Add Regex").expect("adds dynamic regex row #2");
+        app.press("Parchment")
+            .expect("switches theme to Parchment after adding dynamic rows");
+        app.press("Obsidian")
+            .expect("switches theme to Obsidian after adding dynamic rows");
 
         // Run #1: start search and wait for Run #1 completion with 2 indexed matches (#1, #2).
         app.press("Start Search").expect("start Run #1");
