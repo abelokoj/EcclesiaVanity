@@ -12,6 +12,7 @@ use crate::{
     APP_ID,
     app_icon::AppIconStyle,
     secret_split::{DEFAULT_SPLIT_PARTS, normalize_split_parts},
+    system_fonts::normalize_address_font,
     ui::{
         search_anim::{SearchAnimPalette, SearchAnimStyle},
         theme::{AppTheme, HeaderStyle},
@@ -349,10 +350,13 @@ pub struct AppSettings {
     pub clipboard_clear_secs: u64,
     /// Automatically re-mask revealed seeds/private keys when the app loses focus.
     pub auto_mask_on_blur: bool,
-    /// Active desktop color theme (3 Dark themes + 3 Light themes).
+    /// Active desktop color theme (4 Dark themes + 4 Light themes).
     pub theme: AppTheme,
     /// Selected merged titlebar / header chrome layout style (Design A, B, C, or D).
     pub header_style: HeaderStyle,
+    /// Whether Settings pops open in its own standalone OS window (`true`, default) or docks as an
+    /// in-window side panel (`false`). On non-desktop platforms Settings always renders docked.
+    pub settings_undocked: bool,
     /// Legacy dark appearance flag kept synchronized with `theme.is_dark()`.
     pub dark_mode: bool,
     /// Selected desktop application icon family.
@@ -369,6 +373,9 @@ pub struct AppSettings {
     /// Overall application font scale percentage (`70..=200`, default `100`), scaling all text
     /// sizes independently on top of `ui_scale_percent`.
     pub font_scale_percent: u16,
+    /// Optional installed system font family used to display Ethereum addresses (`""` = System
+    /// Default Monospace).
+    pub address_font: String,
     /// Global default section count for anti-clipboard-monitor split secret copying (`1`, `3`, `4`, `5`, or `6`).
     pub split_copy_parts: u8,
     /// Selected live search animation displayed while grinding is active.
@@ -398,12 +405,14 @@ impl Default for AppSettings {
             auto_mask_on_blur: true,
             theme: AppTheme::default(),
             header_style: HeaderStyle::default(),
+            settings_undocked: true,
             dark_mode: true,
             app_icon: AppIconStyle::default(),
             app_icon_follow_theme: false,
             app_icon_dark_variant: true,
             ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
             font_scale_percent: DEFAULT_FONT_SCALE_PERCENT,
+            address_font: String::new(),
             split_copy_parts: DEFAULT_SPLIT_PARTS,
             search_anim: SearchAnimStyle::default(),
             search_anim_colors: SearchAnimPalette::default(),
@@ -453,6 +462,7 @@ impl AppSettings {
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
         settings.ui_scale_percent = clamp_ui_scale_percent(settings.ui_scale_percent);
         settings.font_scale_percent = clamp_font_scale_percent(settings.font_scale_percent);
+        settings.address_font = normalize_address_font(&settings.address_font);
         settings.gpu_duty_percent = settings.gpu_duty_percent.clamp(25, 100);
         settings.search_anim_colors = settings.search_anim_colors.normalized();
         settings
@@ -479,12 +489,14 @@ mod tests {
         assert_eq!(defaults.clipboard_clear_secs, DEFAULT_CLIPBOARD_CLEAR_SECS);
         assert_eq!(defaults.theme, AppTheme::Graphite);
         assert_eq!(defaults.header_style, HeaderStyle::SlimCaptionBrand);
+        assert!(defaults.settings_undocked);
         assert!(defaults.dark_mode);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
         assert!(!defaults.app_icon_follow_theme);
         assert!(defaults.app_icon_dark_variant);
         assert_eq!(defaults.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
         assert_eq!(defaults.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
+        assert!(defaults.address_font.is_empty());
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
         assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
         assert_eq!(defaults.search_anim_colors, SearchAnimPalette::default());
@@ -534,12 +546,14 @@ mod tests {
             auto_mask_on_blur: false,
             theme: AppTheme::Glacier,
             header_style: HeaderStyle::FullHeightSplit,
+            settings_undocked: false,
             dark_mode: false,
             app_icon: AppIconStyle::RubyShield,
             app_icon_follow_theme: true,
             app_icon_dark_variant: false,
             ui_scale_percent: 125,
             font_scale_percent: 115,
+            address_font: "Cascadia Mono".to_owned(),
             split_copy_parts: 6,
             search_anim: SearchAnimStyle::OrbitalPrism,
             search_anim_colors: SearchAnimPalette {
@@ -584,6 +598,7 @@ mod tests {
         assert!(migrated.app_icon_dark_variant);
         assert_eq!(migrated.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
         assert_eq!(migrated.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
+        assert!(migrated.address_font.is_empty());
 
         // Out-of-range UI and font scale percentages clamp cleanly into safe bounds (70..=200).
         let extreme = dir.path().join("extreme.json");

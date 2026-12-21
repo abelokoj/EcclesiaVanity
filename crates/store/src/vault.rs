@@ -661,6 +661,19 @@ impl VaultStore {
         Ok(removed)
     }
 
+    /// Permanently resets the vault: deletes all stored wallets, removes at-rest encryption
+    /// metadata (`vault_meta`), and scrubs freed SQLite pages and WAL frames via `secure_delete`
+    /// and `VACUUM`. Does not require the previous master password, allowing users to wipe old
+    /// encrypted items and start fresh cleanly.
+    pub fn reset_vault(&mut self) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute("DELETE FROM wallets", [])?;
+        tx.execute("DELETE FROM vault_meta", [])?;
+        tx.commit()?;
+        self.scrub_deleted_space()?;
+        Ok(removed)
+    }
+
     /// Exports all stored wallets (newest first) to a UTF-8 CSV file (unencrypted vault).
     pub fn export_csv(&self, path: impl AsRef<Path>) -> Result<usize, StoreError> {
         self.export_csv_with_cipher(path, None)
@@ -1135,6 +1148,20 @@ mod tests {
             decrypt_web3_v3_json(&fs::read_to_string(&ks_path).expect("read ks"), "ks-pw")
                 .expect("decrypt v3");
         assert_eq!(hex::encode(*recovered_pk), w1.private_key);
+
+        // Resetting an encrypted vault without the old password deletes all saved items, clears
+        // encryption metadata, scrubs freed pages, and allows setting a fresh master password.
+        let wiped = store.reset_vault().expect("reset encrypted vault");
+        assert_eq!(wiped, 2);
+        assert!(!store.is_encrypted().expect("unencrypted after reset"));
+        assert_eq!(store.count().expect("empty after reset"), 0);
+        let new_cipher = store
+            .enable_encryption_with_params("brand-new-master-2026", KdfParams::FAST_TEST)
+            .expect("re-encrypt after reset");
+        store
+            .insert_wallet_with_cipher(&w1, Some(&new_cipher))
+            .expect("insert after reset");
+        assert_eq!(store.count().expect("count after re-encrypt"), 1);
     }
 
     #[cfg(unix)]

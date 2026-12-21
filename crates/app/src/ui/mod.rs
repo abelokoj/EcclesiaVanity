@@ -7,4 +7,4 @@ pub mod search_anim;
 pub mod theme;
 pub(crate) mod workbench;
 
-pub(crate) use workbench::workbench;
+pub(crate) use workbench::{settings_window_view, workbench};

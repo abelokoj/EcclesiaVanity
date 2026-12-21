@@ -213,6 +213,11 @@ struct CliArgs {
     #[arg(long)]
     export_json: Option<PathBuf>,
 
+    /// Permanently delete all saved wallets from `--db`, remove vault encryption metadata, scrub
+    /// freed SQLite pages/WAL frames, and exit (no old master password required).
+    #[arg(long)]
+    reset_vault: bool,
+
     /// Emit matched wallets and final summary as JSON lines.
     #[arg(long)]
     json: bool,
@@ -240,6 +245,16 @@ fn run(args: CliArgs) -> Result<(), String> {
                 println!("{}", dev.summary_line());
             }
         }
+        return Ok(());
+    }
+
+    if args.reset_vault {
+        let mut store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        let removed = store.reset_vault().map_err(|e| e.to_string())?;
+        println!(
+            "Reset vault {}: permanently deleted {removed} wallet(s), cleared encryption, and scrubbed SQLite pages",
+            args.db.display()
+        );
         return Ok(());
     }
 

@@ -44,6 +44,7 @@ zeroize = { version = "1", features = ["derive"] }
 hex = "0.4"
 
 # Concurrency, filtering, dynamic OpenCL loading, storage, and CLI
+fontdb = "0.24"
 regex = "1"
 fancy-regex = "0.20.2"
 libloading = "0.9"

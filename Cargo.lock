@@ -744,6 +744,7 @@ dependencies = [
  "ecclesia-vanity-gpu",
  "ecclesia-vanity-store",
  "env_logger",
+ "fontdb",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

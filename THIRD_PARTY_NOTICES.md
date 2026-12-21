@@ -17,6 +17,7 @@ Ecclesia Vanity builds on the following open-source libraries and standards:
 - **regex** & **fancy-regex** (RE2 DFA, PCRE, and Oniguruma vanity pattern matching) - MIT OR Apache-2.0 - https://github.com/rust-lang/regex / https://github.com/fancy-regex/fancy-regex
 - **rusqlite** & bundled **SQLite** - MIT / Public Domain - https://github.com/rusqlite/rusqlite
 - **libloading** (dynamic OpenCL ICD loader) - ISC - https://github.com/nagisa/rust_libloading
+- **fontdb** (cross-platform system font discovery for Ethereum address typography) - MIT OR Apache-2.0 - https://github.com/linebender/fontdb
 - **clap** (command-line parser) - MIT OR Apache-2.0 - https://github.com/clap-rs/clap
 - **BIP-39 English Wordlist** (2048-word standard specification) - MIT - https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki
 

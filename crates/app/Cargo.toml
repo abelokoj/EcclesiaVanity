@@ -20,6 +20,7 @@ ecclesia-vanity-core.workspace = true
 ecclesia-vanity-gpu.workspace = true
 ecclesia-vanity-store.workspace = true
 env_logger.workspace = true
+fontdb.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine.workspace = true

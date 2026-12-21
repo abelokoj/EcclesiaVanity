@@ -200,7 +200,7 @@ impl IntoElement for Card {
                                 .text_color(colors::muted())
                         })),
                 )
-                .children(self.right)
+                .children(self.right.map(|el| view().flex_shrink_0().child(el)))
         });
 
         let surface = self
@@ -401,7 +401,7 @@ impl IntoElement for Stat {
     fn into_element(self) -> AnyElement {
         view()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(px(s(92.0)))
             .flex_col()
             .gap(px(s(2.0)))
             .px(px(s(10.0)))
@@ -412,12 +412,14 @@ impl IntoElement for Stat {
             .border_color(colors::line())
             .child(
                 text(self.label)
+                    .number_of_lines(1)
                     .text_size(px(fs(10.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors::faint()),
             )
             .child(
                 text(self.value)
+                    .number_of_lines(1)
                     .text_size(px(fs(14.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(self.tone.map(|t| t.map_or(colors::text(), Tone::color)))

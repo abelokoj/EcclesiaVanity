@@ -8,6 +8,7 @@ pub mod privacy_shield;
 pub mod secret_split;
 pub mod settings;
 pub mod state;
+pub mod system_fonts;
 pub mod ui;
 
 use nsh_core::{
@@ -48,14 +49,68 @@ fn hidden_titlebar_attrs(
     tb.height = Some(px(style.scaled_caption_height()));
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(tb);
+    attrs.min_size = Some(Some(size(px(740.0), px(520.0))));
     attrs
+}
+
+fn settings_window_attrs() -> WindowAttributes {
+    let mut tb = TitleBarOptions::default();
+    tb.style = TitleBarStyle::Hidden;
+    tb.height = Some(px(36.0));
+    let mut attrs = WindowAttributes::default();
+    attrs.title_bar = Some(tb);
+    attrs.min_size = Some(Some(size(px(620.0), px(460.0))));
+    attrs.resizable = Some(true);
+    attrs.closable = Some(true);
+    attrs.close_on_press = Some(true);
+    attrs
+}
+
+/// Builds the standalone popped-out Settings window paired with the primary workbench window.
+///
+/// Opens automatically whenever `ctrl.settings_open && ctrl.settings_undocked` holds on desktop
+/// platforms, applies OS Privacy Shield + active App Icon on mount and frame 1, installs
+/// window-scoped keyboard shortcuts (`Esc`, `Ctrl/Cmd+,`, `Ctrl/Cmd+L`, zoom), and syncs close
+/// events cleanly back to `ctrl.close_settings()`.
+fn settings_popup_window(ctrl: AppController, sync_os_chrome: bool) -> impl IntoElement {
+    let open_sig = ctrl.settings_open;
+    let undocked_sig = ctrl.settings_undocked;
+    let c_close = ctrl.clone();
+    let c_content = ctrl;
+
+    app_window()
+        .id("settings")
+        .title("Ecclesia Vanity - Settings")
+        .default_size(size(px(880.0), px(680.0)))
+        .restore_bounds(true)
+        .open(move || open_sig.get() && undocked_sig.get() && os().is_desktop())
+        .on_open_change(move |ev| {
+            if !ev.open {
+                c_close.close_settings();
+            }
+        })
+        .attributes(settings_window_attrs())
+        .content(move || {
+            c_content.install_settings_window_shortcuts();
+            if sync_os_chrome {
+                let _ = privacy_shield::refresh_process_windows();
+                app_icon::apply_process_window_icons();
+                spawn(async {
+                    next_frame().await;
+                    let _ = privacy_shield::refresh_process_windows();
+                    app_icon::apply_process_window_icons();
+                });
+            }
+            ui::settings_window_view(c_content.clone())
+        })
 }
 
 /// Root NSH desktop component for Ecclesia Vanity.
 ///
 /// Activates OS screen-capture protection ("Privacy Shield") on mount and on the first painted
 /// frame, installs the window-unfocus secret auto-mask guard, wires live hidden titlebar caption
-/// height switching (Designs A, B, C, and Slim-Caption D), and renders the tactile workbench.
+/// height switching (Designs A, B, C, and Slim-Caption D), mounts the dockable/undockable
+/// Quiet-patterned Settings window, and renders the tactile workbench.
 #[component]
 pub fn App() -> impl IntoElement {
     let _ = os_hardening::harden_process_memory();
@@ -65,6 +120,8 @@ pub fn App() -> impl IntoElement {
     let header_sig = ctrl.header_style;
     let ui_scale_sig = ctrl.ui_scale_percent;
     let font_scale_sig = ctrl.font_scale_percent;
+    let c_main_close = ctrl.clone();
+    let c_settings_win = ctrl.clone();
 
     let content = move || {
         // Apply OS window display affinity and active Day/Night app icon immediately and again on
@@ -79,14 +136,27 @@ pub fn App() -> impl IntoElement {
         ui::workbench(ctrl.clone())
     };
 
-    app_window()
-        .id("main")
-        .title("Ecclesia Vanity")
-        .default_size(size(px(1280.0), px(820.0)))
-        .attributes(move || {
-            hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
-        })
-        .content(content)
+    view()
+        .child(
+            app_window()
+                .id("main")
+                .title("Ecclesia Vanity")
+                .default_size(size(px(1280.0), px(820.0)))
+                .on_open_change(move |ev| {
+                    if !ev.open {
+                        c_main_close.close_settings();
+                    }
+                })
+                .attributes(move || {
+                    hidden_titlebar_attrs(
+                        header_sig.get(),
+                        ui_scale_sig.get(),
+                        font_scale_sig.get(),
+                    )
+                })
+                .content(content),
+        )
+        .child(settings_popup_window(c_settings_win, true))
 }
 
 /// Constructs the configured NSH [`Root`] with Ecclesia Vanity's design tokens and saved appearance.
@@ -126,14 +196,23 @@ mod tests {
         let header_sig = ctrl.header_style;
         let ui_scale_sig = ctrl.ui_scale_percent;
         let font_scale_sig = ctrl.font_scale_percent;
-        app_window()
-            .id("isolated-gallery")
-            .title("Ecclesia Vanity")
-            .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || {
-                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
-            })
-            .content(move || ui::workbench(ctrl.clone()))
+        let c_settings_win = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("isolated-gallery")
+                    .title("Ecclesia Vanity")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || ui::workbench(ctrl.clone())),
+            )
+            .child(settings_popup_window(c_settings_win, false))
     }
 
     #[test]
@@ -154,6 +233,8 @@ mod tests {
                 .tokens(tokens)
                 .appearance(Appearance::Dark),
         );
+        cfg.environment.os = nsh_core::platform::Os::Windows;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
         cfg.viewport = Size::new(px(1280.0), px(820.0));
         let mut app = Headless::start(cfg).expect("start headless NSH engine");
 
@@ -189,13 +270,55 @@ mod tests {
             .expect("expands left sidebar back from slim rail");
         app.wait_for("Configuration")
             .expect("restores full sidebar header after expand");
+        assert!(
+            !app.screen().matches("384px").unwrap_or(false),
+            "sidebar header should not display pixel width next to Configuration"
+        );
 
-        // Open dedicated Settings drawer and verify all 4 Header Styles, 6 Themes, App Icons,
-        // Search Animations, Privacy, and Compute Hardware tabs.
+        // Open Quiet-patterned Settings in its own standalone OS window by default, verify
+        // Dock <-> Undock switching, all 4 Header Styles, all 8 Themes (including Quiet Dark &
+        // Quiet Light), App Icons, Display Scale, Address Font, Animations, Privacy, Hardware,
+        // and About pages.
+        assert_eq!(
+            app.window_ids().expect("lists open windows"),
+            vec!["isolated-gallery".to_owned()],
+            "only main window is open before clicking Settings"
+        );
         app.press("Settings")
-            .expect("opens dedicated Settings drawer");
+            .expect("opens standalone Settings window");
         app.wait_for("Header & Titlebar Style")
-            .expect("renders Header & Titlebar Style section on Layout & Theme tab");
+            .expect("renders Header & Titlebar Style section in standalone Settings window");
+        assert!(
+            app.window_ids()
+                .expect("lists open windows after opening Settings")
+                .iter()
+                .any(|id| id == "settings"),
+            "undocked Settings must pop open in its own native window"
+        );
+
+        // Verify seamless Dock <-> Undock toggle preserves open Settings state & active page.
+        app.press("Dock")
+            .expect("docks Settings panel inside the main window");
+        app.wait_for("Undock")
+            .expect("docked Settings panel shows Undock action");
+        assert!(
+            !app.window_ids()
+                .expect("lists open windows while docked")
+                .iter()
+                .any(|id| id == "settings"),
+            "docking Settings closes the standalone popup window"
+        );
+        app.press("Undock")
+            .expect("undocks Settings back out into its own standalone window");
+        app.wait_for("Dock")
+            .expect("undocked Settings window shows Dock action");
+        assert!(
+            app.window_ids()
+                .expect("lists open windows after undocking")
+                .iter()
+                .any(|id| id == "settings"),
+            "undocking Settings re-opens the standalone Settings window"
+        );
 
         for style in theme::HeaderStyle::ALL {
             app.press(style.label())
@@ -205,8 +328,8 @@ mod tests {
         app.press(theme::HeaderStyle::SlimCaptionBrand.label())
             .expect("selects Design D Slim-Caption C");
 
-        // Switch app icon to Ruby Shield and verify all 6 Dark/Light themes update live while
-        // the Settings drawer stays open AND preserves its scroll position (never jumps to top!).
+        // Switch app icon to Ruby Shield and verify all 8 Dark/Light themes (including Quiet Light
+        // and Quiet Dark) update live while Settings stays open AND preserves its scroll position!
         let before_scroll_y = app
             .screen()
             .layout("Glacier")
@@ -311,6 +434,22 @@ mod tests {
             app_icon::active_icon_variant(),
             (app_icon::AppIconStyle::RubyShield, true)
         );
+        app.press("Quiet Light")
+            .expect("switches to Quiet Light theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::QuietLight);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, false),
+            "auto-switch ON updates icon to Light when switching to Quiet Light"
+        );
+        app.press("Quiet Dark")
+            .expect("switches to Quiet Dark theme");
+        assert_eq!(theme::active_theme(), theme::AppTheme::QuietDark);
+        assert_eq!(
+            app_icon::active_icon_variant(),
+            (app_icon::AppIconStyle::RubyShield, true),
+            "auto-switch ON updates icon to Dark when switching to Quiet Dark"
+        );
         app.press("Paper").expect("switches to Paper light theme");
         assert_eq!(theme::active_theme(), theme::AppTheme::Paper);
         assert_eq!(
@@ -367,6 +506,14 @@ mod tests {
         assert_eq!(theme::active_ui_scale_percent(), 100);
         assert_eq!(theme::active_font_scale_percent(), 100);
 
+        // Verify Address Display Font picker and live EIP-55 legibility preview render cleanly.
+        app.scroll("Display & Font Scale", px(260.0))
+            .expect("scrolls to Address Display Font section");
+        app.wait_for("Address Display Font")
+            .expect("renders Address Display Font selector");
+        app.wait_for("0x0000C0DE9858EfFD232B4033E47d90003D41EC34")
+            .expect("renders live EIP-55 address font preview");
+
         // Animations tab inside dedicated Settings drawer.
         app.press("Animations")
             .expect("switches Settings drawer to Animations tab");
@@ -395,15 +542,32 @@ mod tests {
         app.press("Set clipboard timer 30s")
             .expect("restores default 30s clipboard clear delay");
 
-        // Hardware tab inside dedicated Settings drawer.
+        // Hardware page inside Quiet-patterned Settings.
         app.press("Hardware")
-            .expect("switches Settings drawer to Hardware tab");
+            .expect("switches Settings to Hardware page");
         app.wait_for("Compute Hardware")
-            .expect("renders compute hardware card inside Settings");
+            .expect("renders compute hardware group inside Settings");
 
-        // Close Settings drawer and continue working in the clean main workspace.
+        // About page inside Quiet-patterned Settings.
+        app.press("About").expect("switches Settings to About page");
+        app.wait_for("Project Page")
+            .expect("renders Quiet-style About page with project metadata");
+
+        // Closing the standalone Settings window via OS window close button syncs settings_open!
+        app.press_window_close("settings")
+            .expect("closes standalone Settings window via OS close button");
+        assert!(
+            !app.window_ids()
+                .expect("lists open windows after OS close")
+                .iter()
+                .any(|id| id == "settings"),
+            "OS close button closes the standalone Settings window cleanly"
+        );
+        // Re-open and close via Back / Close arrow button as well.
+        app.press("Settings")
+            .expect("re-opens standalone Settings window");
         app.press("Close settings")
-            .expect("closes dedicated Settings drawer");
+            .expect("closes Settings via Quiet Back/Close arrow");
 
         // Toggle secrets visibility and verify Privacy Lock re-masks them cleanly.
         app.press("Reveal Secrets").expect("reveals secrets");
@@ -507,12 +671,20 @@ mod tests {
         assert!(ctrl.is_item_revealed("live:1:1"));
         assert!(!ctrl.is_item_revealed("live:1:2"));
 
-        // Verify HD preset selection updates path and custom selection keeps manual editing open.
+        // Verify HD preset selection updates path and custom selection keeps manual editing open
+        // for both wallet generation and Offline Wallet Inspector.
         ctrl.select_hd_preset("m/44'/60'/0'/0");
         assert_eq!(ctrl.hd_path.get_untracked(), "m/44'/60'/0'/0");
         ctrl.select_hd_preset(hd_presets::CUSTOM_HD_PRESET_ID);
         ctrl.set_custom_hd_path("m/44'/60'/7'/0/9".to_owned());
         assert_eq!(ctrl.hd_path.get_untracked(), "m/44'/60'/7'/0/9");
+        ctrl.select_inspector_hd_preset("m/44'/60'/0'/0");
+        assert_eq!(ctrl.inspector_hd_path.get_untracked(), "m/44'/60'/0'/0");
+        ctrl.select_inspector_hd_preset(hd_presets::CUSTOM_HD_PRESET_ID);
+        assert_eq!(
+            ctrl.inspector_hd_preset.get_untracked(),
+            hd_presets::CUSTOM_HD_PRESET_ID
+        );
 
         // Verify multi-pair disjoint filter compilation via controller signals.
         let p0_id = ctrl.pair_rows.get_untracked()[0].id;
@@ -556,10 +728,16 @@ mod tests {
         );
         ctrl.open_settings(state::SettingsTab::Privacy);
         assert!(ctrl.settings_open.get_untracked());
+        assert!(ctrl.settings_undocked.get_untracked());
         assert_eq!(
             ctrl.settings_tab.get_untracked(),
             state::SettingsTab::Privacy
         );
+        ctrl.set_settings_undocked(false);
+        assert!(!ctrl.settings_undocked.get_untracked());
+        ctrl.toggle_settings_docked();
+        assert!(ctrl.settings_undocked.get_untracked());
+        ctrl.set_settings_undocked(false);
         ctrl.close_settings();
         assert!(!ctrl.settings_open.get_untracked());
 
@@ -613,16 +791,39 @@ mod tests {
         ctrl.set_app_icon_follow_theme(true);
         assert!(ctrl.app_icon_follow_theme.get_untracked());
 
-        // Verify persisted settings capture split_copy_parts, theme, scales, icon toggle, animation colors, clipboard delay, and sidebar state.
+        // Verify system font discovery, selection, CSS stack formatting, persistence, and reset.
+        let discovered = ctrl.system_fonts.get_untracked();
+        assert!(
+            !discovered.is_empty(),
+            "controller discovers installed OS system fonts"
+        );
+        assert_eq!(
+            ctrl.address_font_css().as_ref(),
+            system_fonts::DEFAULT_MONO_STACK
+        );
+        let picked_font = discovered[0].family.clone();
+        ctrl.set_address_font(picked_font.clone());
+        assert_eq!(ctrl.address_font.get_untracked(), picked_font);
+        assert!(ctrl.address_font_css().as_ref().contains(&picked_font));
+
+        // Verify persisted settings capture split_copy_parts, theme, scales, address_font, icon toggle, animation colors, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
         assert_eq!(reloaded.split_copy_parts, 5);
         assert_eq!(reloaded.theme, theme::AppTheme::Parchment);
         assert_eq!(reloaded.header_style, theme::HeaderStyle::FullHeightSplit);
+        assert!(!reloaded.settings_undocked);
         assert!(!reloaded.dark_mode);
         assert_eq!(reloaded.ui_scale_percent, 115);
         assert_eq!(reloaded.font_scale_percent, 90);
+        assert_eq!(reloaded.address_font, picked_font);
+        ctrl.reset_address_font();
+        assert!(ctrl.address_font.get_untracked().is_empty());
+        assert_eq!(
+            ctrl.address_font_css().as_ref(),
+            system_fonts::DEFAULT_MONO_STACK
+        );
         assert!(reloaded.app_icon_follow_theme);
         assert!(!reloaded.app_icon_dark_variant);
         assert_eq!(
@@ -714,7 +915,7 @@ mod tests {
             ControllerVerificationProbe,
         >()))
         .expect("start controller verification probe");
-        app.wait_for("CONTROLLER_OK")
+        app.wait_for_within("CONTROLLER_OK", std::time::Duration::from_secs(20))
             .expect("controller assertions succeed inside reactive runtime");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
@@ -754,14 +955,23 @@ mod tests {
         let header_sig = ctrl.header_style;
         let ui_scale_sig = ctrl.ui_scale_percent;
         let font_scale_sig = ctrl.font_scale_percent;
-        app_window()
-            .id("isolated-e2e")
-            .title("Ecclesia Vanity Test")
-            .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || {
-                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
-            })
-            .content(move || ui::workbench(ctrl.clone()))
+        let c_settings_win = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("isolated-e2e")
+                    .title("Ecclesia Vanity Test")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || ui::workbench(ctrl.clone())),
+            )
+            .child(settings_popup_window(c_settings_win, false))
     }
 
     #[test]
@@ -881,24 +1091,35 @@ mod tests {
         let ui_scale_sig = ctrl.ui_scale_percent;
         let font_scale_sig = ctrl.font_scale_percent;
         let phase_sig = ctrl.anim_phase;
-        app_window()
-            .id("midsearch-harness")
-            .title("Ecclesia Vanity Mid-Search Test")
-            .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || {
-                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
-            })
-            .content(move || {
-                view()
-                    .flex_1()
-                    .flex_col()
-                    .child(ui::workbench(ctrl.clone()))
-                    .child(
-                        // Expose quantized animation tick counter for deterministic headless verification.
-                        text(move || format!("ANIM_TICK_{}", (phase_sig.get() * 100.0) as u64))
-                            .h(px(1.0)),
-                    )
-            })
+        let c_settings_win = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("midsearch-harness")
+                    .title("Ecclesia Vanity Mid-Search Test")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || {
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .child(ui::workbench(ctrl.clone()))
+                            .child(
+                                // Expose quantized animation tick counter for deterministic headless verification.
+                                text(move || {
+                                    format!("ANIM_TICK_{}", (phase_sig.get() * 100.0) as u64)
+                                })
+                                .h(px(1.0)),
+                            )
+                    }),
+            )
+            .child(settings_popup_window(c_settings_win, false))
     }
 
     #[test]
@@ -1060,14 +1281,23 @@ mod tests {
         let header_sig = ctrl.header_style;
         let ui_scale_sig = ctrl.ui_scale_percent;
         let font_scale_sig = ctrl.font_scale_percent;
-        app_window()
-            .id("security-inspector-harness")
-            .title("Ecclesia Vanity Security Test")
-            .default_size(size(px(1280.0), px(820.0)))
-            .attributes(move || {
-                hidden_titlebar_attrs(header_sig.get(), ui_scale_sig.get(), font_scale_sig.get())
-            })
-            .content(move || ui::workbench(ctrl.clone()))
+        let c_settings_win = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("security-inspector-harness")
+                    .title("Ecclesia Vanity Security Test")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || ui::workbench(ctrl.clone())),
+            )
+            .child(settings_popup_window(c_settings_win, false))
     }
 
     #[test]
@@ -1179,6 +1409,8 @@ mod tests {
         app.press("Inspector").expect("opens Offline Inspector tab");
         app.wait_for("Offline Wallet Inspector & Verifier")
             .expect("renders Offline Inspector card");
+        app.wait_for("Inspector HD Derivation Path")
+            .expect("renders HD derivation path preset dropdown in Offline Inspector");
         app.wait_for("Show inspector input")
             .expect("inspector mnemonic input is masked by default");
         app.press("Show inspector input")
@@ -1197,8 +1429,165 @@ mod tests {
         app.wait_for("m/44'/60'/0'/0/4")
             .expect("derives 5 sequential accounts");
 
+        // 6. Lock the encrypted vault and test two-step Reset Encrypted Vault directly from the
+        //    Locked Vault screen (Cancel keeps it locked; Confirm deletes old items & resets).
+        app.press("Lock")
+            .expect("locks encrypted vault via header Lock");
+        app.press("SQLite Vault")
+            .expect("switches back to SQLite Vault");
+        app.wait_for("Encrypted SQLite Vault Locked")
+            .expect("vault is locked again");
+        app.press("Reset Encrypted Vault")
+            .expect("arms two-step Reset Encrypted Vault");
+        app.wait_for("Confirm Reset Vault")
+            .expect("shows destructive Confirm Reset Vault button");
+        app.press("Cancel")
+            .expect("cancels armed Reset Encrypted Vault safely");
+        app.wait_for("Encrypted SQLite Vault Locked")
+            .expect("canceling reset keeps encrypted vault locked");
+        app.press("Reset Encrypted Vault")
+            .expect("re-arms Reset Encrypted Vault");
+        app.press("Confirm Reset Vault")
+            .expect("confirms encrypted vault reset");
+        app.wait_for("SQLite vault is empty")
+            .expect("reset deletes old saved wallets and clears encryption");
+
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[test]
+    fn headless_narrow_viewport_has_zero_overlap_or_clipping_across_all_headers_and_settings() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
+        let prev_ui_scale = theme::active_ui_scale_percent();
+        let prev_font_scale = theme::active_font_scale_percent();
+        theme::set_active_theme(theme::AppTheme::Graphite);
+        theme::set_active_scales(100, 100);
+
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<IsolatedGalleryHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
+        cfg.environment.os = nsh_core::platform::Os::Windows;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start headless NSH engine");
+        app.wait_for("Start Search").expect("initial render ready");
+        assert!(
+            app.screen().matches("OpenCL Ready").unwrap_or(false)
+                || app.screen().matches("No OpenCL GPU").unwrap_or(false)
+                || app.screen().matches("CPU Ready").unwrap_or(false),
+            "wide 1280px Design D titlebar must display the centered status pill instead of prematurely compacting"
+        );
+
+        let assert_in_bounds = |app: &Headless, query: &str, max_right: f32, ctx: &str| {
+            let layout = app
+                .screen()
+                .layout(query)
+                .unwrap_or_else(|e| panic!("[{ctx}] layout query failed for {query:?}: {e}"))
+                .unwrap_or_else(|| panic!("[{ctx}] element {query:?} not found on screen"));
+            let left = layout.bounds.origin.x.0;
+            let right = left + layout.bounds.size.width.0;
+            assert!(
+                left >= -0.5 && right <= max_right + 1.0,
+                "[{ctx}] element {query:?} overflowed bounds: left={left:.1}, right={right:.1}, max_right={max_right:.1}"
+            );
+            (left, right)
+        };
+
+        for style in theme::HeaderStyle::ALL {
+            // Switch style via standalone Settings at wide width first.
+            app.set_viewport(Size::new(px(1280.0), px(820.0)))
+                .expect("restores wide viewport");
+            app.press("Settings").expect("opens Settings");
+            app.wait_for(style.label()).expect("renders style tile");
+            app.press(style.label())
+                .unwrap_or_else(|e| panic!("selects {}: {e}", style.label()));
+            app.press("Close settings").expect("closes Settings");
+
+            for (vw, vh) in [(950.0_f32, 700.0_f32), (740.0_f32, 560.0_f32)] {
+                let ctx = format!("{} @ {}x{}", style.badge(), vw as u32, vh as u32);
+                app.set_viewport(Size::new(px(vw), px(vh)))
+                    .unwrap_or_else(|e| panic!("[{ctx}] set_viewport failed: {e}"));
+                app.wait_for("Start Search")
+                    .unwrap_or_else(|e| panic!("[{ctx}] Start Search missing: {e}"));
+
+                // Every header action must stay clear of the 76pt 2cm drag buffer + right window edge.
+                let header_limit = vw - 74.0;
+                let (_, lock_r) = assert_in_bounds(&app, "Lock", header_limit, &ctx);
+                let (theme_l, theme_r) = assert_in_bounds(&app, "Light", header_limit, &ctx);
+                let (set_l, set_r) = assert_in_bounds(&app, "Settings", header_limit, &ctx);
+                let (start_l, _) = assert_in_bounds(&app, "Start Search", header_limit, &ctx);
+                assert!(
+                    lock_r <= theme_l + 0.5 && theme_r <= set_l + 0.5 && set_r <= start_l + 0.5,
+                    "[{ctx}] header buttons overlapped: lock_r={lock_r:.1}, theme=({theme_l:.1}..{theme_r:.1}), set=({set_l:.1}..{set_r:.1}), start_l={start_l:.1}"
+                );
+
+                // Every results toolbar button (including Clear Live!) must wrap cleanly inside viewport.
+                for btn in [
+                    "Reveal Secrets",
+                    "Encrypted Backup",
+                    "Restore Backup",
+                    "Export CSV",
+                    "Export JSON",
+                    "Clear Live",
+                ] {
+                    assert_in_bounds(&app, btn, vw, &ctx);
+                }
+
+                // Telemetry labels stay inside viewport.
+                for stat in ["RATE", "CHECKED", "MATCHED", "ELAPSED", "EST. ETA"] {
+                    assert_in_bounds(&app, stat, vw, &ctx);
+                }
+
+                // Tab switching remains reachable even when Design B relocates tabs below.
+                app.press("Inspector")
+                    .unwrap_or_else(|e| panic!("[{ctx}] Inspector tab press failed: {e}"));
+                app.wait_for("Offline Wallet Inspector & Verifier")
+                    .unwrap_or_else(|e| panic!("[{ctx}] Inspector view missing: {e}"));
+                app.press("Live Matches")
+                    .unwrap_or_else(|e| panic!("[{ctx}] Live Matches tab press failed: {e}"));
+            }
+        }
+
+        // Verify narrow docked Settings (740x560) and narrow standalone Settings (620x460).
+        app.set_viewport(Size::new(px(740.0), px(560.0)))
+            .expect("sets narrow viewport for Settings");
+        app.press("Settings").expect("opens standalone Settings");
+        app.wait_for("Header & Titlebar Style")
+            .expect("Settings renders");
+        app.press("Dock")
+            .expect("docks Settings inside narrow main window");
+        app.wait_for("Undock")
+            .expect("docked Settings renders Undock");
+        assert_in_bounds(&app, "Undock", 740.0, "Docked Settings @ 740x560");
+        assert_in_bounds(&app, "Close settings", 740.0, "Docked Settings @ 740x560");
+        app.press("Undock").expect("undocks Settings back out");
+        app.wait_for("Dock")
+            .expect("standalone Settings renders Dock");
+        app.set_viewport(Size::new(px(620.0), px(460.0)))
+            .expect("shrinks standalone Settings to 620x460 min size");
+        app.wait_for("Header & Titlebar Style")
+            .expect("narrow standalone Settings still renders cleanly");
+        assert_in_bounds(&app, "Dock", 620.0, "Standalone Settings @ 620x460");
+        assert_in_bounds(
+            &app,
+            "Close settings",
+            620.0,
+            "Standalone Settings @ 620x460",
+        );
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
+        theme::set_active_scales(prev_ui_scale, prev_font_scale);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 }

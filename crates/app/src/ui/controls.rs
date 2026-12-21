@@ -1,7 +1,7 @@
 //! Spring-animated tactile controls inspired by Native Shell's gallery (`Press`, `Toggle`, `Segmented`).
 
 use nsh_core::{
-    Bounds, Points,
+    Bounds, Cursor, Points,
     element::{JsObject, PropEnum},
     prelude::*,
 };
@@ -61,9 +61,21 @@ pub fn Press(props: PressProps, cx: Scope<PressEvent>) -> impl IntoElement {
     let scale = animated_value(1.0);
     view()
         .bind_scale(&scale)
+        .cursor(move || {
+            if props.disabled.get() {
+                Cursor::Default
+            } else {
+                Cursor::Pointer
+            }
+        })
         .opacity(move || if props.disabled.get() { 0.45_f32 } else { 1.0 })
         .disabled(props.disabled)
         .role(props.role.get_untracked().into_a11y())
+        .focus_visible(|st| {
+            st.outline(px(2.0))
+                .outline_color(colors::accent())
+                .outline_offset(px(2.0))
+        })
         .when(props.label.with_untracked(Option::is_some), |v| {
             v.label(move || props.label.get().unwrap_or_default())
         })
@@ -126,6 +138,18 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
         .border_1()
         .border_color(colors::border())
         .finish_shadow(Finish::Track)
+        .cursor(move || {
+            if props.disabled.get() {
+                Cursor::Default
+            } else {
+                Cursor::Pointer
+            }
+        })
+        .focus_visible(|st| {
+            st.outline(px(2.0))
+                .outline_color(colors::accent())
+                .outline_offset(px(2.0))
+        })
         .opacity(move || if props.disabled.get() { 0.45_f32 } else { 1.0 })
         .disabled(props.disabled)
         .role(AccessibilityRole::Switch)
@@ -260,9 +284,10 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
         }
     });
     let height = cs(34.0);
-    let label_fs = fs(12.5);
-    let count_fs = fs(11.5);
-    let seg_gap = s(5.0);
+    let label_fs = fs(11.5);
+    let count_fs = fs(10.8);
+    let seg_gap = s(4.0);
+    let seg_px = s(10.0);
     let (track_light, track_dark) = Finish::Track.shadows();
     let segments = dynamic(move || {
         props
@@ -275,10 +300,25 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                 let selected = computed(move || props.selected.get() == i);
                 view()
                     .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .px(px(seg_px))
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .gap(px(seg_gap))
+                    .cursor(move || {
+                        if props.disabled.get() {
+                            Cursor::Default
+                        } else {
+                            Cursor::Pointer
+                        }
+                    })
+                    .focus_visible(|st| {
+                        st.outline(px(2.0))
+                            .outline_color(colors::accent())
+                            .outline_offset(px(1.0))
+                    })
                     .role(AccessibilityRole::Tab)
                     .disabled(props.disabled)
                     .accessibility_state(move || AccessibilityState {
@@ -293,6 +333,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                     })
                     .child(
                         text(option.label)
+                            .min_w(px(0.0))
                             .number_of_lines(1)
                             .text_size(px(label_fs))
                             .font_weight(FontWeight::MEDIUM)
@@ -306,6 +347,7 @@ pub fn Segmented(props: SegmentedProps, cx: Scope<SegmentedEvent>) -> impl IntoE
                     )
                     .children(option.count.map(|c| {
                         text(c.to_string())
+                            .flex_shrink_0()
                             .text_size(px(count_fs))
                             .text_color(colors::faint())
                             .tabular_nums()

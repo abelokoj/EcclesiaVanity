@@ -5,9 +5,12 @@
 use std::time::Duration;
 
 use ecclesia_vanity_core::RegexEngine;
-use nsh_base::{ResizeHandleState, SelectEntry, SelectItem, input, resize_handle, select, tooltip};
+use nsh_base::{
+    ResizeHandleState, SelectEntry, SelectGroup, SelectItem, input, resize_handle, select, tooltip,
+};
 use nsh_core::{
-    element::{Scroll, ScrollEvent, desktop, percentage, rgb},
+    Bounds, Cursor,
+    element::{BoxShadow, Scroll, ScrollEvent, desktop, percentage, rgb},
     geometry::{Axis, Point, Points, point},
     prelude::*,
 };
@@ -31,6 +34,7 @@ use crate::{
         AppController, GpuTargetChoice, ResultsTab, RunStorageMode, ScrollSlot, SettingsTab,
         WalletModeKind, parse_scale_percent_input,
     },
+    system_fonts::{SYSTEM_DEFAULT_FONT_ID, address_font_css_stack, display_font_label},
 };
 
 use super::{
@@ -45,14 +49,57 @@ use super::{
         search_animation_preview,
     },
     theme::{
-        AppTheme, Finish, Finished, HeaderStyle, Tone, colors, cs, effective_text_percent, fs,
-        radius, rgb_a, s, ui_scale,
+        AppTheme, Finish, Finished, HeaderStyle, Tone, colors, cs, effective_text_percent,
+        font_scale, fs, radius, rgb_a, s, ui_scale,
     },
 };
 
 /// Fixed 2.0 cm (76pt at 96 DPI) dedicated empty window-drag buffer placed immediately to the
 /// left of the native OS window controls (`-`, `[]`, `x`) across all four header designs.
 const FIXED_DRAG_BUFFER_PT: f32 = 76.0;
+
+/// Returns the live measured width of the enclosing window or pane, falling back cleanly to the
+/// desktop window state or environment viewport before the first layout pass completes.
+fn effective_viewport_w(measured_w: Signal<f32>) -> f32 {
+    let m = measured_w.get();
+    if m > 0.0 {
+        m
+    } else {
+        let st_w = desktop::window_state()
+            .map(|st| st.bounds.size.width.0)
+            .unwrap_or(0.0);
+        if st_w > 0.0 {
+            st_w
+        } else {
+            let env_w = window().width.0;
+            if env_w > 0.0 { env_w } else { 1280.0 }
+        }
+    }
+}
+
+/// Combined horizontal scale multiplier reflecting both overall UI scale and font scale.
+fn effective_layout_scale() -> f32 {
+    let ui = ui_scale();
+    ui.max(ui * font_scale())
+}
+
+/// Computes the rendered configuration sidebar width for the current window width without
+/// overwriting the user's persisted `sidebar_width` preference when temporarily shrunk.
+fn clamped_sidebar_w(win_w: f32, collapsed: bool, saved_w: u16, is_split_header: bool) -> f32 {
+    if collapsed {
+        return s(52.0);
+    }
+    let raw = s(f32::from(saved_w));
+    let max_frac = if is_split_header && win_w <= 800.0 {
+        0.34
+    } else if is_split_header && win_w <= 920.0 {
+        0.38
+    } else {
+        0.42
+    };
+    let cap = (win_w * max_frac).max(s(240.0));
+    raw.min(cap)
+}
 
 /// Renders the complete desktop workbench: native merged titlebar (Design A, B, C, or D),
 /// resizable configuration sidebar, results workspace, and dedicated Settings drawer.
@@ -82,24 +129,69 @@ pub(crate) fn workbench(ctrl: AppController) -> impl IntoElement {
 
 fn workbench_body(ctrl: AppController) -> impl IntoElement {
     let style = ctrl.header_style.get_untracked();
+    let win_w_sig = signal(0.0_f32);
+    let track_win_w = move |b: &Bounds<Points>| {
+        let w = b.size.width.0;
+        if w > 0.0 && (w - win_w_sig.get_untracked()).abs() >= 1.0 {
+            win_w_sig.set(w);
+        }
+    };
+
     match style {
         HeaderStyle::FullHeightSplit => {
             // Design B: sidebar reaches window top edge; workspace owns the top-right merged bar
-            // (with tabs + actions + 2cm drag buffer + native window controls).
+            // (with tabs + actions + 2cm drag buffer + native window controls). When the right
+            // pane narrows, tabs smoothly dock into the results toolbar and secondary utilities
+            // compact to crisp icon buttons so nothing ever collides with `-`, `[]`, `x`.
+            let collapsed_sig = ctrl.sidebar_collapsed;
+            let saved_w_sig = ctrl.sidebar_width;
+            let tabs_in_split_bar = computed(move || {
+                let win_w = effective_viewport_w(win_w_sig);
+                let collapsed = collapsed_sig.get();
+                let sb_w = clamped_sidebar_w(win_w, collapsed, saved_w_sig.get(), true);
+                let tb_right = desktop::title_bar().right.0;
+                let right_avail =
+                    (win_w - sb_w - 1.0 - s(14.0) - tb_right - FIXED_DRAG_BUFFER_PT).max(0.0);
+                let k = effective_layout_scale();
+                let extra_left = if collapsed { 156.0 * k } else { 0.0 };
+                right_avail >= extra_left + 625.0 * k
+            });
+            let compact_split_actions = computed(move || {
+                let win_w = effective_viewport_w(win_w_sig);
+                let collapsed = collapsed_sig.get();
+                let sb_w = clamped_sidebar_w(win_w, collapsed, saved_w_sig.get(), true);
+                let tb_right = desktop::title_bar().right.0;
+                let right_avail =
+                    (win_w - sb_w - 1.0 - s(14.0) - tb_right - FIXED_DRAG_BUFFER_PT).max(0.0);
+                let k = effective_layout_scale();
+                let extra_left = if collapsed { 156.0 * k } else { 0.0 };
+                if tabs_in_split_bar.get() {
+                    right_avail < extra_left + 865.0 * k
+                } else {
+                    right_avail < extra_left + 515.0 * k
+                }
+            });
+            let show_tabs_in_workspace = computed(move || !tabs_in_split_bar.get());
+
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex_row()
                 .bg(colors::background())
-                .child(config_sidebar(ctrl.clone(), true))
-                .child(sidebar_resize_divider(ctrl.clone()))
+                .on_layout(track_win_w)
+                .child(config_sidebar(ctrl.clone(), true, win_w_sig))
+                .child(sidebar_resize_divider(ctrl.clone(), win_w_sig))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .flex_col()
-                        .child(split_workspace_titlebar(ctrl.clone()))
+                        .child(split_workspace_titlebar(
+                            ctrl.clone(),
+                            tabs_in_split_bar,
+                            compact_split_actions,
+                        ))
                         .child(body_with_settings_overlay(
                             ctrl.clone(),
                             view()
@@ -107,19 +199,21 @@ fn workbench_body(ctrl: AppController) -> impl IntoElement {
                                 .min_h(px(0.0))
                                 .flex_col()
                                 .child(telemetry_strip_band(ctrl.clone()))
-                                .child(results_workspace(ctrl, false)),
+                                .child(results_workspace(ctrl, show_tabs_in_workspace)),
                         )),
                 )
         }
         HeaderStyle::UnifiedStudio | HeaderStyle::TwoLineBrand | HeaderStyle::SlimCaptionBrand => {
             // Designs A, C, and Slim-Caption D: full-width merged titlebar on top, Settings drawer
             // mounted below it so switching A/B/C/D updates the live header right in view.
+            let show_tabs_always = computed(|| true);
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex_col()
                 .bg(colors::background())
-                .child(merged_titlebar(ctrl.clone(), style))
+                .on_layout(track_win_w)
+                .child(merged_titlebar(ctrl.clone(), style, win_w_sig))
                 .child(body_with_settings_overlay(
                     ctrl.clone(),
                     view()
@@ -132,19 +226,22 @@ fn workbench_body(ctrl: AppController) -> impl IntoElement {
                                 .flex_1()
                                 .min_h(px(0.0))
                                 .flex_row()
-                                .child(config_sidebar(ctrl.clone(), false))
-                                .child(sidebar_resize_divider(ctrl.clone()))
-                                .child(results_workspace(ctrl, true)),
+                                .child(config_sidebar(ctrl.clone(), false, win_w_sig))
+                                .child(sidebar_resize_divider(ctrl.clone(), win_w_sig))
+                                .child(results_workspace(ctrl, show_tabs_always)),
                         ),
                 ))
         }
     }
 }
 
-/// Wraps the workspace body below the merged titlebar so the dedicated Settings slide-over drawer
+/// Wraps the workspace body below the merged titlebar so the docked Settings slide-over panel
 /// never covers or dims the live titlebar while previewing Header Styles A, B, C, and D.
+/// When Settings is undocked on desktop, it renders in its own standalone OS window instead.
 fn body_with_settings_overlay(ctrl: AppController, body: impl IntoElement) -> impl IntoElement {
     let open = ctrl.settings_open;
+    let undocked = ctrl.settings_undocked;
+    let desktop_os = os().is_desktop();
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -152,8 +249,28 @@ fn body_with_settings_overlay(ctrl: AppController, body: impl IntoElement) -> im
         .flex_col()
         .child(body)
         .child(when(
-            move || open.get(),
+            move || open.get() && (!undocked.get() || !desktop_os),
             move || settings_drawer_overlay(ctrl.clone()),
+        ))
+}
+
+/// Root reactive view for the standalone popped-out Settings window (when undocked on desktop).
+///
+/// Keyed on `(theme, ui_scale_percent, font_scale_percent)` so switching themes or display scales
+/// repaints both the standalone Settings window and the main workbench simultaneously while
+/// keeping `header_style` switches flicker-free inside Settings and preserving every scroll offset.
+pub(crate) fn settings_window_view(ctrl: AppController) -> impl IntoElement {
+    let theme_sig = ctrl.theme;
+    let ui_scale_sig = ctrl.ui_scale_percent;
+    let font_scale_sig = ctrl.font_scale_percent;
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(colors::background())
+        .child(each(
+            move || vec![(theme_sig.get(), ui_scale_sig.get(), font_scale_sig.get())],
+            |key| *key,
+            move |_, _| settings_layout_shell(ctrl.clone(), true),
         ))
 }
 
@@ -288,132 +405,324 @@ where
 }
 
 /// Renders the shared right-side action cluster inside merged titlebars (`Lock`, `Light/Dark`,
-/// `Settings`, `Start/Stop Search`, and optionally `Shield ON/OFF` for Designs A and B).
-fn header_action_cluster(ctrl: AppController, include_shield_button: bool) -> impl IntoElement {
-    let c_shield_toggle = ctrl.clone();
-    let c_shield_lbl = ctrl.clone();
-    let c_shield_ic = ctrl.clone();
-    let c_shield_dis = ctrl.clone();
-    let c_lock = ctrl.clone();
-    let c_theme_btn = ctrl.clone();
-    let c_theme_lbl = ctrl.clone();
+/// `Settings`, `Start/Stop Search`, and optionally `Shield ON/OFF`).
+///
+/// When `compact_utils` is true (narrow viewports or high UI scale), secondary utility buttons
+/// collapse cleanly into 30x30px tactile icon buttons with full hover tooltips and identical
+/// accessibility labels while `Start Search` / `Stop Search` remains a prominent full CTA.
+fn header_action_cluster(
+    ctrl: AppController,
+    include_shield_button: impl IntoReactive<bool>,
+    compact_utils: impl IntoReactive<bool>,
+) -> impl IntoElement {
+    let include_shield = include_shield_button.into_reactive();
+    let compact = compact_utils.into_reactive();
+    let compact_gap = compact.clone();
+    let inc_shield_full = include_shield.clone();
+    let compact_shield_full = compact.clone();
+    let inc_shield_icon = include_shield;
+    let compact_shield_icon = compact.clone();
+    let compact_lock_full = compact.clone();
+    let compact_lock_icon = compact.clone();
+    let compact_theme_full = compact.clone();
+    let compact_theme_icon = compact.clone();
+    let compact_settings_full = compact.clone();
+    let compact_settings_icon = compact;
+
+    let c_shield_full = ctrl.clone();
+    let c_shield_icon = ctrl.clone();
+    let c_lock_full = ctrl.clone();
+    let c_lock_icon = ctrl.clone();
+    let c_theme_full = ctrl.clone();
     let c_theme_icon = ctrl.clone();
-    let c_settings_click = ctrl.clone();
-    let settings_open = ctrl.settings_open;
+    let c_settings_full = ctrl.clone();
+    let c_settings_icon = ctrl.clone();
     let c_action_variant = ctrl.clone();
     let c_action_icon = ctrl.clone();
     let c_action_lbl = ctrl.clone();
     let c_action_click = ctrl;
 
-    let mut row = view()
+    view()
+        .flex_shrink_0()
         .flex_row()
         .items_center()
-        .gap(px(s(6.0)))
-        .window_drag(false);
-
-    if include_shield_button {
-        row = row.child(
+        .gap(move || px(if compact_gap.get() { s(4.0) } else { s(6.0) }))
+        .window_drag(false)
+        .child(when(
+            move || inc_shield_full.get() && !compact_shield_full.get(),
+            move || {
+                let c_lbl = c_shield_full.clone();
+                let c_ic = c_shield_full.clone();
+                let c_dis = c_shield_full.clone();
+                let c_tog = c_shield_full.clone();
+                Button::new(
+                    move || {
+                        if !c_lbl.shield_supported.get() {
+                            "Shield N/A"
+                        } else if c_lbl.prevent_screen_capture.get() {
+                            if c_lbl.shield_best_effort.get() {
+                                "Shield Best-Effort"
+                            } else {
+                                "Shield ON"
+                            }
+                        } else {
+                            "Shield OFF"
+                        }
+                    },
+                    move || c_tog.toggle_privacy_shield(),
+                )
+                .compact()
+                .icon(move || {
+                    if c_ic.shield_supported.get() && c_ic.prevent_screen_capture.get() {
+                        IconName::Shield
+                    } else {
+                        IconName::ShieldOff
+                    }
+                })
+                .disabled(move || !c_dis.shield_supported.get())
+                .variant(ButtonVariant::Secondary)
+            },
+        ))
+        .child(when(
+            move || inc_shield_icon.get() && compact_shield_icon.get(),
+            move || {
+                let c_tt = c_shield_icon.clone();
+                let c_ic = c_shield_icon.clone();
+                let c_tint = c_shield_icon.clone();
+                let c_hl = c_shield_icon.clone();
+                let c_dis = c_shield_icon.clone();
+                let c_lbl = c_shield_icon.clone();
+                let c_tog = c_shield_icon.clone();
+                view()
+                    .tooltip(styled_tooltip(
+                        move || {
+                            if !c_tt.shield_supported.get() {
+                                "Privacy Shield N/A"
+                            } else if c_tt.prevent_screen_capture.get() {
+                                if c_tt.shield_best_effort.get() {
+                                    "Privacy Shield (Best-Effort)"
+                                } else {
+                                    "Privacy Shield ON"
+                                }
+                            } else {
+                                "Privacy Shield OFF"
+                            }
+                        },
+                        "Toggle OS window screen-capture protection",
+                        None,
+                    ))
+                    .child(compact_icon_button(
+                        move || {
+                            if c_ic.shield_supported.get() && c_ic.prevent_screen_capture.get() {
+                                IconName::Shield
+                            } else {
+                                IconName::ShieldOff
+                            }
+                        },
+                        move || {
+                            if c_tint.shield_supported.get()
+                                && c_tint.prevent_screen_capture.get()
+                                && !c_tint.shield_best_effort.get()
+                            {
+                                colors::up()
+                            } else {
+                                colors::warn()
+                            }
+                        },
+                        move || c_hl.shield_supported.get() && c_hl.prevent_screen_capture.get(),
+                        move || !c_dis.shield_supported.get(),
+                        move || {
+                            if !c_lbl.shield_supported.get() {
+                                "Shield N/A"
+                            } else if c_lbl.prevent_screen_capture.get() {
+                                if c_lbl.shield_best_effort.get() {
+                                    "Shield Best-Effort"
+                                } else {
+                                    "Shield ON"
+                                }
+                            } else {
+                                "Shield OFF"
+                            }
+                        },
+                        move || c_tog.toggle_privacy_shield(),
+                    ))
+            },
+        ))
+        .child(when(
+            move || !compact_lock_full.get(),
+            move || {
+                let c = c_lock_full.clone();
+                Button::new("Lock", move || c.lock_privacy())
+                    .compact()
+                    .icon(IconName::Lock)
+                    .variant(ButtonVariant::Secondary)
+            },
+        ))
+        .child(when(
+            move || compact_lock_icon.get(),
+            move || {
+                let c = c_lock_icon.clone();
+                view()
+                    .tooltip(styled_tooltip(
+                        "Privacy Lock (Ctrl+L)",
+                        "Mask all secrets, wipe clipboard, and lock encrypted vault",
+                        None,
+                    ))
+                    .child(compact_icon_button(
+                        IconName::Lock,
+                        colors::text(),
+                        false,
+                        false,
+                        "Lock",
+                        move || c.lock_privacy(),
+                    ))
+            },
+        ))
+        .child(when(
+            move || !compact_theme_full.get(),
+            move || {
+                let c_lbl = c_theme_full.clone();
+                let c_ic = c_theme_full.clone();
+                let c_btn = c_theme_full.clone();
+                Button::new(
+                    move || {
+                        if c_lbl.dark_mode.get() {
+                            "Light"
+                        } else {
+                            "Dark"
+                        }
+                    },
+                    move || c_btn.toggle_appearance(),
+                )
+                .compact()
+                .icon(move || {
+                    if c_ic.dark_mode.get() {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    }
+                })
+                .variant(ButtonVariant::Secondary)
+            },
+        ))
+        .child(when(
+            move || compact_theme_icon.get(),
+            move || {
+                let c_tt = c_theme_icon.clone();
+                let c_ic = c_theme_icon.clone();
+                let c_lbl = c_theme_icon.clone();
+                let c_btn = c_theme_icon.clone();
+                view()
+                    .tooltip(styled_tooltip(
+                        move || {
+                            if c_tt.dark_mode.get() {
+                                "Switch to Light Theme"
+                            } else {
+                                "Switch to Dark Theme"
+                            }
+                        },
+                        "Toggle between your active Light and Dark themes",
+                        None,
+                    ))
+                    .child(compact_icon_button(
+                        move || {
+                            if c_ic.dark_mode.get() {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            }
+                        },
+                        colors::text(),
+                        false,
+                        false,
+                        move || {
+                            if c_lbl.dark_mode.get() {
+                                "Light"
+                            } else {
+                                "Dark"
+                            }
+                        },
+                        move || c_btn.toggle_appearance(),
+                    ))
+            },
+        ))
+        .child(when(
+            move || !compact_settings_full.get(),
+            move || {
+                let c = c_settings_full.clone();
+                let open_sig = c_settings_full.settings_open;
+                Button::new("Settings", move || c.toggle_settings())
+                    .compact()
+                    .icon(IconName::Settings)
+                    .variant(move || {
+                        if open_sig.get() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        }
+                    })
+            },
+        ))
+        .child(when(
+            move || compact_settings_icon.get(),
+            move || {
+                let c = c_settings_icon.clone();
+                let open_sig = c_settings_icon.settings_open;
+                view()
+                    .tooltip(styled_tooltip(
+                        "Settings (Ctrl+,)",
+                        "Open Layouts, Themes, Scale, Animations, Privacy & Hardware",
+                        None,
+                    ))
+                    .child(compact_icon_button(
+                        IconName::Settings,
+                        move || {
+                            if open_sig.get() {
+                                colors::accent()
+                            } else {
+                                colors::text()
+                            }
+                        },
+                        move || open_sig.get(),
+                        false,
+                        "Settings",
+                        move || c.toggle_settings(),
+                    ))
+            },
+        ))
+        .child(
             Button::new(
                 move || {
-                    if !c_shield_lbl.shield_supported.get() {
-                        "Shield N/A"
-                    } else if c_shield_lbl.prevent_screen_capture.get() {
-                        if c_shield_lbl.shield_best_effort.get() {
-                            "Shield Best-Effort"
-                        } else {
-                            "Shield ON"
-                        }
+                    if c_action_lbl.running.get() {
+                        "Stop Search"
                     } else {
-                        "Shield OFF"
+                        "Start Search"
                     }
                 },
-                move || c_shield_toggle.toggle_privacy_shield(),
+                move || {
+                    if c_action_click.running.get_untracked() {
+                        c_action_click.stop_search();
+                    } else {
+                        c_action_click.start_search();
+                    }
+                },
             )
             .compact()
             .icon(move || {
-                if c_shield_ic.shield_supported.get() && c_shield_ic.prevent_screen_capture.get() {
-                    IconName::Shield
+                if c_action_icon.running.get() {
+                    IconName::Stop
                 } else {
-                    IconName::ShieldOff
+                    IconName::Play
                 }
             })
-            .disabled(move || !c_shield_dis.shield_supported.get())
-            .variant(ButtonVariant::Secondary),
-        );
-    }
-
-    row.child(
-        Button::new("Lock", move || c_lock.lock_privacy())
-            .compact()
-            .icon(IconName::Lock)
-            .variant(ButtonVariant::Secondary),
-    )
-    .child(
-        Button::new(
-            move || {
-                if c_theme_lbl.dark_mode.get() {
-                    "Light"
-                } else {
-                    "Dark"
-                }
-            },
-            move || c_theme_btn.toggle_appearance(),
-        )
-        .compact()
-        .icon(move || {
-            if c_theme_icon.dark_mode.get() {
-                IconName::Sun
-            } else {
-                IconName::Moon
-            }
-        })
-        .variant(ButtonVariant::Secondary),
-    )
-    .child(
-        Button::new("Settings", move || c_settings_click.toggle_settings())
-            .compact()
-            .icon(IconName::Settings)
             .variant(move || {
-                if settings_open.get() {
-                    ButtonVariant::Primary
+                if c_action_variant.running.get() {
+                    ButtonVariant::Danger
                 } else {
-                    ButtonVariant::Secondary
+                    ButtonVariant::Accent
                 }
             }),
-    )
-    .child(
-        Button::new(
-            move || {
-                if c_action_lbl.running.get() {
-                    "Stop Search"
-                } else {
-                    "Start Search"
-                }
-            },
-            move || {
-                if c_action_click.running.get_untracked() {
-                    c_action_click.stop_search();
-                } else {
-                    c_action_click.start_search();
-                }
-            },
         )
-        .compact()
-        .icon(move || {
-            if c_action_icon.running.get() {
-                IconName::Stop
-            } else {
-                IconName::Play
-            }
-        })
-        .variant(move || {
-            if c_action_variant.running.get() {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Accent
-            }
-        }),
-    )
 }
 
 /// Clickable centered status pill used by Design C (Two-Line Brand) and Design D (Slim-Caption C).
@@ -515,7 +824,14 @@ fn centered_status_pill(ctrl: AppController) -> impl IntoElement {
 
 /// Merged full-width native titlebar for Design A (`48px`), Design C (`56px`), and Design D
 /// (`56px` content paired with exact slim `32px` top-right OS window buttons).
-fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement {
+///
+/// Progressively hides secondary inline pills and compacts secondary utility buttons to icons on
+/// narrow windows or high display scales so nothing ever collides with `-`, `[]`, `x`.
+fn merged_titlebar(
+    ctrl: AppController,
+    style: HeaderStyle,
+    win_w_sig: Signal<f32>,
+) -> impl IntoElement {
     let c_brand_icon = ctrl.clone();
     let c_badge = ctrl.clone();
     let c_hw = ctrl.clone();
@@ -523,9 +839,35 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
     let icon_sz = s(if is_compact { 28.0 } else { 34.0 });
     let icon_rad = s(if is_compact { 7.0 } else { 8.0 });
 
+    let bar_avail = computed(move || {
+        let tb = desktop::title_bar();
+        let win_w = effective_viewport_w(win_w_sig);
+        (win_w - tb.left.0 - s(14.0) - tb.right.0 - FIXED_DRAG_BUFFER_PT).max(0.0)
+    });
+    let show_gpu_pill = computed(move || {
+        let k = effective_layout_scale();
+        bar_avail.get() >= 915.0 * k
+    });
+    let show_center_pill = computed(move || {
+        let k = effective_layout_scale();
+        !is_compact && bar_avail.get() >= 855.0 * k
+    });
+    let include_shield_in_cluster = computed(move || is_compact || !show_center_pill.get());
+    let compact_actions = computed(move || {
+        let k = effective_layout_scale();
+        if is_compact {
+            bar_avail.get() < 670.0 * k
+        } else {
+            !show_center_pill.get() && bar_avail.get() < 750.0 * k
+        }
+    });
+
     let brand_group = if is_compact {
-        // Design A: single-row brand + inline GPU/CPU pill.
+        // Design A: single-row brand + optional inline GPU/CPU pill.
         view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(px(s(9.0)))
@@ -534,6 +876,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                 view()
                     .w(px(icon_sz))
                     .h(px(icon_sz))
+                    .flex_shrink_0()
                     .rounded(px(icon_rad))
                     .border_curve(BorderCurve::Continuous)
                     .overflow_hidden()
@@ -556,41 +899,49 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                     .font_weight(FontWeight::BOLD)
                     .text_color(colors::text()),
             )
-            .child(
-                press()
-                    .label(Some(SharedString::from("Open compute hardware settings")))
-                    .on_press(move || c_hw.open_settings(SettingsTab::Hardware))
-                    .child(
-                        view()
-                            .h(px(cs(24.0)))
-                            .max_w(px(s(235.0)))
-                            .px(px(s(8.0)))
-                            .rounded(px(999.0))
-                            .border_curve(BorderCurve::Continuous)
-                            .border_1()
-                            .border_color(colors::line())
-                            .bg(colors::inset())
-                            .flex_row()
-                            .items_center()
-                            .gap(px(s(5.0)))
-                            .child(
-                                icon()
-                                    .name(IconName::Cpu)
-                                    .size(s(12.0))
-                                    .tint(Tint::from(colors::accent())),
-                            )
-                            .child(
-                                text(move || c_badge.engine_badge())
-                                    .number_of_lines(1)
-                                    .text_size(px(fs(11.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::muted()),
-                            ),
-                    ),
-            )
+            .child(when(
+                move || show_gpu_pill.get(),
+                move || {
+                    let c_hw_in = c_hw.clone();
+                    let c_badge_in = c_badge.clone();
+                    press()
+                        .label(Some(SharedString::from("Open compute hardware settings")))
+                        .on_press(move || c_hw_in.open_settings(SettingsTab::Hardware))
+                        .child(
+                            view()
+                                .h(px(cs(24.0)))
+                                .max_w(px(s(235.0)))
+                                .px(px(s(8.0)))
+                                .rounded(px(999.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .border_1()
+                                .border_color(colors::line())
+                                .bg(colors::inset())
+                                .flex_row()
+                                .items_center()
+                                .gap(px(s(5.0)))
+                                .child(
+                                    icon()
+                                        .name(IconName::Cpu)
+                                        .size(s(12.0))
+                                        .tint(Tint::from(colors::accent())),
+                                )
+                                .child(
+                                    text(move || c_badge_in.engine_badge())
+                                        .number_of_lines(1)
+                                        .text_size(px(fs(11.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::muted()),
+                                ),
+                        )
+                },
+            ))
     } else {
-        // Designs C & D: 56px two-line brand + full GPU readout.
+        // Designs C & D: 56px two-line brand + truncated GPU readout.
         view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(px(s(10.0)))
@@ -599,6 +950,7 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
                 view()
                     .w(px(icon_sz))
                     .h(px(icon_sz))
+                    .flex_shrink_0()
                     .rounded(px(icon_rad))
                     .border_curve(BorderCurve::Continuous)
                     .overflow_hidden()
@@ -616,6 +968,9 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
             )
             .child(
                 view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(px(s(220.0)))
                     .flex_col()
                     .gap(px(s(1.0)))
                     .child(
@@ -634,9 +989,11 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
             )
     };
 
+    let c_pill = ctrl.clone();
     let mut bar = view()
         .h(px(style.scaled_bar_height()))
         .flex_shrink_0()
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .pl(move || Length::from(px(desktop::title_bar().left.0 + s(14.0))))
@@ -647,22 +1004,37 @@ fn merged_titlebar(ctrl: AppController, style: HeaderStyle) -> impl IntoElement 
         .finish_fill(Finish::Card)
         .window_drag(true)
         .child(brand_group)
-        .child(view().flex_1().min_w(px(12.0)).h_full().window_drag(true));
+        .child(view().flex_1().min_w(px(8.0)).h_full().window_drag(true));
 
     if !is_compact {
         bar = bar
-            .child(centered_status_pill(ctrl.clone()))
-            .child(view().flex_1().min_w(px(12.0)).h_full().window_drag(true));
+            .child(when(
+                move || show_center_pill.get(),
+                move || centered_status_pill(c_pill.clone()),
+            ))
+            .child(when(
+                move || show_center_pill.get(),
+                || view().flex_1().min_w(px(8.0)).h_full().window_drag(true),
+            ));
     }
 
-    bar.child(header_action_cluster(ctrl, is_compact))
-        .child(fixed_drag_buffer())
+    bar.child(header_action_cluster(
+        ctrl,
+        include_shield_in_cluster,
+        compact_actions,
+    ))
+    .child(fixed_drag_buffer())
 }
 
 /// Workspace-side merged top bar for Design B (`FullHeightSplit`, `50px` tall): holds `Live Matches
-/// | SQLite Vault` tabs, flexible drag space, compact actions, fixed 2 cm drag buffer, and right
-/// clearance for `-`, `[]`, `x`.
-fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
+/// | SQLite Vault | Inspector` tabs (when width permits; otherwise smoothly docked in the workspace
+/// toolbar), flexible drag space, compact actions, fixed 2 cm drag buffer, and right clearance for
+/// `-`, `[]`, `x`.
+fn split_workspace_titlebar(
+    ctrl: AppController,
+    tabs_in_bar: Memo<bool>,
+    compact_actions: Memo<bool>,
+) -> impl IntoElement {
     let tab = ctrl.active_tab;
     let vault_total = ctrl.vault_total;
     let collapsed = ctrl.sidebar_collapsed;
@@ -673,6 +1045,7 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
     view()
         .h(px(HeaderStyle::FullHeightSplit.scaled_bar_height()))
         .flex_shrink_0()
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .pl(px(s(14.0)))
@@ -684,6 +1057,9 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
         .window_drag(true)
         .child(
             view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap(px(s(10.0)))
@@ -693,6 +1069,7 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
                     move || {
                         let c_ic = c_brand_icon.clone();
                         view()
+                            .flex_shrink_0()
                             .flex_row()
                             .items_center()
                             .gap(px(s(7.0)))
@@ -714,39 +1091,45 @@ fn split_workspace_titlebar(ctrl: AppController) -> impl IntoElement {
                             )
                     },
                 ))
-                .child(
-                    view().w(px(cs(364.0))).child(
-                        segmented()
-                            .options(move || {
-                                vec![
-                                    Segment::new("Live Matches")
-                                        .count(c_count.live_match_count() as u32),
-                                    Segment::new("SQLite Vault").count(vault_total.get() as u32),
-                                    Segment::new("Inspector"),
-                                ]
-                            })
-                            .selected(move || match tab.get() {
-                                ResultsTab::LiveMatches => 0u32,
-                                ResultsTab::Vault => 1u32,
-                                ResultsTab::Inspector => 2u32,
-                            })
-                            .on_change(move |&idx: &u32| match idx {
-                                1 => {
-                                    tab.set(ResultsTab::Vault);
-                                    c_tab.refresh_vault();
-                                }
-                                2 => {
-                                    tab.set(ResultsTab::Inspector);
-                                }
-                                _ => {
-                                    tab.set(ResultsTab::LiveMatches);
-                                }
-                            }),
-                    ),
-                ),
+                .child(when(
+                    move || tabs_in_bar.get(),
+                    move || {
+                        let c_cnt = c_count.clone();
+                        let c_t = c_tab.clone();
+                        view().w(px(cs(348.0))).max_w(percentage(1.0)).child(
+                            segmented()
+                                .options(move || {
+                                    vec![
+                                        Segment::new("Live Matches")
+                                            .count(c_cnt.live_match_count() as u32),
+                                        Segment::new("SQLite Vault")
+                                            .count(vault_total.get() as u32),
+                                        Segment::new("Inspector"),
+                                    ]
+                                })
+                                .selected(move || match tab.get() {
+                                    ResultsTab::LiveMatches => 0u32,
+                                    ResultsTab::Vault => 1u32,
+                                    ResultsTab::Inspector => 2u32,
+                                })
+                                .on_change(move |&idx: &u32| match idx {
+                                    1 => {
+                                        tab.set(ResultsTab::Vault);
+                                        c_t.refresh_vault();
+                                    }
+                                    2 => {
+                                        tab.set(ResultsTab::Inspector);
+                                    }
+                                    _ => {
+                                        tab.set(ResultsTab::LiveMatches);
+                                    }
+                                }),
+                        )
+                    },
+                )),
         )
-        .child(view().flex_1().min_w(px(14.0)).h_full().window_drag(true))
-        .child(header_action_cluster(ctrl, true))
+        .child(view().flex_1().min_w(px(8.0)).h_full().window_drag(true))
+        .child(header_action_cluster(ctrl, true, compact_actions))
         .child(fixed_drag_buffer())
 }
 
@@ -774,6 +1157,7 @@ fn telemetry_strip_band(ctrl: AppController) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -825,7 +1209,7 @@ fn telemetry_strip_band(ctrl: AppController) -> impl IntoElement {
 
 /// Cursor-draggable vertical border `(5)` separating the configuration sidebar from the results
 /// workspace. Uses NSH's native [`resize_handle`] with `col-resize` cursor and live persistence.
-fn sidebar_resize_divider(ctrl: AppController) -> impl IntoElement {
+fn sidebar_resize_divider(ctrl: AppController, win_w_sig: Signal<f32>) -> impl IntoElement {
     let collapsed = ctrl.sidebar_collapsed;
     let width_sig = ctrl.sidebar_width;
     let handle_state = signal(ResizeHandleState::Idle);
@@ -857,19 +1241,23 @@ fn sidebar_resize_divider(ctrl: AppController) -> impl IntoElement {
                     })
                     .on_drag_move(move |offset: &Points| {
                         let scale = ui_scale().max(0.5);
+                        let win_cap = ((effective_viewport_w(win_w_sig) - s(360.0)) / scale)
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH));
                         let base = f32::from(drag_start_w.get());
                         let next = (base + offset.0 / scale)
                             .round()
-                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), win_cap)
                             as u16;
                         c_m.set_sidebar_width(next, false);
                     })
                     .on_drag_end(move |offset: &Points| {
                         let scale = ui_scale().max(0.5);
+                        let win_cap = ((effective_viewport_w(win_w_sig) - s(360.0)) / scale)
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH));
                         let base = f32::from(drag_start_w.get());
                         let next = (base + offset.0 / scale)
                             .round()
-                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+                            .clamp(f32::from(MIN_SIDEBAR_WIDTH), win_cap)
                             as u16;
                         c_e.set_sidebar_width(next, true);
                     })
@@ -890,7 +1278,11 @@ fn sidebar_resize_divider(ctrl: AppController) -> impl IntoElement {
         ))
 }
 
-fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElement {
+fn config_sidebar(
+    ctrl: AppController,
+    include_brand_top: bool,
+    win_w_sig: Signal<f32>,
+) -> impl IntoElement {
     let collapsed = ctrl.sidebar_collapsed;
     let width = ctrl.sidebar_width;
     let c_expanded = ctrl.clone();
@@ -898,11 +1290,13 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
 
     view()
         .w(move || {
-            if collapsed.get() {
-                px(s(52.0))
-            } else {
-                px(s(f32::from(width.get())))
-            }
+            let win_w = effective_viewport_w(win_w_sig);
+            px(clamped_sidebar_w(
+                win_w,
+                collapsed.get(),
+                width.get(),
+                include_brand_top,
+            ))
         })
         .flex_shrink_0()
         .min_h(px(0.0))
@@ -1213,13 +1607,6 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                         .text_size(px(fs(12.5)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(colors::text()),
-                                )
-                                .child(
-                                    text(move || format!("{}px", width.get()))
-                                        .app_class("font-mono")
-                                        .text_size(px(fs(10.5)))
-                                        .text_color(colors::faint())
-                                        .tabular_nums(),
                                 ),
                         )
                 };
@@ -1264,6 +1651,8 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                     .bg(colors::surface())
                                                     .child(
                                                         view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
                                                             .flex_row()
                                                             .items_center()
                                                             .gap_2()
@@ -1279,6 +1668,7 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
                                                                 text(
                                                                     "Layouts, Themes, Scale, Privacy & Hardware",
                                                                 )
+                                                                .flex_1()
                                                                 .text_size(px(fs(11.5)))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(colors::muted()),
@@ -1298,6 +1688,197 @@ fn config_sidebar(ctrl: AppController, include_brand_top: bool) -> impl IntoElem
         ))
 }
 
+/// Reusable HD derivation path preset dropdown with hover wallet-compatibility tooltips and
+/// conditional custom BIP-32/BIP-44 path input, shared between wallet creation and Offline Inspector.
+fn hd_path_dropdown_selector<F>(
+    preset_sig: Signal<String>,
+    path_sig: Signal<String>,
+    disabled: impl IntoReactive<bool>,
+    accessibility_label: &'static str,
+    custom_input_label: &'static str,
+    on_select: F,
+) -> impl IntoElement
+where
+    F: Fn(&str) + 'static,
+{
+    let disabled_prop = disabled.into_reactive();
+    let disabled_for_select = disabled_prop.clone();
+    let disabled_for_custom = disabled_prop;
+    let preset_items: Vec<SelectItem> = HD_PATH_PRESETS
+        .iter()
+        .map(|p| {
+            let title = if p.path.is_empty() {
+                p.title.to_owned()
+            } else {
+                format!("{} ({})", p.title, p.path)
+            };
+            SelectItem::new(p.id, title)
+        })
+        .collect();
+
+    view()
+        .flex_col()
+        .gap_2()
+        .child(
+            select()
+                .items(preset_items)
+                .value(move || Some(SharedString::from(preset_sig.get())))
+                .disabled(disabled_for_select)
+                .accessibility_label(accessibility_label)
+                .popup_class("bg-popover border border-border rounded-xl shadow-lg p-1")
+                .item_class("rounded-lg px-2 py-1.5 focus:bg-secondary selected:bg-muted")
+                .trigger(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_h(px(cs(36.0)))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::border())
+                        .bg(colors::surface())
+                        .tooltip(styled_tooltip(
+                            move || {
+                                find_preset(&preset_sig.get())
+                                    .map(|p| p.title)
+                                    .unwrap_or("Custom HD Path")
+                            },
+                            move || {
+                                find_preset(&preset_sig.get())
+                                    .map(|p| p.description)
+                                    .unwrap_or("User-specified BIP-32/BIP-44 path")
+                            },
+                            None,
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    text(move || {
+                                        let id = preset_sig.get();
+                                        find_preset(&id)
+                                            .map(|p| p.title.to_owned())
+                                            .unwrap_or_else(|| "Custom HD Path".to_owned())
+                                    })
+                                    .number_of_lines(1)
+                                    .text_size(px(fs(12.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::text()),
+                                )
+                                .child(
+                                    text(move || path_sig.get())
+                                        .number_of_lines(1)
+                                        .app_class("font-mono")
+                                        .text_size(px(fs(11.0)))
+                                        .text_color(colors::accent()),
+                                ),
+                        )
+                        .child(
+                            icon()
+                                .name(IconName::ChevronDown)
+                                .size(s(15.0))
+                                .tint(Tint::from(colors::muted())),
+                        ),
+                )
+                .render_item(|entry: &SelectEntry| {
+                    let preset = find_preset(entry.value.as_ref());
+                    let title = preset.map(|p| p.title).unwrap_or(entry.title.as_ref());
+                    let path_str = preset.map(|p| p.path).unwrap_or("");
+                    let wallets = preset.map(|p| p.wallets).unwrap_or("");
+                    let desc = preset.map(|p| p.description).unwrap_or("");
+
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .tooltip(styled_tooltip(
+                            title.to_owned(),
+                            desc.to_owned(),
+                            Some(format!("Popular wallets: {wallets}")),
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(title.to_owned())
+                                        .text_size(px(fs(12.5)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text()),
+                                )
+                                .child(when(
+                                    move || !path_str.is_empty(),
+                                    move || {
+                                        text(path_str.to_owned())
+                                            .app_class("font-mono")
+                                            .text_size(px(fs(11.0)))
+                                            .text_color(colors::accent())
+                                    },
+                                )),
+                        )
+                        .child(
+                            text(wallets.to_owned())
+                                .text_size(px(fs(11.0)))
+                                .text_color(colors::muted()),
+                        )
+                })
+                .on_change(move |v: &Option<SharedString>| {
+                    if let Some(selected) = v {
+                        on_select(selected.as_ref());
+                    }
+                }),
+        )
+        .child(
+            text(move || {
+                let id = preset_sig.get();
+                match find_preset(&id) {
+                    Some(p) => format!("Wallets: {}", p.wallets),
+                    None => "Custom BIP-32 / BIP-44 derivation path".to_owned(),
+                }
+            })
+            .text_size(px(fs(11.0)))
+            .text_color(colors::faint()),
+        )
+        .child(when(
+            move || preset_sig.get() == CUSTOM_HD_PRESET_ID,
+            move || {
+                let dis = disabled_for_custom.clone();
+                view()
+                    .flex_col()
+                    .gap_1()
+                    .child(field_label("Custom BIP-32 / BIP-44 Path"))
+                    .child(
+                        input()
+                            .value(move || path_sig.get())
+                            .on_change(move |v: &str| path_sig.set(v.to_owned()))
+                            .disabled(dis)
+                            .auto_correct(false)
+                            .placeholder("m/44'/60'/0'/0/0")
+                            .label(custom_input_label)
+                            .h(px(cs(34.0)))
+                            .px(px(10.0))
+                            .border_1()
+                            .border_color(colors::border())
+                            .rounded(px(s(radius::CONTROL)))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(colors::surface())
+                            .app_class("font-mono")
+                            .text_size(px(fs(12.5)))
+                            .text_color(colors::text()),
+                    )
+            },
+        ))
+}
+
 fn mode_card(ctrl: AppController) -> impl IntoElement {
     let running = ctrl.running;
     let wmode_sig = ctrl.wallet_mode;
@@ -1310,18 +1891,6 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
     let c_clear = ctrl.clone();
     let c_pass_count = ctrl.clone();
     let file_name = ctrl.file_passphrase_name;
-
-    let preset_items: Vec<SelectItem> = HD_PATH_PRESETS
-        .iter()
-        .map(|p| {
-            let title = if p.path.is_empty() {
-                p.title.to_owned()
-            } else {
-                format!("{} ({})", p.title, p.path)
-            };
-            SelectItem::new(p.id, title)
-        })
-        .collect();
 
     Card::new()
         .icon(IconName::Key)
@@ -1376,7 +1945,6 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                 let c_pick_inner = c_pick.clone();
                 let c_clear_inner = c_clear.clone();
                 let c_count_inner = c_pass_count.clone();
-                let items_vec = preset_items.clone();
 
                 view()
                     .flex_col()
@@ -1395,148 +1963,13 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                     .child(field_label(
                         "HD Derivation Path (hover options for wallet compatibility)",
                     ))
-                    .child(
-                        select()
-                            .items(items_vec)
-                            .value(move || Some(SharedString::from(hd_preset.get())))
-                            .disabled(move || running.get())
-                            .accessibility_label("HD Derivation Path")
-                            .popup_class("bg-popover border border-border rounded-xl shadow-lg p-1")
-                            .item_class(
-                                "rounded-lg px-2 py-1.5 focus:bg-secondary selected:bg-muted",
-                            )
-                            .trigger(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .min_h(px(cs(36.0)))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(s(radius::CONTROL)))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .border_1()
-                                    .border_color(colors::border())
-                                    .bg(colors::surface())
-                                    .tooltip(styled_tooltip(
-                                        move || {
-                                            find_preset(&hd_preset.get())
-                                                .map(|p| p.title)
-                                                .unwrap_or("Custom HD Path")
-                                        },
-                                        move || {
-                                            find_preset(&hd_preset.get())
-                                                .map(|p| p.description)
-                                                .unwrap_or("User-specified BIP-32/BIP-44 path")
-                                        },
-                                        None,
-                                    ))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(
-                                                text(move || {
-                                                    let id = hd_preset.get();
-                                                    find_preset(&id)
-                                                        .map(|p| p.title.to_owned())
-                                                        .unwrap_or_else(|| {
-                                                            "Custom HD Path".to_owned()
-                                                        })
-                                                })
-                                                .number_of_lines(1)
-                                                .text_size(px(fs(12.5)))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::text()),
-                                            )
-                                            .child(
-                                                text(move || hd_path.get())
-                                                    .number_of_lines(1)
-                                                    .app_class("font-mono")
-                                                    .text_size(px(fs(11.0)))
-                                                    .text_color(colors::accent()),
-                                            ),
-                                    )
-                                    .child(
-                                        icon()
-                                            .name(IconName::ChevronDown)
-                                            .size(s(15.0))
-                                            .tint(Tint::from(colors::muted())),
-                                    ),
-                            )
-                            .render_item(|entry: &SelectEntry| {
-                                let preset = find_preset(entry.value.as_ref());
-                                let title = preset.map(|p| p.title).unwrap_or(entry.title.as_ref());
-                                let path_str = preset.map(|p| p.path).unwrap_or("");
-                                let wallets = preset.map(|p| p.wallets).unwrap_or("");
-                                let desc = preset.map(|p| p.description).unwrap_or("");
-
-                                view()
-                                    .w_full()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .tooltip(styled_tooltip(
-                                        title.to_owned(),
-                                        desc.to_owned(),
-                                        Some(format!("Popular wallets: {wallets}")),
-                                    ))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                text(title.to_owned())
-                                                    .text_size(px(fs(12.5)))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors::text()),
-                                            )
-                                            .child(when(
-                                                move || !path_str.is_empty(),
-                                                move || {
-                                                    text(path_str.to_owned())
-                                                        .app_class("font-mono")
-                                                        .text_size(px(fs(11.0)))
-                                                        .text_color(colors::accent())
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        text(wallets.to_owned())
-                                            .text_size(px(fs(11.0)))
-                                            .text_color(colors::muted()),
-                                    )
-                            })
-                            .on_change(move |v: &Option<SharedString>| {
-                                if let Some(selected) = v {
-                                    c_hd.select_hd_preset(selected.as_ref());
-                                }
-                            }),
-                    )
-                    .child(
-                        text(move || {
-                            let id = hd_preset.get();
-                            match find_preset(&id) {
-                                Some(p) => format!("Wallets: {}", p.wallets),
-                                None => "Custom BIP-32 / BIP-44 derivation path".to_owned(),
-                            }
-                        })
-                        .text_size(px(fs(11.0)))
-                        .text_color(colors::faint()),
-                    )
-                    .child(when(
-                        move || hd_preset.get() == CUSTOM_HD_PRESET_ID,
-                        move || {
-                            view()
-                                .flex_col()
-                                .gap_1()
-                                .child(field_label("Custom BIP-32 / BIP-44 Path"))
-                                .child(styled_input(hd_path, "m/44'/60'/0'/0/0", running))
-                        },
+                    .child(hd_path_dropdown_selector(
+                        hd_preset,
+                        hd_path,
+                        move || running.get(),
+                        "HD Derivation Path",
+                        "Custom HD derivation path",
+                        move |selected| c_hd.select_hd_preset(selected),
                     ))
                     .child(field_label("BIP-39 Passphrases (comma-separated, NFKD)"))
                     .child({
@@ -1597,6 +2030,7 @@ fn mode_card(ctrl: AppController) -> impl IntoElement {
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -1670,6 +2104,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -1846,6 +2281,7 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -1976,11 +2412,13 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
-                        .items_center()
-                        .gap_3()
+                        .flex_wrap()
+                        .items_end()
+                        .gap_2()
                         .child(
                             view()
-                                .w(px(126.0))
+                                .w(px(s(110.0)))
+                                .min_w(px(90.0))
                                 .flex_col()
                                 .gap_1()
                                 .child(field_label("Match Limit (0=inf)"))
@@ -1989,7 +2427,8 @@ fn vanity_card(ctrl: AppController) -> impl IntoElement {
                         .child(
                             view()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w(px(s(210.0)))
+                                .max_w(percentage(1.0))
                                 .flex_col()
                                 .gap_1()
                                 .child(field_label("Run Storage Policy"))
@@ -2113,10 +2552,11 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
-                    view().flex_1().min_w(px(0.0)).child(
+                    view().flex_1().min_w(px(140.0)).max_w(percentage(1.0)).child(
                         input()
                             .value(move || name_sig.get())
                             .on_change(move |v: &str| name_sig.set(v.to_owned()))
@@ -2203,13 +2643,14 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
                                 .border_color(colors::border())
                                 .bg(colors::surface())
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     view()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(110.0))
                                         .flex_col()
                                         .gap(px(2.0))
                                         .child(
@@ -2284,672 +2725,63 @@ fn saved_runs_card(ctrl: AppController) -> impl IntoElement {
         ))
 }
 
-fn engine_card(ctrl: AppController) -> impl IntoElement {
-    let running = ctrl.running;
-    let use_gpu = ctrl.use_gpu;
-    let devices = ctrl.gpu_devices;
-    let target = ctrl.gpu_target;
-    let duty_sig = ctrl.gpu_duty_percent;
-    let c_refresh = ctrl.clone();
-    let c_duty = ctrl.clone();
+/// Two-step destructive Reset Encrypted Vault block shared between `Settings -> Privacy` and the
+/// `Encrypted SQLite Vault Locked` prompt so users can wipe old saved items and start fresh even
+/// without the previous master password.
+fn reset_vault_controls(ctrl: AppController) -> impl IntoElement {
+    let confirm_reset = ctrl.confirm_reset_vault;
+    let c_req = ctrl.clone();
+    let c_ok = ctrl.clone();
+    let c_no = ctrl;
 
-    Card::new()
-        .icon(IconName::Cpu)
-        .icon_tint(colors::up())
-        .title("Compute Hardware")
-        .subtitle("Zero-SDK dynamic OpenCL GPU or multi-core CPU")
-        .right(
-            Button::new("Refresh", move || c_refresh.refresh_gpus())
-                .compact()
-                .icon(IconName::Refresh)
-                .variant(ButtonVariant::Ghost)
-                .disabled(move || running.get()),
-        )
+    view()
+        .pt(px(6.0))
+        .border_t_1()
+        .border_t_color(colors::line())
+        .flex_col()
+        .gap(px(5.0))
         .child(
-            segmented()
-                .options(vec![
-                    Segment::new("OpenCL GPU"),
-                    Segment::new("Multi-Core CPU"),
-                ])
-                .selected(move || u32::from(!use_gpu.get()))
-                .disabled(move || running.get())
-                .on_change(move |&idx: &u32| use_gpu.set(idx == 0)),
+            text("Resetting permanently deletes all saved wallets and removes vault encryption so you can start fresh (no old password required).")
+                .text_size(px(fs(10.8)))
+                .text_color(colors::muted()),
         )
         .child(when(
-            move || use_gpu.get(),
+            move || !confirm_reset.get(),
             move || {
-                view()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        segmented()
-                            .options(move || {
-                                vec![
-                                    Segment::new("Auto (Primary)"),
-                                    Segment::new("All GPUs").count(devices.get().len() as u32),
-                                ]
-                            })
-                            .selected(move || u32::from(target.get() == GpuTargetChoice::All))
-                            .disabled(move || running.get())
-                            .on_change(move |&idx: &u32| {
-                                target.set(if idx == 1 {
-                                    GpuTargetChoice::All
-                                } else {
-                                    GpuTargetChoice::Auto
-                                });
-                            }),
-                    )
-                    .child(each(
-                        move || devices.get(),
-                        |dev| dev.index,
-                        move |dev, _| {
-                            let d = dev.get_untracked();
-                            let idx = d.index;
-                            let summary = d.summary_line();
-                            view()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(s(radius::CONTROL)))
-                                .border_curve(BorderCurve::Continuous)
-                                .border_1()
-                                .border_color(move || {
-                                    if target.get() == GpuTargetChoice::Single(idx) {
-                                        colors::accent()
-                                    } else {
-                                        colors::border()
-                                    }
-                                })
-                                .bg(move || {
-                                    if target.get() == GpuTargetChoice::Single(idx) {
-                                        colors::raised()
-                                    } else {
-                                        colors::surface()
-                                    }
-                                })
-                                .opacity(move || if running.get() { 0.5_f32 } else { 1.0 })
-                                .role(AccessibilityRole::Button)
-                                .on_press(move || {
-                                    if !running.get_untracked() {
-                                        target.set(GpuTargetChoice::Single(idx));
-                                    }
-                                })
-                                .child(text(summary).text_size(px(fs(11.5))).text_color(colors::text()))
-                        },
-                    ))
-                    .child(field_label("GPU Thermal Duty Limit (Laptop Cooling)"))
-                    .child(
-                        segmented()
-                            .options(vec![
-                                Segment::new("100% Full"),
-                                Segment::new("75% Cool"),
-                                Segment::new("50% Quiet"),
-                            ])
-                            .selected(move || match duty_sig.get() {
-                                0..=62 => 2u32,
-                                63..=87 => 1u32,
-                                _ => 0u32,
-                            })
-                            .disabled(move || running.get())
-                            .on_change({
-                                let c_duty_inner = c_duty.clone();
-                                move |&idx: &u32| {
-                                    let pct = match idx {
-                                        1 => 75u8,
-                                        2 => 50u8,
-                                        _ => 100u8,
-                                    };
-                                    c_duty_inner.set_gpu_duty_percent(pct);
-                                }
-                            }),
-                    )
-                    .child(
-                        text("Inserts responsive cool-down pauses between OpenCL batches while keeping Force-Stop instant.")
-                            .text_size(px(fs(10.6)))
-                            .text_color(colors::faint()),
-                    )
-                    .child(field_label("GPU Batch Override (blank = auto)"))
-                    .child(styled_input(ctrl.gpu_batch_text, "Auto", running))
-            },
-        ))
-        .child(when(
-            move || !use_gpu.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap_1()
-                    .child(field_label("CPU Worker Threads (0 = all logical cores)"))
-                    .child(styled_input(ctrl.cpu_threads_text, "0", running))
-            },
-        ))
-}
-
-fn privacy_card(ctrl: AppController) -> impl IntoElement {
-    let shield_sig = ctrl.prevent_screen_capture;
-    let shield_sup = ctrl.shield_supported;
-    let shield_be = ctrl.shield_best_effort;
-    let shield_mode = ctrl.shield_mode_label;
-    let auto_clip = ctrl.auto_clear_clipboard;
-    let clip_secs = ctrl.clipboard_clear_secs;
-    let clip_secs_text = ctrl.clipboard_clear_secs_text;
-    let clip_countdown = ctrl.clipboard_countdown;
-    let auto_mask = ctrl.auto_mask_on_blur;
-    let split_parts = ctrl.split_copy_parts;
-    let vault_enc = ctrl.vault_encrypted;
-    let vault_unl = ctrl.vault_unlocked;
-    let vault_pw = ctrl.vault_pass_input;
-    let vault_pw2 = ctrl.vault_pass_confirm;
-    let extra_ent = ctrl.extra_entropy_text;
-
-    let c_shield = ctrl.clone();
-    let c_clip_toggle = ctrl.clone();
-    let c_clip_secs = ctrl.clone();
-    let c_clip_preset = ctrl.clone();
-    let c_clip_now = ctrl.clone();
-    let c_mask_toggle = ctrl.clone();
-    let c_split = ctrl.clone();
-    let c_enc = ctrl.clone();
-    let c_unl = ctrl.clone();
-    let c_lock_v = ctrl.clone();
-    let c_clr_ent = ctrl;
-
-    Card::new()
-        .icon(IconName::Shield)
-        .icon_tint(colors::accent())
-        .title("Privacy & Capture Shield")
-        .subtitle("OS capture guards, clipboard hygiene, encrypted vault & memory hardening")
-        .right(Badge::new(move || shield_mode.get()).tone(move || {
-            if shield_sup.get() && shield_sig.get() && !shield_be.get() {
-                Tone::Up
-            } else {
-                Tone::Warn
-            }
-        }))
-        .child(
-            Row::new(true)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text("Prevent Screenshots & Capture")
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text(privacy_shield::platform_support_note())
-                                .text_size(px(fs(11.0)))
-                                .text_color(colors::muted()),
-                        ),
-                )
-                .child(
-                    toggle()
-                        .value(move || shield_sig.get())
-                        .disabled(move || !shield_sup.get())
-                        .label(Some(SharedString::from("Prevent Screenshots")))
-                        .on_change(move |&enabled: &bool| {
-                            c_shield.set_privacy_shield(enabled);
-                        }),
-                ),
-        )
-        .child(
-            Row::new(false)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text(move || format!("Auto-Clear Clipboard ({}s)", clip_secs.get()))
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text(move || match clip_countdown.get() {
-                                Some(secs) => format!("Wiping copied secret in {secs}s"),
-                                None => {
-                                    "Clears copied seeds and private keys automatically".to_owned()
-                                }
-                            })
-                            .text_size(px(fs(11.0)))
-                            .text_color(colors::muted()),
-                        ),
-                )
-                .child(
-                    toggle()
-                        .value(move || auto_clip.get())
-                        .label(Some(SharedString::from("Auto-Clear Clipboard")))
-                        .on_change(move |&enabled: &bool| {
-                            c_clip_toggle.set_auto_clear_clipboard(enabled);
-                        }),
-                ),
-        )
-        .child(when(
-            move || auto_clip.get(),
-            move || {
-                let c_in = c_clip_secs.clone();
-                let mut preset_row = view().flex_row().items_center().gap(px(4.0));
-                for secs in [15u64, 30, 60, 120] {
-                    let c_p = c_clip_preset.clone();
-                    preset_row = preset_row.child(
-                        press()
-                            .label(Some(SharedString::from(format!("Set clipboard timer {secs}s"))))
-                            .on_press(move || c_p.set_clipboard_clear_secs(secs))
-                            .child(
-                                view()
-                                    .h(px(cs(26.0)))
-                                    .px(px(7.0))
-                                    .rounded(px(6.0))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .border_1()
-                                    .border_color(move || {
-                                        if clip_secs.get() == secs {
-                                            colors::accent()
-                                        } else {
-                                            colors::border()
-                                        }
-                                    })
-                                    .bg(move || {
-                                        if clip_secs.get() == secs {
-                                            colors::raised()
-                                        } else {
-                                            colors::surface()
-                                        }
-                                    })
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        text(format!("{secs}s"))
-                                            .app_class("font-mono")
-                                            .text_size(px(fs(11.0)))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if clip_secs.get() == secs {
-                                                    colors::accent()
-                                                } else {
-                                                    colors::muted()
-                                                }
-                                            }),
-                                    ),
-                            ),
-                    );
-                }
-
-                view()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(field_label("Delay (sec)"))
-                                    .child(
-                                        input()
-                                            .value(move || clip_secs_text.get())
-                                            .on_change(move |v: &str| {
-                                                c_in.set_clipboard_clear_secs_text(v.to_owned());
-                                            })
-                                            .placeholder("30")
-                                            .w(px(68.0))
-                                            .h(px(cs(28.0)))
-                                            .px(px(8.0))
-                                            .border_1()
-                                            .border_color(colors::border())
-                                            .rounded(px(6.0))
-                                            .border_curve(BorderCurve::Continuous)
-                                            .bg(colors::surface())
-                                            .text_size(px(fs(12.0)))
-                                            .text_color(colors::text()),
-                                    ),
-                            )
-                            .child(preset_row),
-                    )
-                    .child(when(
-                        move || {
-                            let raw = clip_secs_text.get();
-                            let trimmed = raw.trim();
-                            trimmed
-                                .parse::<u64>()
-                                .map(|n| {
-                                    !(MIN_CLIPBOARD_CLEAR_SECS..=MAX_CLIPBOARD_CLEAR_SECS)
-                                        .contains(&n)
-                                })
-                                .unwrap_or(true)
-                        },
-                        move || {
-                            text(move || {
-                                format!(
-                                    "Enter {MIN_CLIPBOARD_CLEAR_SECS}-{MAX_CLIPBOARD_CLEAR_SECS} seconds (currently {}s)",
-                                    clip_secs.get()
-                                )
-                            })
-                            .text_size(px(fs(10.5)))
-                            .text_color(colors::danger())
-                        },
-                    ))
-            },
-        ))
-        .child(
-            Row::new(false)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text("Auto-Mask on Window Unfocus")
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text("Hides globally and individually revealed secrets on blur")
-                                .text_size(px(fs(11.0)))
-                                .text_color(colors::muted()),
-                        ),
-                )
-                .child(
-                    toggle()
-                        .value(move || auto_mask.get())
-                        .label(Some(SharedString::from("Auto-Mask on Window Unfocus")))
-                        .on_change(move |&enabled: &bool| {
-                            c_mask_toggle.set_auto_mask_on_blur(enabled);
-                        }),
-                ),
-        )
-        .child(
-            view()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_t_color(colors::line())
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text("Sectioned Secret Copy (Global Default)")
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text("Split seeds/keys into P1..PN so you can copy parts out of order (override per item)")
-                                .text_size(px(fs(11.0)))
-                                .text_color(colors::muted()),
-                        ),
-                )
-                .child(
-                    segmented()
-                        .options(vec![
-                            Segment::new("Full"),
-                            Segment::new("3"),
-                            Segment::new("4"),
-                            Segment::new("5"),
-                            Segment::new("6"),
-                        ])
-                        .selected(move || {
-                            let cur = split_parts.get();
-                            ALLOWED_SPLIT_PARTS
-                                .iter()
-                                .position(|&p| p == cur)
-                                .unwrap_or(2) as u32
-                        })
-                        .on_change(move |&idx: &u32| {
-                            let parts = ALLOWED_SPLIT_PARTS
-                                .get(idx as usize)
-                                .copied()
-                                .unwrap_or(4);
-                            c_split.set_global_split_parts(parts);
-                        }),
-                ),
-        )
-        .child(when(
-            move || clip_countdown.get().is_some(),
-            move || {
-                let c = c_clip_now.clone();
-                Button::new("Clear Clipboard Now", move || c.clear_clipboard_now())
+                let c = c_req.clone();
+                Button::new("Reset Encrypted Vault", move || c.request_reset_vault())
                     .compact()
                     .icon(IconName::Trash)
-                    .variant(ButtonVariant::Secondary)
+                    .variant(ButtonVariant::Ghost)
             },
         ))
-        .child(
-            // Encrypted Vault at Rest (Argon2id 64 MiB + AES-256-GCM, ~128-bit PQ security)
-            view()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_t_color(colors::line())
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    text("Encrypted Vault at Rest (Argon2id + AES-256-GCM)")
-                                        .text_size(px(fs(12.5)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::text()),
-                                )
-                                .child(
-                                    text("Post-quantum-aligned 256-bit AEAD encryption for SQLite secrets + WAL scrub")
-                                        .text_size(px(fs(10.8)))
-                                        .text_color(colors::muted()),
-                                ),
-                        )
-                        .child(
-                            Badge::new(move || {
-                                if !vault_enc.get() {
-                                    "Plaintext"
-                                } else if vault_unl.get() {
-                                    "Unlocked"
-                                } else {
-                                    "Locked"
-                                }
-                            })
-                            .tone(move || {
-                                if !vault_enc.get() {
-                                    Tone::Neutral
-                                } else if vault_unl.get() {
-                                    Tone::Up
-                                } else {
-                                    Tone::Warn
-                                }
-                            }),
-                        ),
-                )
-                .child(when(
-                    move || !vault_enc.get(),
-                    move || {
-                        let c_enable = c_enc.clone();
-                        view()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                input()
-                                    .value(move || vault_pw.get())
-                                    .on_change(move |v: &str| vault_pw.set(v.to_owned()))
-                                    .masked(true)
-                                    .auto_correct(false)
-                                    .placeholder("New vault master password (>= 8 chars)")
-                                    .label("New vault master password")
-                                    .h(px(cs(34.0)))
-                                    .px(px(10.0))
-                                    .border_1()
-                                    .border_color(colors::border())
-                                    .rounded(px(s(radius::CONTROL)))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(colors::surface())
-                                    .text_size(px(fs(12.5)))
-                                    .text_color(colors::text()),
-                            )
-                            .child(
-                                input()
-                                    .value(move || vault_pw2.get())
-                                    .on_change(move |v: &str| vault_pw2.set(v.to_owned()))
-                                    .masked(true)
-                                    .auto_correct(false)
-                                    .placeholder("Confirm vault master password")
-                                    .label("Confirm vault master password")
-                                    .h(px(cs(34.0)))
-                                    .px(px(10.0))
-                                    .border_1()
-                                    .border_color(colors::border())
-                                    .rounded(px(s(radius::CONTROL)))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(colors::surface())
-                                    .text_size(px(fs(12.5)))
-                                    .text_color(colors::text()),
-                            )
-                            .child(
-                                Button::new("Encrypt Vault (AES-256-GCM)", move || {
-                                    c_enable.enable_vault_encryption();
-                                })
-                                .compact()
-                                .icon(IconName::Lock)
-                                .variant(ButtonVariant::Accent),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || vault_enc.get() && !vault_unl.get(),
-                    move || {
-                        let c_u = c_unl.clone();
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                view().flex_1().min_w(px(0.0)).child(
-                                    input()
-                                        .value(move || vault_pw.get())
-                                        .on_change(move |v: &str| vault_pw.set(v.to_owned()))
-                                        .masked(true)
-                                        .auto_correct(false)
-                                        .placeholder("Enter vault master password")
-                                        .label("Unlock vault password")
-                                        .h(px(cs(34.0)))
-                                        .px(px(10.0))
-                                        .border_1()
-                                        .border_color(colors::border())
-                                        .rounded(px(s(radius::CONTROL)))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(colors::surface())
-                                        .text_size(px(fs(12.5)))
-                                        .text_color(colors::text()),
-                                ),
-                            )
-                            .child(
-                                Button::new("Unlock Vault", move || c_u.unlock_vault())
-                                    .compact()
-                                    .icon(IconName::Key)
-                                    .variant(ButtonVariant::Accent),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || vault_enc.get() && vault_unl.get(),
-                    move || {
-                        let c_l = c_lock_v.clone();
-                        Button::new("Lock Vault Now", move || c_l.lock_vault())
-                            .compact()
-                            .icon(IconName::Lock)
-                            .variant(ButtonVariant::Secondary)
-                    },
-                )),
-        )
-        .child(
-            // Extra User Entropy Mixing via HKDF-SHA512 (RAM-only, never persisted)
-            view()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_t_color(colors::line())
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(field_label("Extra User Entropy (HKDF-SHA512, RAM-Only)"))
-                        .child(when(
-                            move || !extra_ent.get().is_empty(),
-                            move || {
-                                let c = c_clr_ent.clone();
-                                Button::new("Clear", move || c.clear_extra_entropy())
-                                    .compact()
-                                    .variant(ButtonVariant::Ghost)
-                            },
-                        )),
-                )
-                .child(
-                    input()
-                        .value(move || extra_ent.get())
-                        .on_change(move |v: &str| extra_ent.set(v.to_owned()))
-                        .masked(true)
-                        .auto_correct(false)
-                        .placeholder("Optional dice rolls, hex, or hardware noise...")
-                        .label("Extra user entropy")
-                        .h(px(cs(34.0)))
-                        .px(px(10.0))
-                        .border_1()
-                        .border_color(colors::border())
-                        .rounded(px(s(radius::CONTROL)))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(colors::surface())
-                        .text_size(px(fs(12.5)))
-                        .text_color(colors::text()),
-                )
-                .child(
-                    text("Mixed with OS CSPRNG via HKDF-SHA512 (never weakens OS RNG, never saved to disk, wiped on Lock).")
-                        .text_size(px(fs(10.6)))
-                        .text_color(colors::faint()),
-                ),
-        )
-        .child(
-            // Cross-Platform OS Hardening Active Summary
-            view()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_t_color(colors::line())
-                .flex_col()
-                .gap(px(4.0))
-                .child(field_label("Active OS & Forensic Hardening"))
-                .child(
-                    text(os_hardening::clipboard_hardening_note())
-                        .text_size(px(fs(10.8)))
-                        .text_color(colors::muted()),
-                )
-                .child(
-                    text(os_hardening::memory_hardening_note())
-                        .text_size(px(fs(10.8)))
-                        .text_color(colors::muted()),
-                ),
-        )
+        .child(when(
+            move || confirm_reset.get(),
+            move || {
+                let c_confirm = c_ok.clone();
+                let c_cancel = c_no.clone();
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("Confirm Reset Vault", move || {
+                            c_confirm.confirm_reset_vault_now();
+                        })
+                        .compact()
+                        .icon(IconName::Trash)
+                        .variant(ButtonVariant::Danger),
+                    )
+                    .child(
+                        Button::new("Cancel", move || {
+                            c_cancel.cancel_reset_vault();
+                        })
+                        .compact()
+                        .variant(ButtonVariant::Ghost),
+                    )
+            },
+        ))
 }
 
 fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
@@ -2961,7 +2793,7 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
 
     view()
         .flex_1()
-        .min_w(px(0.0))
+        .min_w(px(s(108.0)))
         .flex_col()
         .items_center()
         .gap(px(5.0))
@@ -2984,7 +2816,18 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
                 colors::surface()
             }
         })
+        .cursor(Cursor::Pointer)
+        .hover(|st| st.bg(colors::raised()))
+        .focus_visible(|st| {
+            st.outline(px(2.0))
+                .outline_color(colors::accent())
+                .outline_offset(px(2.0))
+        })
         .role(AccessibilityRole::Button)
+        .accessibility_state(move || AccessibilityState {
+            selected: active_theme_sig.get() == theme,
+            ..AccessibilityState::default()
+        })
         .label(theme.label())
         .tooltip(styled_tooltip(theme.label(), theme.summary(), None))
         .on_press(move || ctrl.set_theme(theme))
@@ -2992,7 +2835,7 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
             // Mini theme palette swatch showing background, card surface, and signature accent
             view()
                 .w_full()
-                .h(px(22.0))
+                .h(px(24.0))
                 .px(px(6.0))
                 .rounded(px(6.0))
                 .border_1()
@@ -3020,17 +2863,33 @@ fn theme_tile(ctrl: AppController, theme: AppTheme) -> impl IntoElement {
                 ),
         )
         .child(
-            text(theme.label())
-                .number_of_lines(1)
-                .text_size(px(fs(11.0)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active_theme_sig.get() == theme {
-                        colors::text()
-                    } else {
-                        colors::muted()
-                    }
-                }),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(s(4.0)))
+                .child(when(
+                    move || active_theme_sig.get() == theme,
+                    move || {
+                        icon()
+                            .name(IconName::Check)
+                            .size(s(11.0))
+                            .tint(Tint::from(colors::accent()))
+                    },
+                ))
+                .child(
+                    text(theme.label())
+                        .number_of_lines(1)
+                        .text_size(px(fs(11.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active_theme_sig.get() == theme {
+                                colors::text()
+                            } else {
+                                colors::muted()
+                            }
+                        }),
+                ),
         )
 }
 
@@ -3354,7 +3213,7 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
 
     view()
         .flex_1()
-        .min_w(px(0.0))
+        .min_w(px(s(200.0)))
         .flex_col()
         .gap(px(5.0))
         .p(px(8.0))
@@ -3375,7 +3234,18 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
                 colors::surface()
             }
         })
+        .cursor(Cursor::Pointer)
+        .hover(|st| st.bg(colors::raised()))
+        .focus_visible(|st| {
+            st.outline(px(2.0))
+                .outline_color(colors::accent())
+                .outline_offset(px(2.0))
+        })
         .role(AccessibilityRole::Button)
+        .accessibility_state(move || AccessibilityState {
+            selected: active_sig.get() == style,
+            ..AccessibilityState::default()
+        })
         .label(style.label())
         .tooltip(styled_tooltip(style.label(), style.summary(), None))
         .on_press(move || ctrl.set_header_style(style))
@@ -3414,6 +3284,7 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
                 .gap(px(4.0))
                 .child(
                     text(style.label())
+                        .flex_1()
                         .number_of_lines(1)
                         .text_size(px(fs(11.5)))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -3424,7 +3295,16 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
                                 colors::muted()
                             }
                         }),
-                ),
+                )
+                .child(when(
+                    move || active_sig.get() == style,
+                    move || {
+                        icon()
+                            .name(IconName::Check)
+                            .size(s(12.0))
+                            .tint(Tint::from(colors::accent()))
+                    },
+                )),
         )
         .child(
             text(cap_badge)
@@ -3439,33 +3319,376 @@ fn header_style_tile(ctrl: AppController, style: HeaderStyle) -> impl IntoElemen
         )
 }
 
-fn header_layout_card(ctrl: AppController) -> impl IntoElement {
+/// Quiet-patterned grouped settings card (`s1dashu/quiet-md` `src/design/rows.rs`): optional
+/// muted section caption above a single rounded surface card whose rows are separated by crisp
+/// 1px hairlines.
+fn quiet_group(
+    caption: Option<&'static str>,
+    caption_right: Option<AnyElement>,
+    rows: Vec<AnyElement>,
+) -> impl IntoElement {
+    let count = rows.len();
+    let frame_light = [BoxShadow {
+        offset_x: px(0.0),
+        offset_y: px(1.0),
+        blur: px(2.0),
+        spread: px(0.0),
+        color: rgb_a(0x0f172a, 0.05).to_packed(),
+        inset: false,
+    }];
+    let frame_dark = [BoxShadow {
+        offset_x: px(0.0),
+        offset_y: px(1.0),
+        blur: px(3.0),
+        spread: px(0.0),
+        color: rgb_a(0x000000, 0.28).to_packed(),
+        inset: false,
+    }];
+    let mut card = view()
+        .w_full()
+        .flex_col()
+        .bg(colors::surface())
+        .rounded(px(s(12.0)))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(colors::border())
+        .adaptive_shadow(frame_light, frame_dark)
+        .overflow_hidden();
+
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        card = card.child(row_el);
+        if idx + 1 < count {
+            card = card.child(view().w_full().h(px(1.0)).bg(colors::line()));
+        }
+    }
+
+    let mut wrapper = view().w_full().flex_col().gap(px(s(8.0)));
+    if caption.is_some() || caption_right.is_some() {
+        let mut head = view()
+            .w_full()
+            .px(px(s(4.0)))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2();
+        if let Some(title) = caption {
+            head = head.child(
+                text(title)
+                    .text_size(px(fs(12.5)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors::muted()),
+            );
+        }
+        if let Some(right) = caption_right {
+            head = head.child(right);
+        }
+        wrapper = wrapper.child(head);
+    }
+    wrapper.child(card)
+}
+
+/// Quiet-patterned horizontal settings row (`Item`): title + optional calm description on the left,
+/// control pinned cleanly on the right.
+fn quiet_row(
+    title: impl IntoReactive<SharedString>,
+    description: Option<AnyElement>,
+    control: impl IntoElement,
+) -> AnyElement {
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(s(3.0)))
+        .child(
+            text(title)
+                .text_size(px(fs(13.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text()),
+        );
+    if let Some(desc) = description {
+        left = left.child(desc);
+    }
+
+    view()
+        .w_full()
+        .px(px(s(16.0)))
+        .py(px(s(13.0)))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(s(14.0)))
+        .child(left)
+        .child(
+            view()
+                .flex_shrink_0()
+                .max_w(percentage(1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(s(8.0)))
+                .child(control),
+        )
+        .into_element()
+}
+
+/// Quiet-patterned stacked settings row for visual grids, inputs, and rich controls that need full
+/// card width beneath their title, description, and optional right-aligned badge/actions.
+fn quiet_stacked_row(
+    title: impl IntoReactive<SharedString>,
+    description: Option<AnyElement>,
+    right_extra: Option<AnyElement>,
+    body: impl IntoElement,
+) -> AnyElement {
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(s(3.0)))
+        .child(
+            text(title)
+                .text_size(px(fs(13.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text()),
+        );
+    if let Some(desc) = description {
+        left = left.child(desc);
+    }
+
+    let mut head = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(s(10.0)))
+        .child(left);
+    if let Some(right) = right_extra {
+        head = head.child(view().flex_shrink_0().max_w(percentage(1.0)).child(right));
+    }
+
+    view()
+        .w_full()
+        .px(px(s(16.0)))
+        .py(px(s(13.0)))
+        .flex_col()
+        .gap(px(s(10.0)))
+        .child(head)
+        .child(body)
+        .into_element()
+}
+
+/// Quiet-style muted description text element for [`quiet_row`] and [`quiet_stacked_row`].
+fn quiet_desc(copy: impl IntoReactive<SharedString>) -> Option<AnyElement> {
+    Some(
+        text(copy)
+            .text_size(px(fs(11.5)))
+            .text_color(colors::muted())
+            .into_element(),
+    )
+}
+
+/// Sidebar navigation icon mapping for Quiet-style Settings pages.
+const fn settings_tab_icon(tab: SettingsTab) -> IconName {
+    match tab {
+        SettingsTab::LayoutAndTheme => IconName::PanelLeft,
+        SettingsTab::Animations => IconName::Search,
+        SettingsTab::Privacy => IconName::Shield,
+        SettingsTab::Hardware => IconName::Cpu,
+        SettingsTab::About => IconName::Info,
+    }
+}
+
+/// Tactile Dock / Undock button that switches Settings seamlessly between a standalone desktop
+/// window and an in-window docked panel.
+fn settings_dock_toggle_button(ctrl: AppController, is_undocked: bool) -> impl IntoElement {
+    let c = ctrl;
+    if is_undocked {
+        view()
+            .tooltip(styled_tooltip(
+                "Dock Settings",
+                "Attach Settings inside the main Ecclesia Vanity window",
+                None,
+            ))
+            .child(
+                Button::new("Dock", move || c.set_settings_undocked(false))
+                    .compact()
+                    .icon(IconName::PanelRight)
+                    .variant(ButtonVariant::Secondary),
+            )
+    } else {
+        view()
+            .tooltip(styled_tooltip(
+                "Undock Settings",
+                "Pop Settings out into its own standalone desktop window",
+                None,
+            ))
+            .child(
+                Button::new("Undock", move || c.set_settings_undocked(true))
+                    .compact()
+                    .icon(IconName::PopOut)
+                    .variant(ButtonVariant::Secondary),
+            )
+    }
+}
+
+/// Quiet-style Settings sidebar pill row (`ROW_H = 32pt`, `ROW_R = 9pt`) with left active accent
+/// bar, hover wash, keyboard focus ring, and semantic `selected` accessibility state.
+fn quiet_settings_nav_row(ctrl: AppController, tab: SettingsTab) -> impl IntoElement {
+    let active_tab = ctrl.settings_tab;
+    let icon_glyph = settings_tab_icon(tab);
+
+    press()
+        .role(super::controls::PressRole::Tab)
+        .label(Some(SharedString::from(tab.label())))
+        .on_press(move || active_tab.set(tab))
+        .child(
+            view()
+                .w_full()
+                .h(px(cs(32.0)))
+                .pl(px(s(5.0)))
+                .pr(px(s(8.0)))
+                .rounded(px(s(9.0)))
+                .border_curve(BorderCurve::Continuous)
+                .border_1()
+                .border_color(move || {
+                    if active_tab.get() == tab {
+                        colors::border()
+                    } else {
+                        colors::background()
+                    }
+                })
+                .bg(move || {
+                    if active_tab.get() == tab {
+                        colors::raised()
+                    } else {
+                        colors::background()
+                    }
+                })
+                .hover(|st| st.bg(colors::surface()))
+                .accessibility_state(move || AccessibilityState {
+                    selected: active_tab.get() == tab,
+                    ..AccessibilityState::default()
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(s(7.0)))
+                .child(
+                    view()
+                        .w(px(s(3.0)))
+                        .h(px(s(15.0)))
+                        .rounded(px(s(2.0)))
+                        .flex_shrink_0()
+                        .bg(move || {
+                            if active_tab.get() == tab {
+                                colors::accent()
+                            } else {
+                                colors::background()
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .w(px(s(20.0)))
+                        .h(px(s(20.0)))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(icon().name(icon_glyph).size(s(15.5)).tint(move || {
+                            Tint::from(if active_tab.get() == tab {
+                                colors::accent()
+                            } else {
+                                colors::muted()
+                            })
+                        })),
+                )
+                .child(
+                    text(tab.label())
+                        .flex_1()
+                        .number_of_lines(1)
+                        .text_size(px(fs(12.8)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active_tab.get() == tab {
+                                colors::text()
+                            } else {
+                                colors::muted()
+                            }
+                        }),
+                ),
+        )
+}
+
+/// Quiet-patterned `Layout & Theme` page: Window & Titlebar, Theme & App Icon (4 Dark + 4 Light),
+/// and Display & Font Scale + Address Display Font.
+fn settings_layout_and_theme_page(ctrl: AppController) -> impl IntoElement {
     let header_sig = ctrl.header_style;
     let width_sig = ctrl.sidebar_width;
+    let undocked_sig = ctrl.settings_undocked;
     let c_reset_w = ctrl.clone();
+    let c_dock_seg = ctrl.clone();
 
-    Card::new()
-        .icon(IconName::PanelLeft)
-        .icon_tint(colors::accent())
-        .title("Header & Titlebar Style")
-        .subtitle(
-            "Switch live between all 4 merged titlebar designs (each includes a fixed 2 cm drag zone left of -, [], x)",
-        )
-        .right(Badge::new(move || header_sig.get().badge()).tone(Tone::Accent))
-        .child(
+    let theme_sig = ctrl.theme;
+    let icon_sig = ctrl.app_icon;
+    let icon_follow_sig = ctrl.app_icon_follow_theme;
+    let icon_dark_sig = ctrl.app_icon_dark_variant;
+    let c_icon_follow = ctrl.clone();
+    let c_icon_variant = ctrl.clone();
+
+    let ui_pct = ctrl.ui_scale_percent;
+    let ui_text = ctrl.ui_scale_text;
+    let font_pct = ctrl.font_scale_percent;
+    let font_text = ctrl.font_scale_text;
+    let c_ui_dec = ctrl.clone();
+    let c_ui_inc = ctrl.clone();
+    let c_ui_sub = ctrl.clone();
+    let c_ui_apply = ctrl.clone();
+    let c_ui_preset = ctrl.clone();
+    let c_font_dec = ctrl.clone();
+    let c_font_inc = ctrl.clone();
+    let c_font_sub = ctrl.clone();
+    let c_font_apply = ctrl.clone();
+    let c_font_preset = ctrl.clone();
+    let c_reset_all = ctrl.clone();
+
+    let addr_font_sig = ctrl.address_font;
+    let sys_fonts_sig = ctrl.system_fonts;
+    let c_addr_font_sel = ctrl.clone();
+    let c_addr_font_refresh = ctrl.clone();
+    let c_addr_font_reset = ctrl.clone();
+    let c_addr_font_trig = ctrl.clone();
+    let c_addr_font_prev = ctrl.clone();
+    let c_addr_font_confusable = ctrl.clone();
+
+    // Group 1: Window & Titlebar
+    let mut window_rows = vec![
+        quiet_stacked_row(
+            "Header & Titlebar Style",
+            quiet_desc(
+                "Switch live between all 4 merged titlebar designs (each includes a fixed 2 cm drag zone left of -, [], x).",
+            ),
+            Some(
+                Badge::new(move || header_sig.get().badge())
+                    .tone(Tone::Accent)
+                    .into_element(),
+            ),
             view()
                 .flex_col()
                 .gap_2()
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .gap_2()
                         .child(header_style_tile(ctrl.clone(), HeaderStyle::UnifiedStudio))
-                        .child(header_style_tile(ctrl.clone(), HeaderStyle::FullHeightSplit)),
+                        .child(header_style_tile(
+                            ctrl.clone(),
+                            HeaderStyle::FullHeightSplit,
+                        )),
                 )
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .gap_2()
                         .child(header_style_tile(ctrl.clone(), HeaderStyle::TwoLineBrand))
                         .child(header_style_tile(
@@ -3473,62 +3696,196 @@ fn header_layout_card(ctrl: AppController) -> impl IntoElement {
                             HeaderStyle::SlimCaptionBrand,
                         )),
                 ),
-        )
-        .child(
-            Row::new(false)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text(move || {
-                                format!("Sidebar Width ({}px)", width_sig.get())
-                            })
-                            .text_size(px(fs(12.0)))
+        ),
+        quiet_row(
+            move || format!("Sidebar Width ({}px)", width_sig.get()),
+            quiet_desc(
+                "Drag the vertical border between configuration sidebar and results to resize smoothly.",
+            ),
+            Button::new(format!("Reset ({DEFAULT_SIDEBAR_WIDTH}px)"), move || {
+                c_reset_w.reset_sidebar_width();
+            })
+            .compact()
+            .variant(ButtonVariant::Secondary)
+            .disabled(move || width_sig.get() == DEFAULT_SIDEBAR_WIDTH),
+        ),
+    ];
+
+    if os().is_desktop() {
+        window_rows.push(quiet_row(
+            "Settings Window Placement",
+            quiet_desc(
+                "Pop Settings out into its own standalone desktop window or dock it inside the main window.",
+            ),
+            segmented()
+                .options(vec![Segment::new("Standalone"), Segment::new("Docked")])
+                .selected(move || u32::from(!undocked_sig.get()))
+                .on_change(move |&idx: &u32| {
+                    c_dock_seg.set_settings_undocked(idx == 0);
+                }),
+        ));
+    }
+
+    // Group 2: Theme & App Icon (4 Dark + 4 Light themes + Start Menu / Taskbar icon picker)
+    let mut dark_theme_row = view().flex_row().flex_wrap().gap_2();
+    for theme in AppTheme::ALL_DARK {
+        dark_theme_row = dark_theme_row.child(theme_tile(ctrl.clone(), theme));
+    }
+    let mut light_theme_row = view().flex_row().flex_wrap().gap_2();
+    for theme in AppTheme::ALL_LIGHT {
+        light_theme_row = light_theme_row.child(theme_tile(ctrl.clone(), theme));
+    }
+
+    let mut icon_row_top = view().flex_row().flex_wrap().gap_2();
+    let mut icon_row_bot = view().flex_row().flex_wrap().gap_2();
+    for (idx, style) in AppIconStyle::ALL.into_iter().enumerate() {
+        let c_pick = ctrl.clone();
+        let c_img = ctrl.clone();
+        let tile = view()
+            .flex_1()
+            .min_w(px(s(108.0)))
+            .flex_col()
+            .items_center()
+            .gap(px(s(5.0)))
+            .px(px(s(4.0)))
+            .py(px(s(7.0)))
+            .rounded(px(s(radius::CONTROL)))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(move || {
+                if icon_sig.get() == style {
+                    colors::accent()
+                } else {
+                    colors::border()
+                }
+            })
+            .bg(move || {
+                if icon_sig.get() == style {
+                    colors::raised()
+                } else {
+                    colors::surface()
+                }
+            })
+            .cursor(Cursor::Pointer)
+            .hover(|st| st.bg(colors::raised()))
+            .focus_visible(|st| {
+                st.outline(px(2.0))
+                    .outline_color(colors::accent())
+                    .outline_offset(px(2.0))
+            })
+            .role(AccessibilityRole::Button)
+            .accessibility_state(move || AccessibilityState {
+                selected: icon_sig.get() == style,
+                ..AccessibilityState::default()
+            })
+            .label(style.label())
+            .on_press(move || c_pick.set_app_icon(style))
+            .child(
+                image(move || style.data_uri(c_img.effective_icon_dark()))
+                    .w(px(s(42.0)))
+                    .h(px(s(42.0)))
+                    .rounded(px(s(9.0)))
+                    .object_fit(ResizeMode::Contain),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(s(3.0)))
+                    .child(when(
+                        move || icon_sig.get() == style,
+                        move || {
+                            icon()
+                                .name(IconName::Check)
+                                .size(s(10.5))
+                                .tint(Tint::from(colors::accent()))
+                        },
+                    ))
+                    .child(
+                        text(style.short_label())
+                            .text_size(px(fs(10.5)))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::text()),
-                        )
-                        .child(
-                            text(
-                                "Drag the vertical border between sidebar and results to resize smoothly",
-                            )
-                            .text_size(px(fs(11.0)))
-                            .text_color(colors::muted()),
-                        ),
+                            .text_color(move || {
+                                if icon_sig.get() == style {
+                                    colors::text()
+                                } else {
+                                    colors::muted()
+                                }
+                            }),
+                    ),
+            );
+        if idx < 4 {
+            icon_row_top = icon_row_top.child(tile);
+        } else {
+            icon_row_bot = icon_row_bot.child(tile);
+        }
+    }
+
+    let theme_rows = vec![
+        quiet_stacked_row(
+            "Color Theme",
+            quiet_desc(
+                "8 curated themes: 4 Dark and 4 Light (including Quiet Dark and Quiet Light).",
+            ),
+            Some(
+                Badge::new(move || theme_sig.get().label())
+                    .tone(Tone::Accent)
+                    .into_element(),
+            ),
+            view()
+                .flex_col()
+                .gap(px(s(8.0)))
+                .child(field_label("Dark Themes (4)"))
+                .child(dark_theme_row)
+                .child(field_label("Light Themes (4)"))
+                .child(light_theme_row),
+        ),
+        quiet_row(
+            "Switch app icon with Light / Dark mode",
+            quiet_desc(move || {
+                if icon_follow_sig.get() {
+                    "App icon automatically switches between Dark and Light artwork with your theme."
+                } else {
+                    "Off: app icon stays fixed when switching themes (pick Dark or Light artwork below)."
+                }
+            }),
+            toggle()
+                .value(move || icon_follow_sig.get())
+                .label(Some(SharedString::from(
+                    "Switch app icon with Light / Dark mode",
+                )))
+                .on_change(move |&enabled: &bool| {
+                    c_icon_follow.set_app_icon_follow_theme(enabled);
+                }),
+        ),
+        quiet_stacked_row(
+            "App Icon Style",
+            quiet_desc("Updates running windows, Start Menu, and Pinned Taskbar shortcuts live."),
+            Some(
+                when(
+                    move || !icon_follow_sig.get(),
+                    move || {
+                        let c_var = c_icon_variant.clone();
+                        segmented()
+                            .options(vec![Segment::new("Dark Icon"), Segment::new("Light Icon")])
+                            .selected(move || u32::from(!icon_dark_sig.get()))
+                            .on_change(move |&idx: &u32| {
+                                c_var.set_app_icon_dark_variant(idx == 0);
+                            })
+                    },
                 )
-                .child(
-                    Button::new(format!("Reset ({DEFAULT_SIDEBAR_WIDTH}px)"), move || {
-                        c_reset_w.reset_sidebar_width();
-                    })
-                    .compact()
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(move || width_sig.get() == DEFAULT_SIDEBAR_WIDTH),
-                ),
-        )
-}
+                .into_element(),
+            ),
+            view()
+                .flex_col()
+                .gap_2()
+                .child(icon_row_top)
+                .child(icon_row_bot),
+        ),
+    ];
 
-fn display_scale_card(ctrl: AppController) -> impl IntoElement {
-    let ui_pct = ctrl.ui_scale_percent;
-    let ui_text = ctrl.ui_scale_text;
-    let font_pct = ctrl.font_scale_percent;
-    let font_text = ctrl.font_scale_text;
-
-    let c_ui_dec = ctrl.clone();
-    let c_ui_inc = ctrl.clone();
-    let c_ui_sub = ctrl.clone();
-    let c_ui_apply = ctrl.clone();
-    let c_ui_preset = ctrl.clone();
-
-    let c_font_dec = ctrl.clone();
-    let c_font_inc = ctrl.clone();
-    let c_font_sub = ctrl.clone();
-    let c_font_apply = ctrl.clone();
-    let c_font_preset = ctrl.clone();
-
-    let c_reset_all = ctrl;
-
+    // Group 3: Display & Font Scale + Address Display Font
     let mut ui_presets = view().flex_row().flex_wrap().items_center().gap(px(s(4.0)));
     for pct in [80u16, 90, 100, 110, 125, 150] {
         let c_p = c_ui_preset.clone();
@@ -3623,44 +3980,16 @@ fn display_scale_card(ctrl: AppController) -> impl IntoElement {
         );
     }
 
-    Card::new()
-        .icon(IconName::Settings)
-        .icon_tint(colors::accent())
-        .title("Display & Font Scale")
-        .subtitle(
-            "Scale the overall app UI (including fonts) or tune overall font size independently",
-        )
-        .right(
-            Badge::new(move || {
-                let u = ui_pct.get();
-                let f = font_pct.get();
-                format!("UI {u}% | Text {}%", effective_text_percent(u, f))
-            })
-            .tone(Tone::Accent),
-        )
-        .child(
-            // Overall App UI Scale (%)
+    let display_rows = vec![
+        quiet_stacked_row(
+            move || format!("Overall App UI Scale ({}%)", ui_pct.get()),
+            quiet_desc(
+                "Scales controls, layout chrome, spacing, icons, and fonts proportionally (70%-200%).",
+            ),
+            None,
             view()
                 .flex_col()
                 .gap(px(s(6.0)))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(s(1.0)))
-                        .child(
-                            text(move || format!("Overall App UI Scale ({}%)", ui_pct.get()))
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text(
-                                "Scales controls, layout chrome, spacing, icons, and fonts proportionally (70%-200%)",
-                            )
-                            .text_size(px(fs(11.0)))
-                            .text_color(colors::muted()),
-                        ),
-                )
                 .child(
                     view()
                         .flex_row()
@@ -3732,33 +4061,16 @@ fn display_scale_card(ctrl: AppController) -> impl IntoElement {
                         .text_color(colors::warn())
                     },
                 )),
-        )
-        .child(
-            // Overall App Font Scale (%)
+        ),
+        quiet_stacked_row(
+            move || format!("Overall App Font Scale ({}%)", font_pct.get()),
+            quiet_desc(
+                "Adjusts all text sizes independently on top of the overall UI scale (70%-200%).",
+            ),
+            None,
             view()
-                .pt(px(s(8.0)))
-                .border_t_1()
-                .border_t_color(colors::line())
                 .flex_col()
                 .gap(px(s(6.0)))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(s(1.0)))
-                        .child(
-                            text(move || format!("Overall App Font Scale ({}%)", font_pct.get()))
-                                .text_size(px(fs(12.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::text()),
-                        )
-                        .child(
-                            text(
-                                "Adjusts all text sizes independently on top of the overall UI scale (70%-200%)",
-                            )
-                            .text_size(px(fs(11.0)))
-                            .text_color(colors::muted()),
-                        ),
-                )
                 .child(
                     view()
                         .flex_row()
@@ -3832,192 +4144,258 @@ fn display_scale_card(ctrl: AppController) -> impl IntoElement {
                         .text_color(colors::warn())
                     },
                 )),
-        )
-        .child(
-            Row::new(false)
-                .child(
-                    text(move || {
-                        let u = ui_pct.get();
-                        let f = font_pct.get();
-                        format!(
-                            "Effective text size: {}% ({u}% UI x {f}% Font)",
-                            effective_text_percent(u, f)
-                        )
-                    })
-                    .flex_1()
-                    .text_size(px(fs(11.0)))
-                    .text_color(colors::faint()),
+        ),
+        quiet_row(
+            "Effective Text Size",
+            quiet_desc(move || {
+                let u = ui_pct.get();
+                let f = font_pct.get();
+                format!(
+                    "Active composition: {}% ({u}% UI x {f}% Font).",
+                    effective_text_percent(u, f)
                 )
-                .child(
-                    Button::new("Reset Scales (100%)", move || {
-                        c_reset_all.reset_display_scales();
-                    })
-                    .compact()
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(move || {
-                        ui_pct.get() == DEFAULT_UI_SCALE_PERCENT
-                            && font_pct.get() == DEFAULT_FONT_SCALE_PERCENT
-                    }),
-                ),
-        )
-}
-
-fn theme_and_icon_card(ctrl: AppController) -> impl IntoElement {
-    let theme_sig = ctrl.theme;
-    let icon_sig = ctrl.app_icon;
-    let icon_follow_sig = ctrl.app_icon_follow_theme;
-    let icon_dark_sig = ctrl.app_icon_dark_variant;
-    let c_icon_follow = ctrl.clone();
-    let c_icon_variant = ctrl.clone();
-
-    let mut dark_theme_row = view().flex_row().gap_2();
-    for theme in AppTheme::ALL_DARK {
-        dark_theme_row = dark_theme_row.child(theme_tile(ctrl.clone(), theme));
-    }
-
-    let mut light_theme_row = view().flex_row().gap_2();
-    for theme in AppTheme::ALL_LIGHT {
-        light_theme_row = light_theme_row.child(theme_tile(ctrl.clone(), theme));
-    }
-
-    let mut row_top = view().flex_row().gap_2();
-    let mut row_bot = view().flex_row().gap_2();
-
-    for (idx, style) in AppIconStyle::ALL.into_iter().enumerate() {
-        let c_pick = ctrl.clone();
-        let c_img = ctrl.clone();
-        let tile = view()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_col()
-            .items_center()
-            .gap(px(s(5.0)))
-            .px(px(s(4.0)))
-            .py(px(s(7.0)))
-            .rounded(px(s(radius::CONTROL)))
-            .border_curve(BorderCurve::Continuous)
-            .border_1()
-            .border_color(move || {
-                if icon_sig.get() == style {
-                    colors::accent()
-                } else {
-                    colors::border()
-                }
+            }),
+            Button::new("Reset Scales (100%)", move || {
+                c_reset_all.reset_display_scales();
             })
-            .bg(move || {
-                if icon_sig.get() == style {
-                    colors::raised()
-                } else {
-                    colors::surface()
-                }
-            })
-            .role(AccessibilityRole::Button)
-            .label(style.label())
-            .on_press(move || c_pick.set_app_icon(style))
-            .child(
-                image(move || style.data_uri(c_img.effective_icon_dark()))
-                    .w(px(s(42.0)))
-                    .h(px(s(42.0)))
-                    .rounded(px(s(9.0)))
-                    .object_fit(ResizeMode::Contain),
-            )
-            .child(
-                text(style.short_label())
-                    .text_size(px(fs(10.5)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if icon_sig.get() == style {
-                            colors::text()
-                        } else {
-                            colors::muted()
-                        }
-                    }),
-            );
-
-        if idx < 4 {
-            row_top = row_top.child(tile);
-        } else {
-            row_bot = row_bot.child(tile);
-        }
-    }
-
-    Card::new()
-        .icon(IconName::Moon)
-        .icon_tint(colors::info())
-        .title("Theme & App Icon")
-        .subtitle("6 Themes (3 Dark, 3 Light) and live Start Menu / Taskbar app icon")
-        .right(Badge::new(move || theme_sig.get().label()).tone(Tone::Accent))
-        .child(field_label("Dark Themes (3)"))
-        .child(dark_theme_row)
-        .child(field_label("Light Themes (3)"))
-        .child(light_theme_row)
-        .child(
+            .compact()
+            .variant(ButtonVariant::Secondary)
+            .disabled(move || {
+                ui_pct.get() == DEFAULT_UI_SCALE_PERCENT
+                    && font_pct.get() == DEFAULT_FONT_SCALE_PERCENT
+            }),
+        ),
+        quiet_stacked_row(
+            "Address Display Font",
+            quiet_desc(move || {
+                let list = sys_fonts_sig.get();
+                let mono = list.iter().filter(|f| f.monospaced).count();
+                format!(
+                    "Pick any installed system font for wallet addresses ({} detected, {} monospace).",
+                    list.len(),
+                    mono
+                )
+            }),
+            Some(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(s(4.0)))
+                    .child(
+                        Button::new("Refresh", move || {
+                            c_addr_font_refresh.refresh_system_fonts();
+                        })
+                        .compact()
+                        .icon(IconName::Refresh)
+                        .variant(ButtonVariant::Ghost),
+                    )
+                    .child(
+                        Button::new("Reset Font", move || {
+                            c_addr_font_reset.reset_address_font();
+                        })
+                        .compact()
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(move || addr_font_sig.get().is_empty()),
+                    )
+                    .into_element(),
+            ),
             view()
-                .pt(px(s(6.0)))
-                .border_t_1()
-                .border_t_color(colors::line())
                 .flex_col()
-                .gap_2()
-                .child(field_label(
-                    "App Icon Style (updates Start Menu & Pinned Taskbar)",
-                ))
+                .gap(px(s(8.0)))
                 .child(
-                    Row::new(true)
-                        .child(
+                    select()
+                        .items(move || {
+                            let fonts = sys_fonts_sig.get();
+                            let active = addr_font_sig.get();
+                            let mut items = Vec::with_capacity(fonts.len() + 2);
+                            items.push(
+                                SelectItem::new(
+                                    SYSTEM_DEFAULT_FONT_ID,
+                                    "System Default (Monospace)",
+                                )
+                                .group("Default"),
+                            );
+                            if !active.is_empty()
+                                && !fonts
+                                    .iter()
+                                    .any(|f| f.family.eq_ignore_ascii_case(&active))
+                            {
+                                items.push(
+                                    SelectItem::new(
+                                        active.clone(),
+                                        format!("{active} (Saved - fallback active)"),
+                                    )
+                                    .group("Default"),
+                                );
+                            }
+                            for entry in fonts {
+                                let group = if entry.monospaced {
+                                    "Monospace (Recommended)"
+                                } else {
+                                    "All System Fonts"
+                                };
+                                items.push(
+                                    SelectItem::new(entry.family.clone(), entry.family)
+                                        .group(group),
+                                );
+                            }
+                            items
+                        })
+                        .value(move || Some(SharedString::from(addr_font_sig.get())))
+                        .searchable(true)
+                        .search_placeholder("Search installed system fonts...")
+                        .search_accessibility_label("Search system fonts")
+                        .accessibility_label("Address Display Font")
+                        .popup_class(
+                            "bg-popover border border-border rounded-xl shadow-lg p-1.5 max-h-[340px]",
+                        )
+                        .search_class(
+                            "h-8 px-2.5 mb-1.5 rounded-lg border border-border bg-background text-foreground text-xs",
+                        )
+                        .group_class(
+                            "px-2 pt-2 pb-1 text-[10.5px] font-semibold text-muted-foreground",
+                        )
+                        .item_class(
+                            "rounded-lg px-2 py-1.5 focus:bg-secondary selected:bg-muted",
+                        )
+                        .trigger(
                             view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .gap(px(s(2.0)))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .min_h(px(cs(36.0)))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(s(radius::CONTROL)))
+                                .border_curve(BorderCurve::Continuous)
+                                .border_1()
+                                .border_color(colors::border())
+                                .bg(colors::surface())
                                 .child(
-                                    text("Switch app icon with Light / Dark mode")
-                                        .text_size(px(fs(12.0)))
-                                        .font_weight(FontWeight::MEDIUM)
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            text(move || {
+                                                display_font_label(&addr_font_sig.get())
+                                            })
+                                            .number_of_lines(1)
+                                            .text_size(px(fs(12.5)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors::text()),
+                                        )
+                                        .child(
+                                            text("0x0000C0DE...EcaEda94")
+                                                .number_of_lines(1)
+                                                .font_family(move || {
+                                                    c_addr_font_trig.address_font_css()
+                                                })
+                                                .tabular_nums()
+                                                .text_size(px(fs(11.0)))
+                                                .text_color(colors::accent()),
+                                        ),
+                                )
+                                .child(
+                                    icon()
+                                        .name(IconName::ChevronDown)
+                                        .size(s(15.0))
+                                        .tint(Tint::from(colors::muted())),
+                                ),
+                        )
+                        .render_group(|group: &SelectGroup| {
+                            text(group.title.clone())
+                                .text_size(px(fs(10.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::faint())
+                        })
+                        .render_item(|entry: &SelectEntry| {
+                            let stack = address_font_css_stack(entry.value.as_ref());
+                            let title = entry.title.clone();
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(title)
+                                        .flex_1()
+                                        .number_of_lines(1)
+                                        .font_family(stack.clone())
+                                        .text_size(px(fs(12.5)))
                                         .text_color(colors::text()),
                                 )
                                 .child(
-                                    text(move || {
-                                        if icon_follow_sig.get() {
-                                            "App icon automatically switches between Dark and Light artwork with your theme"
-                                        } else {
-                                            "Off: app icon stays fixed when switching themes (pick Dark or Light artwork below)"
-                                        }
-                                    })
-                                    .text_size(px(fs(11.0)))
-                                    .text_color(colors::muted()),
-                                ),
+                                    text("0xC0DE")
+                                        .flex_shrink_0()
+                                        .font_family(stack)
+                                        .tabular_nums()
+                                        .text_size(px(fs(11.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::accent()),
+                                )
+                        })
+                        .empty(
+                            text("No matching system fonts found")
+                                .px_2()
+                                .py_3()
+                                .text_size(px(fs(11.5)))
+                                .text_color(colors::muted()),
+                        )
+                        .on_change(move |v: &Option<SharedString>| {
+                            let next = v.as_deref().unwrap_or(SYSTEM_DEFAULT_FONT_ID);
+                            c_addr_font_sel.set_address_font(next);
+                        }),
+                )
+                .child(
+                    Inset::new()
+                        .padding(9.0)
+                        .gap(3.0)
+                        .child(
+                            text("0x0000C0DE9858EfFD232B4033E47d90003D41EC34")
+                                .font_family(move || c_addr_font_prev.address_font_css())
+                                .tabular_nums()
+                                .text_size(px(fs(13.0)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors::accent()),
                         )
                         .child(
-                            toggle()
-                                .value(move || icon_follow_sig.get())
-                                .label(Some(SharedString::from(
-                                    "Switch app icon with Light / Dark mode",
-                                )))
-                                .on_change(move |&enabled: &bool| {
-                                    c_icon_follow.set_app_icon_follow_theme(enabled);
-                                }),
+                            text("Legibility check: 0O 1lI 8B 5S 6b 9g aA fF")
+                                .font_family(move || c_addr_font_confusable.address_font_css())
+                                .tabular_nums()
+                                .text_size(px(fs(11.0)))
+                                .text_color(colors::muted()),
                         ),
-                )
-                .child(when(
-                    move || !icon_follow_sig.get(),
-                    move || {
-                        let c_var = c_icon_variant.clone();
-                        segmented()
-                            .options(vec![
-                                Segment::new("Dark Icon"),
-                                Segment::new("Light Icon"),
-                            ])
-                            .selected(move || u32::from(!icon_dark_sig.get()))
-                            .on_change(move |&idx: &u32| {
-                                c_var.set_app_icon_dark_variant(idx == 0);
-                            })
-                    },
-                ))
-                .child(view().flex_col().gap_2().child(row_top).child(row_bot)),
-        )
+                ),
+        ),
+    ];
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(s(22.0)))
+        .child(quiet_group(Some("Window & Titlebar"), None, window_rows))
+        .child(quiet_group(Some("Theme & App Icon"), None, theme_rows))
+        .child(quiet_group(
+            Some("Display & Font Scale"),
+            Some(
+                Badge::new(move || {
+                    let u = ui_pct.get();
+                    let f = font_pct.get();
+                    format!("UI {u}% | Text {}%", effective_text_percent(u, f))
+                })
+                .tone(Tone::Accent)
+                .into_element(),
+            ),
+            display_rows,
+        ))
 }
 
-fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
+/// Quiet-patterned `Animations` settings page.
+fn settings_animations_page(ctrl: AppController) -> impl IntoElement {
     let anim_sig = ctrl.search_anim;
     let anim_colors = ctrl.search_anim_colors;
     let auto_cycle_sig = ctrl.auto_cycle_search_anim;
@@ -4027,14 +4405,14 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
     let c_cycle_toggle = ctrl.clone();
     let c_reset_colors = ctrl.clone();
 
-    let mut anim_top = view().flex_row().gap_2();
-    let mut anim_bot = view().flex_row().gap_2();
+    let mut anim_top = view().flex_row().flex_wrap().gap_2();
+    let mut anim_bot = view().flex_row().flex_wrap().gap_2();
 
     for (idx, style) in SearchAnimStyle::ALL.into_iter().enumerate() {
         let c_anim = ctrl.clone();
         let card = view()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(px(s(200.0)))
             .flex_col()
             .items_center()
             .gap(px(5.0))
@@ -4098,44 +4476,44 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
         }
     }
 
-    Card::new()
-        .icon(IconName::Search)
-        .icon_tint(colors::accent())
-        .title("Live Search Animations & Scan Colors")
-        .subtitle(
-            "Pick your active search visual and customize Before / Current / After hex colors",
-        )
-        .right(
-            Button::new(
-                move || {
-                    if previewing.get() {
-                        "Stop Preview"
-                    } else {
-                        "Preview Motion"
-                    }
-                },
-                move || c_preview.toggle_anim_preview(),
-            )
-            .compact()
-            .icon(move || {
-                if previewing.get() {
-                    IconName::Stop
-                } else {
-                    IconName::Play
-                }
-            })
-            .variant(ButtonVariant::Ghost),
-        )
-        .child(view().flex_col().gap_2().child(anim_top).child(anim_bot))
-        .child(
-            Row::new(false)
-                .child(
-                    text("Auto-cycle animation each run")
-                        .flex_1()
-                        .text_size(px(fs(12.0)))
-                        .text_color(colors::text()),
-                )
-                .child(
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(s(22.0)))
+        .child(quiet_group(
+            Some("Search Visual"),
+            None,
+            vec![
+                quiet_stacked_row(
+                    "Live Search Animations",
+                    quiet_desc("Select the 2D canvas animation shown while grinding vanity keys."),
+                    Some(
+                        Button::new(
+                            move || {
+                                if previewing.get() {
+                                    "Stop Preview"
+                                } else {
+                                    "Preview Motion"
+                                }
+                            },
+                            move || c_preview.toggle_anim_preview(),
+                        )
+                        .compact()
+                        .icon(move || {
+                            if previewing.get() {
+                                IconName::Stop
+                            } else {
+                                IconName::Play
+                            }
+                        })
+                        .variant(ButtonVariant::Secondary)
+                        .into_element(),
+                    ),
+                    view().flex_col().gap_2().child(anim_top).child(anim_bot),
+                ),
+                quiet_row(
+                    "Auto-cycle animation each run",
+                    quiet_desc("Automatically rotates to the next search visual when a new run starts."),
                     toggle()
                         .value(move || auto_cycle_sig.get())
                         .label(Some(SharedString::from("Auto-cycle animation each run")))
@@ -4143,69 +4521,1233 @@ fn animations_settings_card(ctrl: AppController) -> impl IntoElement {
                             c_cycle_toggle.set_auto_cycle_search_anim(v);
                         }),
                 ),
-        )
+            ],
+        ))
+        .child(quiet_group(
+            Some("Scan Zone Colors"),
+            None,
+            vec![quiet_stacked_row(
+                "Animation Scan Colors (Before / Current / After)",
+                quiet_desc(
+                    "Customize colors for candidates entering, inside, and leaving the active scan zone.",
+                ),
+                Some(
+                    Button::new("Reset", move || {
+                        c_reset_colors.reset_anim_colors();
+                    })
+                    .compact()
+                    .variant(ButtonVariant::Ghost)
+                    .into_element(),
+                ),
+                view()
+                    .flex_col()
+                    .gap(px(s(8.0)))
+                    .child(anim_color_slot_row(
+                        ctrl.clone(),
+                        AnimColorSlot::Before,
+                        "Before",
+                        "Incoming candidates approaching the active search area",
+                        ctrl.anim_before_text,
+                    ))
+                    .child(anim_color_slot_row(
+                        ctrl.clone(),
+                        AnimColorSlot::Current,
+                        "Current",
+                        "Candidates currently inside the active search zone",
+                        ctrl.anim_current_text,
+                    ))
+                    .child(anim_color_slot_row(
+                        ctrl.clone(),
+                        AnimColorSlot::After,
+                        "After",
+                        "Candidates that have exited the active search area",
+                        ctrl.anim_after_text,
+                    )),
+            )],
+        ))
+}
+
+/// Quiet-patterned `Privacy` settings page.
+fn settings_privacy_page(ctrl: AppController) -> impl IntoElement {
+    let shield_sig = ctrl.prevent_screen_capture;
+    let shield_sup = ctrl.shield_supported;
+    let shield_be = ctrl.shield_best_effort;
+    let shield_mode = ctrl.shield_mode_label;
+    let auto_clip = ctrl.auto_clear_clipboard;
+    let clip_secs = ctrl.clipboard_clear_secs;
+    let clip_secs_text = ctrl.clipboard_clear_secs_text;
+    let clip_countdown = ctrl.clipboard_countdown;
+    let auto_mask = ctrl.auto_mask_on_blur;
+    let split_parts = ctrl.split_copy_parts;
+    let vault_enc = ctrl.vault_encrypted;
+    let vault_unl = ctrl.vault_unlocked;
+    let vault_pw = ctrl.vault_pass_input;
+    let vault_pw2 = ctrl.vault_pass_confirm;
+    let extra_ent = ctrl.extra_entropy_text;
+
+    let c_shield = ctrl.clone();
+    let c_clip_toggle = ctrl.clone();
+    let c_clip_secs = ctrl.clone();
+    let c_clip_preset = ctrl.clone();
+    let c_clip_now = ctrl.clone();
+    let c_mask_toggle = ctrl.clone();
+    let c_split = ctrl.clone();
+    let c_enc = ctrl.clone();
+    let c_unl = ctrl.clone();
+    let c_lock_v = ctrl.clone();
+    let c_reset_v = ctrl.clone();
+    let c_clr_ent = ctrl;
+
+    let clipboard_delay_body = when(
+        move || auto_clip.get(),
+        move || {
+            let c_in = c_clip_secs.clone();
+            let mut preset_row = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+            for secs in [15u64, 30, 60, 120] {
+                let c_p = c_clip_preset.clone();
+                preset_row = preset_row.child(
+                    press()
+                        .label(Some(SharedString::from(format!(
+                            "Set clipboard timer {secs}s"
+                        ))))
+                        .on_press(move || c_p.set_clipboard_clear_secs(secs))
+                        .child(
+                            view()
+                                .h(px(cs(26.0)))
+                                .px(px(7.0))
+                                .rounded(px(6.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .border_1()
+                                .border_color(move || {
+                                    if clip_secs.get() == secs {
+                                        colors::accent()
+                                    } else {
+                                        colors::border()
+                                    }
+                                })
+                                .bg(move || {
+                                    if clip_secs.get() == secs {
+                                        colors::raised()
+                                    } else {
+                                        colors::surface()
+                                    }
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text(format!("{secs}s"))
+                                        .app_class("font-mono")
+                                        .text_size(px(fs(11.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if clip_secs.get() == secs {
+                                                colors::accent()
+                                            } else {
+                                                colors::muted()
+                                            }
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            view()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(field_label("Delay (sec)"))
+                                .child(
+                                    input()
+                                        .value(move || clip_secs_text.get())
+                                        .on_change(move |v: &str| {
+                                            c_in.set_clipboard_clear_secs_text(v.to_owned());
+                                        })
+                                        .placeholder("30")
+                                        .w(px(68.0))
+                                        .h(px(cs(28.0)))
+                                        .px(px(8.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(6.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(fs(12.0)))
+                                        .text_color(colors::text()),
+                                ),
+                        )
+                        .child(preset_row),
+                )
+                .child(when(
+                    move || {
+                        let raw = clip_secs_text.get();
+                        let trimmed = raw.trim();
+                        trimmed
+                            .parse::<u64>()
+                            .map(|n| {
+                                !(MIN_CLIPBOARD_CLEAR_SECS..=MAX_CLIPBOARD_CLEAR_SECS).contains(&n)
+                            })
+                            .unwrap_or(true)
+                    },
+                    move || {
+                        text(move || {
+                            format!(
+                                "Enter {MIN_CLIPBOARD_CLEAR_SECS}-{MAX_CLIPBOARD_CLEAR_SECS} seconds (currently {}s)",
+                                clip_secs.get()
+                            )
+                        })
+                        .text_size(px(fs(10.5)))
+                        .text_color(colors::danger())
+                    },
+                ))
+        },
+    );
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(s(22.0)))
+        .child(quiet_group(
+            Some("Privacy & Capture Shield"),
+            Some(
+                Badge::new(move || shield_mode.get())
+                    .tone(move || {
+                        if shield_sup.get() && shield_sig.get() && !shield_be.get() {
+                            Tone::Up
+                        } else {
+                            Tone::Warn
+                        }
+                    })
+                    .into_element(),
+            ),
+            vec![
+                quiet_row(
+                    "Prevent Screenshots & Capture",
+                    quiet_desc(privacy_shield::platform_support_note()),
+                    toggle()
+                        .value(move || shield_sig.get())
+                        .disabled(move || !shield_sup.get())
+                        .label(Some(SharedString::from("Prevent Screenshots")))
+                        .on_change(move |&enabled: &bool| {
+                            c_shield.set_privacy_shield(enabled);
+                        }),
+                ),
+                quiet_row(
+                    "Auto-Mask on Window Unfocus",
+                    quiet_desc("Hides globally and individually revealed secrets when focus leaves the app."),
+                    toggle()
+                        .value(move || auto_mask.get())
+                        .label(Some(SharedString::from("Auto-Mask on Window Unfocus")))
+                        .on_change(move |&enabled: &bool| {
+                            c_mask_toggle.set_auto_mask_on_blur(enabled);
+                        }),
+                ),
+            ],
+        ))
+        .child(quiet_group(
+            Some("Clipboard & Secret Copy"),
+            None,
+            vec![
+                quiet_stacked_row(
+                    move || format!("Auto-Clear Clipboard ({}s)", clip_secs.get()),
+                    quiet_desc(move || match clip_countdown.get() {
+                        Some(secs) => format!("Wiping copied secret in {secs}s"),
+                        None => {
+                            "Clears copied seeds and private keys automatically after a configurable delay."
+                                .to_owned()
+                        }
+                    }),
+                    Some(
+                        toggle()
+                            .value(move || auto_clip.get())
+                            .label(Some(SharedString::from("Auto-Clear Clipboard")))
+                            .on_change(move |&enabled: &bool| {
+                                c_clip_toggle.set_auto_clear_clipboard(enabled);
+                            })
+                            .into_element(),
+                    ),
+                    view()
+                        .flex_col()
+                        .gap(px(s(6.0)))
+                        .child(clipboard_delay_body)
+                        .child(when(
+                            move || clip_countdown.get().is_some(),
+                            move || {
+                                let c = c_clip_now.clone();
+                                Button::new("Clear Clipboard Now", move || {
+                                    c.clear_clipboard_now()
+                                })
+                                .compact()
+                                .icon(IconName::Trash)
+                                .variant(ButtonVariant::Secondary)
+                            },
+                        )),
+                ),
+                quiet_stacked_row(
+                    "Sectioned Secret Copy (Global Default)",
+                    quiet_desc(
+                        "Split seeds/keys into P1..PN so you can copy parts out of order (override per item).",
+                    ),
+                    None,
+                    segmented()
+                        .options(vec![
+                            Segment::new("Full"),
+                            Segment::new("3"),
+                            Segment::new("4"),
+                            Segment::new("5"),
+                            Segment::new("6"),
+                        ])
+                        .selected(move || {
+                            let cur = split_parts.get();
+                            ALLOWED_SPLIT_PARTS
+                                .iter()
+                                .position(|&p| p == cur)
+                                .unwrap_or(2) as u32
+                        })
+                        .on_change(move |&idx: &u32| {
+                            let parts = ALLOWED_SPLIT_PARTS
+                                .get(idx as usize)
+                                .copied()
+                                .unwrap_or(4);
+                            c_split.set_global_split_parts(parts);
+                        }),
+                ),
+            ],
+        ))
+        .child(quiet_group(
+            Some("Encrypted Vault"),
+            None,
+            vec![quiet_stacked_row(
+                "Encrypted Vault at Rest (Argon2id + AES-256-GCM)",
+                quiet_desc(
+                    "Post-quantum-aligned 256-bit AEAD encryption for SQLite secrets with WAL scrub.",
+                ),
+                Some(
+                    Badge::new(move || {
+                        if !vault_enc.get() {
+                            "Plaintext"
+                        } else if vault_unl.get() {
+                            "Unlocked"
+                        } else {
+                            "Locked"
+                        }
+                    })
+                    .tone(move || {
+                        if !vault_enc.get() {
+                            Tone::Neutral
+                        } else if vault_unl.get() {
+                            Tone::Up
+                        } else {
+                            Tone::Warn
+                        }
+                    })
+                    .into_element(),
+                ),
+                view()
+                    .flex_col()
+                    .gap(px(s(8.0)))
+                    .child(when(
+                        move || !vault_enc.get(),
+                        move || {
+                            let c_enable = c_enc.clone();
+                            view()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    input()
+                                        .value(move || vault_pw.get())
+                                        .on_change(move |v: &str| vault_pw.set(v.to_owned()))
+                                        .masked(true)
+                                        .auto_correct(false)
+                                        .placeholder("New vault master password (>= 8 chars)")
+                                        .label("New vault master password")
+                                        .h(px(cs(34.0)))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(s(radius::CONTROL)))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(fs(12.5)))
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    input()
+                                        .value(move || vault_pw2.get())
+                                        .on_change(move |v: &str| vault_pw2.set(v.to_owned()))
+                                        .masked(true)
+                                        .auto_correct(false)
+                                        .placeholder("Confirm vault master password")
+                                        .label("Confirm vault master password")
+                                        .h(px(cs(34.0)))
+                                        .px(px(10.0))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(s(radius::CONTROL)))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .text_size(px(fs(12.5)))
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    Button::new("Encrypt Vault (AES-256-GCM)", move || {
+                                        c_enable.enable_vault_encryption();
+                                    })
+                                    .compact()
+                                    .icon(IconName::Lock)
+                                    .variant(ButtonVariant::Accent),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || vault_enc.get() && !vault_unl.get(),
+                        move || {
+                            let c_u = c_unl.clone();
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    view().flex_1().min_w(px(160.0)).max_w(percentage(1.0)).child(
+                                        input()
+                                            .value(move || vault_pw.get())
+                                            .on_change(move |v: &str| vault_pw.set(v.to_owned()))
+                                            .masked(true)
+                                            .auto_correct(false)
+                                            .placeholder("Enter vault master password")
+                                            .label("Unlock vault password")
+                                            .h(px(cs(34.0)))
+                                            .px(px(10.0))
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .rounded(px(s(radius::CONTROL)))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::surface())
+                                            .text_size(px(fs(12.5)))
+                                            .text_color(colors::text()),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("Unlock Vault", move || c_u.unlock_vault())
+                                        .compact()
+                                        .icon(IconName::Key)
+                                        .variant(ButtonVariant::Accent),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || vault_enc.get() && vault_unl.get(),
+                        move || {
+                            let c_l = c_lock_v.clone();
+                            Button::new("Lock Vault Now", move || c_l.lock_vault())
+                                .compact()
+                                .icon(IconName::Lock)
+                                .variant(ButtonVariant::Secondary)
+                        },
+                    ))
+                    .child(when(
+                        move || vault_enc.get(),
+                        move || reset_vault_controls(c_reset_v.clone()),
+                    )),
+            )],
+        ))
+        .child(quiet_group(
+            Some("Entropy & OS Hardening"),
+            None,
+            vec![
+                quiet_stacked_row(
+                    "Extra User Entropy (HKDF-SHA512, RAM-Only)",
+                    quiet_desc(
+                        "Mixed with OS CSPRNG via HKDF-SHA512 (never weakens OS RNG, never saved to disk, wiped on Lock).",
+                    ),
+                    Some(
+                        when(
+                            move || !extra_ent.get().is_empty(),
+                            move || {
+                                let c = c_clr_ent.clone();
+                                Button::new("Clear", move || c.clear_extra_entropy())
+                                    .compact()
+                                    .variant(ButtonVariant::Ghost)
+                            },
+                        )
+                        .into_element(),
+                    ),
+                    input()
+                        .value(move || extra_ent.get())
+                        .on_change(move |v: &str| extra_ent.set(v.to_owned()))
+                        .masked(true)
+                        .auto_correct(false)
+                        .placeholder("Optional dice rolls, hex, or hardware noise...")
+                        .label("Extra user entropy")
+                        .h(px(cs(34.0)))
+                        .px(px(10.0))
+                        .border_1()
+                        .border_color(colors::border())
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(colors::surface())
+                        .text_size(px(fs(12.5)))
+                        .text_color(colors::text()),
+                ),
+                quiet_stacked_row(
+                    "Active OS & Forensic Hardening",
+                    None,
+                    None,
+                    view()
+                        .flex_col()
+                        .gap(px(s(4.0)))
+                        .child(
+                            text(os_hardening::clipboard_hardening_note())
+                                .text_size(px(fs(11.2)))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            text(os_hardening::memory_hardening_note())
+                                .text_size(px(fs(11.2)))
+                                .text_color(colors::muted()),
+                        ),
+                ),
+            ],
+        ))
+}
+
+/// Quiet-patterned `Hardware` settings page.
+fn settings_hardware_page(ctrl: AppController) -> impl IntoElement {
+    let running = ctrl.running;
+    let use_gpu = ctrl.use_gpu;
+    let devices = ctrl.gpu_devices;
+    let target = ctrl.gpu_target;
+    let duty_sig = ctrl.gpu_duty_percent;
+    let c_refresh = ctrl.clone();
+    let c_duty = ctrl.clone();
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(s(22.0)))
+        .child(quiet_group(
+            Some("Compute Hardware"),
+            Some(
+                Button::new("Refresh", move || c_refresh.refresh_gpus())
+                    .compact()
+                    .icon(IconName::Refresh)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(move || running.get())
+                    .into_element(),
+            ),
+            vec![
+                quiet_row(
+                    "Compute Engine",
+                    quiet_desc("Zero-SDK dynamic OpenCL GPU acceleration or multi-core CPU fallback."),
+                    view()
+                        .min_w(px(s(220.0)))
+                        .max_w(percentage(1.0))
+                        .child(
+                            segmented()
+                                .options(vec![
+                                    Segment::new("OpenCL GPU"),
+                                    Segment::new("Multi-Core CPU"),
+                                ])
+                                .selected(move || u32::from(!use_gpu.get()))
+                                .disabled(move || running.get())
+                                .on_change(move |&idx: &u32| use_gpu.set(idx == 0)),
+                        ),
+                ),
+                quiet_stacked_row(
+                    move || {
+                        if use_gpu.get() {
+                            "GPU Device Target & Thermal Duty"
+                        } else {
+                            "CPU Worker Threads"
+                        }
+                    },
+                    quiet_desc(move || {
+                        if use_gpu.get() {
+                            "Target one GPU or all detected OpenCL GPUs, and set laptop cooling pauses between batches."
+                        } else {
+                            "Set thread count (0 uses all logical CPU cores)."
+                        }
+                    }),
+                    None,
+                    view()
+                        .flex_col()
+                        .gap(px(s(10.0)))
+                        .child(when(
+                            move || use_gpu.get(),
+                            move || {
+                                let c_duty_inner = c_duty.clone();
+                                view()
+                                    .flex_col()
+                                    .gap(px(s(8.0)))
+                                    .child(
+                                        segmented()
+                                            .options(move || {
+                                                vec![
+                                                    Segment::new("Auto (Primary)"),
+                                                    Segment::new("All GPUs")
+                                                        .count(devices.get().len() as u32),
+                                                ]
+                                            })
+                                            .selected(move || {
+                                                u32::from(target.get() == GpuTargetChoice::All)
+                                            })
+                                            .disabled(move || running.get())
+                                            .on_change(move |&idx: &u32| {
+                                                target.set(if idx == 1 {
+                                                    GpuTargetChoice::All
+                                                } else {
+                                                    GpuTargetChoice::Auto
+                                                });
+                                            }),
+                                    )
+                                    .child(each(
+                                        move || devices.get(),
+                                        |dev| dev.index,
+                                        move |dev, _| {
+                                            let d = dev.get_untracked();
+                                            let idx = d.index;
+                                            let summary = d.summary_line();
+                                            view()
+                                                .px(px(10.0))
+                                                .py(px(8.0))
+                                                .rounded(px(s(radius::CONTROL)))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if target.get() == GpuTargetChoice::Single(idx)
+                                                    {
+                                                        colors::accent()
+                                                    } else {
+                                                        colors::border()
+                                                    }
+                                                })
+                                                .bg(move || {
+                                                    if target.get() == GpuTargetChoice::Single(idx)
+                                                    {
+                                                        colors::raised()
+                                                    } else {
+                                                        colors::surface()
+                                                    }
+                                                })
+                                                .opacity(move || {
+                                                    if running.get() { 0.5_f32 } else { 1.0 }
+                                                })
+                                                .role(AccessibilityRole::Button)
+                                                .on_press(move || {
+                                                    if !running.get_untracked() {
+                                                        target.set(GpuTargetChoice::Single(idx));
+                                                    }
+                                                })
+                                                .child(
+                                                    text(summary)
+                                                        .text_size(px(fs(11.5)))
+                                                        .text_color(colors::text()),
+                                                )
+                                        },
+                                    ))
+                                    .child(field_label("GPU Thermal Duty Limit (Laptop Cooling)"))
+                                    .child(
+                                        segmented()
+                                            .options(vec![
+                                                Segment::new("100% Full"),
+                                                Segment::new("75% Cool"),
+                                                Segment::new("50% Quiet"),
+                                            ])
+                                            .selected(move || match duty_sig.get() {
+                                                0..=62 => 2u32,
+                                                63..=87 => 1u32,
+                                                _ => 0u32,
+                                            })
+                                            .disabled(move || running.get())
+                                            .on_change(move |&idx: &u32| {
+                                                let pct = match idx {
+                                                    1 => 75u8,
+                                                    2 => 50u8,
+                                                    _ => 100u8,
+                                                };
+                                                c_duty_inner.set_gpu_duty_percent(pct);
+                                            }),
+                                    )
+                                    .child(
+                                        text("Inserts responsive cool-down pauses between OpenCL batches while keeping Force-Stop instant.")
+                                            .text_size(px(fs(10.8)))
+                                            .text_color(colors::faint()),
+                                    )
+                                    .child(field_label("GPU Batch Override (blank = auto)"))
+                                    .child(styled_input(ctrl.gpu_batch_text, "Auto", running))
+                            },
+                        ))
+                        .child(when(
+                            move || !use_gpu.get(),
+                            move || {
+                                view()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("CPU Worker Threads (0 = all logical cores)"))
+                                    .child(styled_input(ctrl.cpu_threads_text, "0", running))
+                            },
+                        )),
+                ),
+            ],
+        ))
+}
+
+/// Quiet-patterned `About` settings page (`s1dashu/quiet-md` `about_page`): centered large app
+/// icon, version readout, tagline, and hairline-separated metadata rows.
+fn settings_about_page(ctrl: AppController, is_undocked: bool) -> impl IntoElement {
+    let c_icon = ctrl.clone();
+    let c_copy_repo = ctrl.clone();
+    let vault_enc = ctrl.vault_encrypted;
+    let c_dock = ctrl;
+    let repo_url = "https://github.com/EccleSoftLabs/EcclesiaVanity";
+
+    let mut rows = vec![
+        quiet_row(
+            "Project Page",
+            quiet_desc("github.com/EccleSoftLabs/EcclesiaVanity"),
+            Button::new("Copy URL", move || {
+                c_copy_repo.copy_text("project URL", repo_url.to_owned(), false);
+            })
+            .compact()
+            .icon(IconName::Copy)
+            .variant(ButtonVariant::Secondary),
+        ),
+        quiet_row(
+            "Vault Cryptography",
+            quiet_desc(
+                "Argon2id (64 MiB, t=3, p=4) + AES-256-GCM AEAD (~128-bit post-quantum security).",
+            ),
+            Badge::new(move || {
+                if vault_enc.get() {
+                    "Encrypted"
+                } else {
+                    "Ready"
+                }
+            })
+            .tone(move || {
+                if vault_enc.get() {
+                    Tone::Up
+                } else {
+                    Tone::Info
+                }
+            }),
+        ),
+    ];
+
+    if os().is_desktop() {
+        rows.push(quiet_row(
+            "Settings Presentation",
+            quiet_desc(if is_undocked {
+                "Currently popped out in a standalone OS window."
+            } else {
+                "Currently docked as a side panel inside the main window."
+            }),
+            settings_dock_toggle_button(c_dock, is_undocked),
+        ));
+    }
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(s(22.0)))
         .child(
             view()
-                .pt(px(6.0))
-                .border_t_1()
-                .border_t_color(colors::line())
+                .w_full()
+                .pt(px(s(14.0)))
+                .pb(px(s(4.0)))
                 .flex_col()
-                .gap(px(6.0))
+                .items_center()
+                .gap(px(s(8.0)))
                 .child(
+                    view()
+                        .w(px(s(76.0)))
+                        .h(px(s(76.0)))
+                        .rounded(px(s(18.0)))
+                        .border_curve(BorderCurve::Continuous)
+                        .overflow_hidden()
+                        .child(
+                            image(move || {
+                                c_icon
+                                    .app_icon
+                                    .get()
+                                    .data_uri(c_icon.effective_icon_dark())
+                            })
+                            .w(px(s(76.0)))
+                            .h(px(s(76.0)))
+                            .object_fit(ResizeMode::Contain),
+                        ),
+                )
+                .child(
+                    text("Ecclesia Vanity")
+                        .text_size(px(fs(20.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors::text()),
+                )
+                .child(
+                    text(format!("Version {}", ecclesia_vanity_core::FULL_VERSION))
+                        .app_class("font-mono")
+                        .text_size(px(fs(12.0)))
+                        .text_color(colors::muted()),
+                )
+                .child(
+                    text("Offline-first, GPU-accelerated Ethereum vanity address and CREATE2 salt generator.")
+                        .text_size(px(fs(12.5)))
+                        .text_color(colors::muted()),
+                ),
+        )
+        .child(quiet_group(Some("Application"), None, rows))
+}
+
+/// Shared Quiet-patterned two-pane Settings shell used identically by both the standalone
+/// popped-out Settings window (`is_undocked = true`) and the in-window docked panel
+/// (`is_undocked = false`). Automatically switches from the two-pane left navigation rail to a
+/// compact top-pill navigation header on non-desktop platforms or narrow viewports (`< 680pt`).
+fn settings_layout_shell(ctrl: AppController, is_undocked: bool) -> impl IntoElement {
+    let tab_sig = ctrl.settings_tab;
+    let desktop_os = os().is_desktop();
+    let shell_w_sig = signal(0.0_f32);
+    let compact_nav = computed(move || !desktop_os || effective_viewport_w(shell_w_sig) < s(680.0));
+
+    let track_shell_w = move |b: &Bounds<Points>| {
+        let w = b.size.width.0;
+        if w > 0.0 && (w - shell_w_sig.get_untracked()).abs() >= 1.0 {
+            shell_w_sig.set(w);
+        }
+    };
+
+    let build_content_pane = move |ctrl_in: AppController, compact_mode: bool| {
+        let c_dock_hdr = ctrl_in.clone();
+        let c_body = ctrl_in;
+
+        let mut pane = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
+            .flex_col()
+            .bg(colors::background());
+
+        if is_undocked && !compact_mode {
+            // Quiet's minimal draggable top bar over the content pane; reserves space for native OS
+            // caption controls (`-`, `[]`, `x`) plus the dedicated 2 cm drag buffer.
+            pane = pane.child(
+                view()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .pr(move || px(desktop::current_window().title_bar().right.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .window_drag(true)
+                    .child(fixed_drag_buffer()),
+            );
+        }
+
+        pane.child(view().flex_1().min_h(px(0.0)).flex_col().child(each(
+            move || vec![tab_sig.get()],
+            |tab| *tab,
+            move |active_tab_sig, _| {
+                let active_tab = active_tab_sig.get_untracked();
+                let slot = ScrollSlot::for_settings_tab(active_tab);
+                let page_body: AnyElement = match active_tab {
+                    SettingsTab::LayoutAndTheme => {
+                        settings_layout_and_theme_page(c_body.clone()).into_element()
+                    }
+                    SettingsTab::Animations => {
+                        settings_animations_page(c_body.clone()).into_element()
+                    }
+                    SettingsTab::Privacy => settings_privacy_page(c_body.clone()).into_element(),
+                    SettingsTab::Hardware => settings_hardware_page(c_body.clone()).into_element(),
+                    SettingsTab::About => {
+                        settings_about_page(c_body.clone(), is_undocked).into_element()
+                    }
+                };
+
+                let mut page_header = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(s(12.0)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(s(4.0)))
+                            .flex_col()
+                            .gap(px(s(3.0)))
+                            .child(
+                                text(active_tab.label())
+                                    .text_size(px(fs(21.0)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::text()),
+                            )
+                            .child(
+                                text(active_tab.subtitle())
+                                    .text_size(px(fs(12.0)))
+                                    .text_color(colors::muted()),
+                            ),
+                    );
+                if desktop_os {
+                    page_header = page_header.child(
+                        view()
+                            .flex_shrink_0()
+                            .pt(px(s(2.0)))
+                            .child(settings_dock_toggle_button(c_dock_hdr.clone(), is_undocked)),
+                    );
+                }
+
+                let h_pad = if compact_mode {
+                    s(14.0)
+                } else if is_undocked {
+                    s(28.0)
+                } else {
+                    s(20.0)
+                };
+                let t_pad = if is_undocked && !compact_mode {
+                    s(8.0)
+                } else {
+                    s(16.0)
+                };
+                let centered = view()
+                    .w_full()
+                    .items_center()
+                    .px(px(h_pad))
+                    .pt(px(t_pad))
+                    .pb(px(s(56.0)))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(s(640.0)))
+                            .flex_col()
+                            .gap(px(s(22.0)))
+                            .child(page_header)
+                            .child(page_body),
+                    );
+
+                preserved_scroll(c_body.clone(), slot).child(centered)
+            },
+        )))
+    };
+
+    let c_compact = ctrl.clone();
+    let c_wide = ctrl;
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .h_full()
+        .flex_col()
+        .bg(colors::background())
+        .on_layout(track_shell_w)
+        .child(when(
+            move || compact_nav.get(),
+            move || {
+                let c_close_mobile = c_compact.clone();
+                let mut mobile_pills = view().flex_row().items_center().gap(px(s(6.0)));
+                for tab in SettingsTab::ALL {
+                    let icon_glyph = settings_tab_icon(tab);
+                    mobile_pills = mobile_pills.child(
+                        press()
+                            .role(super::controls::PressRole::Tab)
+                            .label(Some(SharedString::from(tab.label())))
+                            .on_press(move || tab_sig.set(tab))
+                            .child(
+                                view()
+                                    .h(px(cs(38.0)))
+                                    .px(px(s(11.0)))
+                                    .rounded(px(s(10.0)))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .border_1()
+                                    .border_color(move || {
+                                        if tab_sig.get() == tab {
+                                            colors::accent()
+                                        } else {
+                                            colors::border()
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if tab_sig.get() == tab {
+                                            colors::raised()
+                                        } else {
+                                            colors::surface()
+                                        }
+                                    })
+                                    .accessibility_state(move || AccessibilityState {
+                                        selected: tab_sig.get() == tab,
+                                        ..AccessibilityState::default()
+                                    })
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(s(6.0)))
+                                    .child(icon().name(icon_glyph).size(s(14.0)).tint(move || {
+                                        Tint::from(if tab_sig.get() == tab {
+                                            colors::accent()
+                                        } else {
+                                            colors::muted()
+                                        })
+                                    }))
+                                    .child(
+                                        text(tab.label())
+                                            .number_of_lines(1)
+                                            .text_size(px(fs(12.0)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if tab_sig.get() == tab {
+                                                    colors::text()
+                                                } else {
+                                                    colors::muted()
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+
+                let top_row = if is_undocked {
+                    view()
+                        .h(px(36.0))
+                        .pl(move || px(desktop::current_window().title_bar().left.0.max(12.0)))
+                        .pr(move || px(desktop::current_window().title_bar().right.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .window_drag(false)
+                                .flex_row()
+                                .items_center()
+                                .gap(px(s(10.0)))
+                                .child(compact_icon_button(
+                                    IconName::ArrowLeft,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Close settings",
+                                    move || c_close_mobile.close_settings(),
+                                ))
+                                .child(
+                                    text("Settings")
+                                        .text_size(px(fs(15.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text()),
+                                ),
+                        )
+                        .child(fixed_drag_buffer())
+                } else {
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(field_label(
-                            "Animation Scan Colors (Before / Current / After)",
-                        ))
                         .child(
-                            Button::new("Reset", move || {
-                                c_reset_colors.reset_anim_colors();
-                            })
-                            .compact()
-                            .variant(ButtonVariant::Ghost),
-                        ),
-                )
-                .child(anim_color_slot_row(
-                    ctrl.clone(),
-                    AnimColorSlot::Before,
-                    "Before",
-                    "Incoming candidates approaching the active search area",
-                    ctrl.anim_before_text,
-                ))
-                .child(anim_color_slot_row(
-                    ctrl.clone(),
-                    AnimColorSlot::Current,
-                    "Current",
-                    "Candidates currently inside the active search zone",
-                    ctrl.anim_current_text,
-                ))
-                .child(anim_color_slot_row(
-                    ctrl.clone(),
-                    AnimColorSlot::After,
-                    "After",
-                    "Candidates that have exited the active search area",
-                    ctrl.anim_after_text,
-                )),
-        )
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(s(10.0)))
+                                .child(compact_icon_button(
+                                    IconName::ArrowLeft,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Close settings",
+                                    move || c_close_mobile.close_settings(),
+                                ))
+                                .child(
+                                    text("Settings")
+                                        .text_size(px(fs(16.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text()),
+                                ),
+                        )
+                        .child(Badge::new(ecclesia_vanity_core::FULL_VERSION).tone(Tone::Info))
+                };
+
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .h_full()
+                    .flex_col()
+                    .bg(colors::background())
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .px(px(if is_undocked { 0.0 } else { s(14.0) }))
+                            .py(px(if is_undocked { 0.0 } else { s(10.0) }))
+                            .border_b_1()
+                            .border_b_color(colors::border())
+                            .bg(colors::surface())
+                            .flex_col()
+                            .gap(px(s(8.0)))
+                            .child(top_row)
+                            .child(
+                                view()
+                                    .px(px(if is_undocked { s(12.0) } else { 0.0 }))
+                                    .pb(px(if is_undocked { s(8.0) } else { 0.0 }))
+                                    .child(scroll().horizontal().child(mobile_pills)),
+                            ),
+                    )
+                    .child(build_content_pane(c_compact.clone(), true))
+            },
+        ))
+        .child(when(
+            move || !compact_nav.get(),
+            move || {
+                let c_close = c_wide.clone();
+                let sidebar_w = if is_undocked { s(212.0) } else { s(188.0) };
+
+                let mut nav_list = view().w_full().flex_col().gap(px(s(2.0)));
+                for tab in SettingsTab::ALL {
+                    nav_list = nav_list.child(quiet_settings_nav_row(c_wide.clone(), tab));
+                }
+
+                let sidebar_top_bar = if is_undocked {
+                    view()
+                        .h(px(38.0))
+                        .pl(move || px(desktop::current_window().title_bar().left.0.max(12.0)))
+                        .pr(px(12.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .window_drag(false)
+                                .tooltip(styled_tooltip(
+                                    "Back / Close",
+                                    "Close the Settings window (Esc)",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::ArrowLeft,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Close settings",
+                                    move || c_close.close_settings(),
+                                )),
+                        )
+                } else {
+                    view()
+                        .h(px(cs(44.0)))
+                        .px(px(s(12.0)))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    "Back / Close",
+                                    "Close Settings (Esc)",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::ArrowLeft,
+                                    colors::text(),
+                                    false,
+                                    false,
+                                    "Close settings",
+                                    move || c_close.close_settings(),
+                                )),
+                        )
+                };
+
+                let sidebar = view()
+                    .w(px(sidebar_w))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex_col()
+                    .bg(colors::background())
+                    .border_r_1()
+                    .border_r_color(colors::border())
+                    .child(sidebar_top_bar)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .px(px(s(12.0)))
+                            .pt(px(s(4.0)))
+                            .flex_col()
+                            .gap(px(s(2.0)))
+                            .child(
+                                view()
+                                    .h(px(cs(30.0)))
+                                    .px(px(s(8.0)))
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        text("Settings")
+                                            .text_size(px(fs(12.5)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::muted()),
+                                    ),
+                            )
+                            .child(nav_list),
+                    )
+                    .child(
+                        view()
+                            .px(px(s(14.0)))
+                            .py(px(s(10.0)))
+                            .border_t_1()
+                            .border_t_color(colors::line())
+                            .flex_col()
+                            .gap(px(s(2.0)))
+                            .child(
+                                text(ecclesia_vanity_core::FULL_VERSION)
+                                    .app_class("font-mono")
+                                    .text_size(px(fs(10.5)))
+                                    .text_color(colors::faint()),
+                            )
+                            .child(
+                                text(if is_undocked {
+                                    "Standalone window"
+                                } else {
+                                    "Docked panel"
+                                })
+                                .text_size(px(fs(10.5)))
+                                .text_color(colors::faint()),
+                            ),
+                    );
+
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .h_full()
+                    .flex_row()
+                    .bg(colors::background())
+                    .child(sidebar)
+                    .child(build_content_pane(c_wide.clone(), false))
+            },
+        ))
 }
 
-/// Dedicated right-side slide-over Settings sheet mounted below the merged titlebar so switching
-/// between Header Designs A, B, C, and D updates the live window header directly in view.
+/// Docked right-side Quiet-patterned Settings panel mounted below the merged titlebar when the
+/// user chooses Docked mode (or on non-desktop platforms). Clicking Undock immediately pops the
+/// panel out into its own standalone desktop window.
 fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
-    let tab_sig = ctrl.settings_tab;
     let c_scrim = ctrl.clone();
-    let c_close = ctrl.clone();
-    let c_layout = ctrl.clone();
-    let c_anim = ctrl.clone();
-    let c_priv = ctrl.clone();
-    let c_hw = ctrl;
 
     let scrim_bg = AdaptiveColor {
-        light: rgb_a(0x0f172a, 0.22).to_hsla(),
-        dark: rgb_a(0x020617, 0.54).to_hsla(),
+        light: rgb_a(0x0f172a, 0.20).to_hsla(),
+        dark: rgb_a(0x020617, 0.50).to_hsla(),
     };
 
     view()
@@ -4224,148 +5766,16 @@ fn settings_drawer_overlay(ctrl: AppController) -> impl IntoElement {
                 .on_press(move || c_scrim.close_settings()),
         )
         .child(
-            // Dedicated Settings Sheet Panel
+            // Docked Quiet two-pane Settings panel
             view()
-                .w(px(s(508.0)))
+                .w(px(s(780.0)))
                 .max_w(percentage(0.95))
                 .h_full()
                 .flex_col()
                 .border_l_1()
                 .border_l_color(colors::border())
                 .bg(colors::background())
-                .child(
-                    // Drawer header
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .border_b_1()
-                        .border_b_color(colors::border())
-                        .bg(colors::surface())
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(s(10.0)))
-                                .child(
-                                    IconTile::new(IconName::Settings)
-                                        .size(30.0)
-                                        .tint(colors::accent())
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex_col()
-                                        .gap(px(s(1.0)))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    text("Settings")
-                                                        .text_size(px(fs(15.0)))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(colors::text()),
-                                                )
-                                                .child(
-                                                    Badge::new(ecclesia_vanity_core::FULL_VERSION)
-                                                        .tone(Tone::Info),
-                                                ),
-                                        )
-                                        .child(
-                                            text(
-                                                "Layouts, themes, UI & font scale, animations, privacy & hardware",
-                                            )
-                                            .text_size(px(fs(11.5)))
-                                            .text_color(colors::muted()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            view().flex_shrink_0().child(compact_icon_button(
-                                IconName::X,
-                                colors::text(),
-                                false,
-                                false,
-                                "Close settings",
-                                move || c_close.close_settings(),
-                            )),
-                        ),
-                )
-                .child(
-                    // 4-category segmented bar
-                    view()
-                        .px_4()
-                        .py_2()
-                        .border_b_1()
-                        .border_b_color(colors::line())
-                        .bg(colors::surface())
-                        .child(
-                            segmented()
-                                .options(vec![
-                                    Segment::new("Layout & Theme"),
-                                    Segment::new("Animations"),
-                                    Segment::new("Privacy"),
-                                    Segment::new("Hardware"),
-                                ])
-                                .selected(move || match tab_sig.get() {
-                                    SettingsTab::LayoutAndTheme => 0u32,
-                                    SettingsTab::Animations => 1u32,
-                                    SettingsTab::Privacy => 2u32,
-                                    SettingsTab::Hardware => 3u32,
-                                })
-                                .on_change(move |&idx: &u32| {
-                                    tab_sig.set(match idx {
-                                        1 => SettingsTab::Animations,
-                                        2 => SettingsTab::Privacy,
-                                        3 => SettingsTab::Hardware,
-                                        _ => SettingsTab::LayoutAndTheme,
-                                    });
-                                }),
-                        ),
-                )
-                .child(view().flex_1().min_h(px(0.0)).flex_col().child(each(
-                    move || vec![tab_sig.get()],
-                    |tab| *tab,
-                    move |active_tab_sig, _| {
-                        let active_tab = active_tab_sig.get_untracked();
-                        let slot = ScrollSlot::for_settings_tab(active_tab);
-                        let content = match active_tab {
-                            SettingsTab::LayoutAndTheme => view()
-                                .flex_col()
-                                .gap_3()
-                                .p_4()
-                                .child(header_layout_card(c_layout.clone()))
-                                .child(theme_and_icon_card(c_layout.clone()))
-                                .child(display_scale_card(c_layout.clone())),
-                            SettingsTab::Animations => view()
-                                .flex_col()
-                                .gap_3()
-                                .p_4()
-                                .child(animations_settings_card(c_anim.clone())),
-                            SettingsTab::Privacy => view()
-                                .flex_col()
-                                .gap_3()
-                                .p_4()
-                                .child(privacy_card(c_priv.clone())),
-                            SettingsTab::Hardware => view()
-                                .flex_col()
-                                .gap_3()
-                                .p_4()
-                                .child(engine_card(c_hw.clone())),
-                        };
-                        preserved_scroll(c_layout.clone(), slot).child(content)
-                    },
-                ))),
+                .child(settings_layout_shell(ctrl, false)),
         )
 }
 
@@ -4382,18 +5792,24 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
     Card::new().flush().child(
         view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
             .p(px(10.0))
             .child(
                 view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .max_w(percentage(1.0))
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .child(
                         view()
                             .w(px(326.0))
+                            .max_w(percentage(1.0))
                             .h(px(108.0))
                             .rounded(px(s(radius::INSET)))
                             .border_curve(BorderCurve::Continuous)
@@ -4413,6 +5829,8 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                     )
                     .child(
                         view()
+                            .flex_1()
+                            .min_w(px(180.0))
                             .flex_col()
                             .gap(px(4.0))
                             .child(
@@ -4518,7 +5936,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
     )
 }
 
-fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
+fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoElement {
     let tab = ctrl.active_tab;
     let reveal = ctrl.reveal_secrets;
     let running = ctrl.running;
@@ -4555,46 +5973,60 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
     let c_vault_row = ctrl.clone();
     let c_inspector = ctrl.clone();
 
-    let left_toolbar = if show_tabs {
-        view().w(px(cs(372.0))).child(
-            segmented()
-                .options(move || {
-                    vec![
-                        Segment::new("Live Matches").count(c_count.live_match_count() as u32),
-                        Segment::new("SQLite Vault").count(vault_total.get() as u32),
-                        Segment::new("Inspector"),
-                    ]
-                })
-                .selected(move || match tab.get() {
-                    ResultsTab::LiveMatches => 0u32,
-                    ResultsTab::Vault => 1u32,
-                    ResultsTab::Inspector => 2u32,
-                })
-                .on_change(move |&idx: &u32| match idx {
-                    1 => {
-                        tab.set(ResultsTab::Vault);
-                        c_tab.refresh_vault();
-                    }
-                    2 => {
-                        tab.set(ResultsTab::Inspector);
-                    }
-                    _ => {
-                        tab.set(ResultsTab::LiveMatches);
-                    }
-                }),
-        )
-    } else {
-        view().flex_row().items_center().gap_2().child(
-            text(move || match tab.get() {
-                ResultsTab::LiveMatches => "Live Matches",
-                ResultsTab::Vault => "SQLite Vault",
-                ResultsTab::Inspector => "Offline Inspector",
-            })
-            .text_size(px(fs(13.0)))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors::text()),
-        )
-    };
+    let left_toolbar = view()
+        .min_w(px(0.0))
+        .max_w(percentage(1.0))
+        .flex_row()
+        .items_center()
+        .child(when(
+            move || show_tabs.get(),
+            move || {
+                let c_cnt = c_count.clone();
+                let c_t = c_tab.clone();
+                view().w(px(cs(372.0))).max_w(percentage(1.0)).child(
+                    segmented()
+                        .options(move || {
+                            vec![
+                                Segment::new("Live Matches").count(c_cnt.live_match_count() as u32),
+                                Segment::new("SQLite Vault").count(vault_total.get() as u32),
+                                Segment::new("Inspector"),
+                            ]
+                        })
+                        .selected(move || match tab.get() {
+                            ResultsTab::LiveMatches => 0u32,
+                            ResultsTab::Vault => 1u32,
+                            ResultsTab::Inspector => 2u32,
+                        })
+                        .on_change(move |&idx: &u32| match idx {
+                            1 => {
+                                tab.set(ResultsTab::Vault);
+                                c_t.refresh_vault();
+                            }
+                            2 => {
+                                tab.set(ResultsTab::Inspector);
+                            }
+                            _ => {
+                                tab.set(ResultsTab::LiveMatches);
+                            }
+                        }),
+                )
+            },
+        ))
+        .child(when(
+            move || !show_tabs.get(),
+            move || {
+                view().flex_row().items_center().gap_2().child(
+                    text(move || match tab.get() {
+                        ResultsTab::LiveMatches => "Live Matches",
+                        ResultsTab::Vault => "SQLite Vault",
+                        ResultsTab::Inspector => "Offline Inspector",
+                    })
+                    .text_size(px(fs(13.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors::text()),
+                )
+            },
+        ));
 
     view()
         .flex_1()
@@ -4622,6 +6054,8 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                         .child(left_toolbar)
                         .child(
                             view()
+                                .min_w(px(0.0))
+                                .max_w(percentage(1.0))
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
@@ -4735,11 +6169,14 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             text(move || status.get())
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .text_size(px(fs(12.0)))
                                 .text_color(colors::muted()),
                         )
@@ -4786,7 +6223,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                             move || tab.get() == ResultsTab::Vault,
                             move || {
                                 let c_inner = c.clone();
-                                view().flex_1().min_w(px(220.0)).child(
+                                view().flex_1().min_w(px(180.0)).max_w(percentage(1.0)).child(
                                     input()
                                         .value(move || vault_search.get())
                                         .on_change(move |v: &str| {
@@ -4811,6 +6248,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                         .child(
                             view()
                                 .w(px(260.0))
+                                .max_w(percentage(1.0))
                                 .tooltip(styled_tooltip(
                                     "Encrypted Export Password",
                                     "RAM-only password (>= 8 chars) used by Encrypted Backup (AES-256-GCM) and per-card Web3 Keystore V3 export; cleared immediately after export",
@@ -4915,6 +6353,8 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                             .border_b_color(colors::line())
                                                             .child(
                                                                 view()
+                                                                    .min_w(px(0.0))
+                                                                    .max_w(percentage(1.0))
                                                                     .flex_row()
                                                                     .flex_wrap()
                                                                     .items_center()
@@ -4955,7 +6395,10 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                             )
                                                             .child(
                                                                 view()
+                                                                    .min_w(px(0.0))
+                                                                    .max_w(percentage(1.0))
                                                                     .flex_row()
+                                                                    .flex_wrap()
                                                                     .items_center()
                                                                     .gap_2()
                                                                     .child(
@@ -5112,7 +6555,8 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                             })
                                                             .icon(IconName::Key)
                                                             .variant(ButtonVariant::Accent),
-                                                        ),
+                                                        )
+                                                        .child(reset_vault_controls(c_unl.clone())),
                                                 ),
                                         )
                                 },
@@ -5170,6 +6614,7 @@ fn results_workspace(ctrl: AppController, show_tabs: bool) -> impl IntoElement {
                                                     let c_btn = c_more.clone();
                                                     view()
                                                         .flex_row()
+                                                        .flex_wrap()
                                                         .items_center()
                                                         .justify_between()
                                                         .gap_2()
@@ -5216,10 +6661,12 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
     let input_sig = ctrl.inspector_input;
     let input_vis = ctrl.inspector_input_visible;
     let pass_sig = ctrl.inspector_passphrase;
+    let hd_preset_sig = ctrl.inspector_hd_preset;
     let path_sig = ctrl.inspector_hd_path;
     let results_sig = ctrl.inspector_results;
     let err_sig = ctrl.inspector_error;
     let note_sig = ctrl.inspector_note;
+    let c_hd = ctrl.clone();
     let c_run = ctrl.clone();
     let c_clear = ctrl.clone();
     let c_cards = ctrl.clone();
@@ -5294,11 +6741,13 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                         view()
                             .flex_row()
                             .flex_wrap()
+                            .items_start()
                             .gap_2()
                             .child(
                                 view()
                                     .flex_1()
-                                    .min_w(px(200.0))
+                                    .min_w(px(180.0))
+                                    .max_w(percentage(1.0))
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("Optional BIP-39 Passphrase (NFKD)"))
@@ -5310,7 +6759,7 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                                             .auto_correct(false)
                                             .placeholder("Optional passphrase")
                                             .label("Inspector passphrase")
-                                            .h(px(cs(34.0)))
+                                            .h(px(cs(36.0)))
                                             .px(px(10.0))
                                             .border_1()
                                             .border_color(colors::border())
@@ -5325,32 +6774,26 @@ fn inspector_panel(ctrl: AppController) -> impl IntoElement {
                                 view()
                                     .flex_1()
                                     .min_w(px(200.0))
+                                    .max_w(percentage(1.0))
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Base HD Derivation Path"))
-                                    .child(
-                                        input()
-                                            .value(move || path_sig.get())
-                                            .on_change(move |v: &str| path_sig.set(v.to_owned()))
-                                            .auto_correct(false)
-                                            .placeholder("m/44'/60'/0'/0/0")
-                                            .label("Inspector HD path")
-                                            .h(px(cs(34.0)))
-                                            .px(px(10.0))
-                                            .border_1()
-                                            .border_color(colors::border())
-                                            .rounded(px(s(radius::CONTROL)))
-                                            .border_curve(BorderCurve::Continuous)
-                                            .bg(colors::surface())
-                                            .app_class("font-mono")
-                                            .text_size(px(fs(12.5)))
-                                            .text_color(colors::text()),
-                                    ),
+                                    .child(field_label(
+                                        "Base HD Derivation Path (hover options for wallet compatibility)",
+                                    ))
+                                    .child(hd_path_dropdown_selector(
+                                        hd_preset_sig,
+                                        path_sig,
+                                        false,
+                                        "Inspector HD Derivation Path",
+                                        "Inspector HD path",
+                                        move |selected| c_hd.select_inspector_hd_preset(selected),
+                                    )),
                             ),
                     )
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -5486,6 +6929,7 @@ fn wallet_card(
     let c_eye_click = ctrl.clone();
     let c_eye_tt = ctrl.clone();
     let c_pass_vis = ctrl.clone();
+    let c_addr_font = ctrl.clone();
     let c_addr = ctrl.clone();
     let c_v3 = ctrl.clone();
     let c_del_req = ctrl.clone();
@@ -5548,13 +6992,16 @@ fn wallet_card(
                             .gap_2()
                             .child(
                                 view()
+                                    .min_w(px(0.0))
+                                    .max_w(percentage(1.0))
                                     .flex_row()
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         text(checksum)
-                                            .app_class("font-mono")
+                                            .font_family(move || c_addr_font.address_font_css())
+                                            .tabular_nums()
                                             .text_size(px(fs(13.5)))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(colors::accent()),
@@ -5594,7 +7041,10 @@ fn wallet_card(
                             )
                             .child(
                                 view()
+                                    .min_w(px(0.0))
+                                    .max_w(percentage(1.0))
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
@@ -5780,6 +7230,8 @@ fn wallet_card(
                             .gap_2()
                             .child(
                                 view()
+                                    .min_w(px(0.0))
+                                    .max_w(percentage(1.0))
                                     .flex_row()
                                     .flex_wrap()
                                     .items_center()

@@ -65,6 +65,14 @@ pub enum IconName {
     ChevronRight,
     /// Left sidebar panel glyph.
     PanelLeft,
+    /// Right docked panel glyph (dock Settings back inside main window).
+    PanelRight,
+    /// Standalone pop-out window glyph (undock Settings into its own window).
+    PopOut,
+    /// Leftward arrow glyph (Quiet-style Settings back/close action).
+    ArrowLeft,
+    /// Circled info glyph for the About Settings page.
+    Info,
     /// Settings gear glyph.
     Settings,
 }
@@ -249,6 +257,24 @@ impl IconName {
             Self::PanelLeft => {
                 let c = round_box(c, 3.0, 3.5, 14.0, 13.0, 2.2);
                 stroke_poly(c, &[8.0, 3.5, 8.0, 16.5])
+            }
+            Self::PanelRight => {
+                let c = round_box(c, 3.0, 3.5, 14.0, 13.0, 2.2);
+                stroke_poly(c, &[12.0, 3.5, 12.0, 16.5])
+            }
+            Self::PopOut => {
+                let c = stroke_poly(c, &[9.0, 4.5, 4.5, 4.5, 4.5, 15.5, 15.5, 15.5, 15.5, 11.0]);
+                let c = stroke_poly(c, &[11.5, 4.5, 15.5, 4.5, 15.5, 8.5]);
+                stroke_poly(c, &[9.8, 10.2, 15.5, 4.5])
+            }
+            Self::ArrowLeft => {
+                let c = stroke_poly(c, &[16.0, 10.0, 4.5, 10.0]);
+                stroke_poly(c, &[9.2, 5.2, 4.5, 10.0, 9.2, 14.8])
+            }
+            Self::Info => {
+                let c = ring(c, 10.0, 10.0, 7.0, false);
+                let c = stroke_poly(c, &[10.0, 9.4, 10.0, 13.8]);
+                ring(c, 10.0, 6.6, 0.85, true)
             }
             Self::Settings => {
                 let c = ring(c, 10.0, 10.0, 2.7, false);

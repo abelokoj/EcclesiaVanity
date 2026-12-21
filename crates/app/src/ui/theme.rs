@@ -1,9 +1,9 @@
-//! Multi-theme tactile design system for Ecclesia Vanity (3 Dark + 3 Light curated themes).
+//! Multi-theme tactile design system for Ecclesia Vanity (4 Dark + 4 Light curated themes).
 //!
-//! Provides six cohesive themes - **Graphite**, **Obsidian**, and **Ruby Forge** (Dark) plus
-//! **Paper**, **Glacier**, and **Parchment** (Light) - with matching NSH CSS tokens, top-to-bottom
-//! lighting gradients, specular 1px inner highlights, lifted drop shadows (`Finish`), and native
-//! spring motion presets.
+//! Provides eight cohesive themes - **Graphite**, **Obsidian**, **Ruby Forge**, and **Quiet Dark**
+//! (Dark) plus **Paper**, **Glacier**, **Parchment**, and **Quiet Light** (Light) - with matching
+//! NSH CSS tokens, top-to-bottom lighting gradients, specular 1px inner highlights, lifted drop
+//! shadows (`Finish`), and native spring motion presets.
 
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
@@ -129,7 +129,7 @@ impl HeaderStyle {
     }
 }
 
-/// Selectable desktop application theme (3 Dark themes + 3 Light themes).
+/// Selectable desktop application theme (4 Dark themes + 4 Light themes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppTheme {
@@ -140,35 +140,54 @@ pub enum AppTheme {
     Obsidian,
     /// Warm obsidian ink with luminous ruby accent (dark #3).
     RubyForge,
+    /// Calm neutral charcoal dark palette patterned after Quiet (`quiet.md`) with crisp cobalt blue accent (dark #4).
+    QuietDark,
     /// Warm architectural paper with crisp botanical citrus accent (default light).
     Paper,
     /// Cool arctic frost with ocean blue accent (light #2).
     Glacier,
     /// Soft warm linen parchment with burnished copper accent (light #3).
     Parchment,
+    /// Calm neutral light palette patterned after Quiet (`quiet.md`): sunken #EFF0F1 ground, pure white cards, and #3A85F7 blue accent (light #4).
+    QuietLight,
 }
 
 impl AppTheme {
-    /// All three built-in dark themes in picker order.
-    pub const ALL_DARK: [Self; 3] = [Self::Graphite, Self::Obsidian, Self::RubyForge];
-
-    /// All three built-in light themes in picker order.
-    pub const ALL_LIGHT: [Self; 3] = [Self::Paper, Self::Glacier, Self::Parchment];
-
-    /// All six built-in themes (3 dark followed by 3 light).
-    pub const ALL: [Self; 6] = [
+    /// All four built-in dark themes in picker order.
+    pub const ALL_DARK: [Self; 4] = [
         Self::Graphite,
         Self::Obsidian,
         Self::RubyForge,
+        Self::QuietDark,
+    ];
+
+    /// All four built-in light themes in picker order.
+    pub const ALL_LIGHT: [Self; 4] = [
         Self::Paper,
         Self::Glacier,
         Self::Parchment,
+        Self::QuietLight,
     ];
 
-    /// Returns `true` for the three dark themes and `false` for the three light themes.
+    /// All eight built-in themes (4 dark followed by 4 light).
+    pub const ALL: [Self; 8] = [
+        Self::Graphite,
+        Self::Obsidian,
+        Self::RubyForge,
+        Self::QuietDark,
+        Self::Paper,
+        Self::Glacier,
+        Self::Parchment,
+        Self::QuietLight,
+    ];
+
+    /// Returns `true` for the four dark themes and `false` for the four light themes.
     #[must_use]
     pub const fn is_dark(self) -> bool {
-        matches!(self, Self::Graphite | Self::Obsidian | Self::RubyForge)
+        matches!(
+            self,
+            Self::Graphite | Self::Obsidian | Self::RubyForge | Self::QuietDark
+        )
     }
 
     /// Returns the matching NSH [`Appearance`] for OS window chrome and adaptive widgets.
@@ -188,9 +207,11 @@ impl AppTheme {
             Self::Graphite => "Graphite",
             Self::Obsidian => "Obsidian",
             Self::RubyForge => "Ruby Forge",
+            Self::QuietDark => "Quiet Dark",
             Self::Paper => "Paper",
             Self::Glacier => "Glacier",
             Self::Parchment => "Parchment",
+            Self::QuietLight => "Quiet Light",
         }
     }
 
@@ -201,9 +222,15 @@ impl AppTheme {
             Self::Graphite => "Charcoal graphite dark studio with vivid citrus highlights",
             Self::Obsidian => "Midnight sapphire dark studio with electric cyan accents",
             Self::RubyForge => "Warm obsidian dark studio with luminous ruby accents",
+            Self::QuietDark => {
+                "Quiet neutral charcoal (#1C1C1C) with elevated #262626 cards and blue accent"
+            }
             Self::Paper => "Warm architectural paper light studio with citrus accents",
             Self::Glacier => "Crisp arctic frost light studio with ocean blue accents",
             Self::Parchment => "Soft warm linen light studio with burnished copper accents",
+            Self::QuietLight => {
+                "Quiet sunken neutral (#EFF0F1) with pure white cards and #3A85F7 blue accent"
+            }
         }
     }
 
@@ -222,6 +249,8 @@ impl AppTheme {
             Self::Paper => 3,
             Self::Glacier => 4,
             Self::Parchment => 5,
+            Self::QuietDark => 6,
+            Self::QuietLight => 7,
         }
     }
 
@@ -232,6 +261,8 @@ impl AppTheme {
             3 => Self::Paper,
             4 => Self::Glacier,
             5 => Self::Parchment,
+            6 => Self::QuietDark,
+            7 => Self::QuietLight,
             _ => Self::Graphite,
         }
     }
@@ -243,9 +274,11 @@ impl AppTheme {
             Self::Graphite => &GRAPHITE,
             Self::Obsidian => &OBSIDIAN,
             Self::RubyForge => &RUBY_FORGE,
+            Self::QuietDark => &QUIET_DARK,
             Self::Paper => &PAPER,
             Self::Glacier => &GLACIER,
             Self::Parchment => &PARCHMENT,
+            Self::QuietLight => &QUIET_LIGHT,
         }
     }
 
@@ -457,6 +490,47 @@ const RUBY_FORGE: ThemePalette = ThemePalette {
     is_dark: true,
 };
 
+const QUIET_DARK: ThemePalette = ThemePalette {
+    // Patterned after Quiet (`s1dashu/quiet-md`): #1c1c1c page ground, #262626 Neutral-800 cards,
+    // #2c2c2e raised popovers, #fafafa foreground, #a1a1a1 muted text, and #3a85f7/#5d99f8 blue.
+    background: 0x1c1c1c,
+    surface: 0x262626,
+    popover: 0x2c2c2e,
+    inset: 0x171717,
+    raised: 0x2f2f2f,
+    border: 0x363638,
+    line: 0x2f2f31,
+    text: 0xfafafa,
+    muted: 0xa1a1a1,
+    faint: 0x8a8a8e,
+    accent: 0x5d99f8,
+    accent_fill: 0x3a85f7,
+    on_accent: 0xffffff,
+    light: 0xe5e5e5,
+    on_light: 0x171717,
+    track: 0x383838,
+    knob: 0xfafafa,
+    code: 0xe5e5e5,
+    info: 0x5d99f8,
+    warn: 0xffb900,
+    danger: 0xff6467,
+    up: 0x00c950,
+    accent_tint: 0x3a85f7,
+    card_top: 0x282828,
+    card_bot: 0x252525,
+    raised_top: 0x333335,
+    raised_bot: 0x2c2c2e,
+    pill_top: 0x363638,
+    pill_bot: 0x2f2f31,
+    light_top: 0xf0f0f0,
+    light_bot: 0xdcdcdc,
+    accent_top: 0x4b92fa,
+    accent_bot: 0x2f74e0,
+    danger_top: 0xff7073,
+    danger_bot: 0xe64d52,
+    is_dark: true,
+};
+
 const PAPER: ThemePalette = ThemePalette {
     background: 0xf4f4f2,
     surface: 0xffffff,
@@ -571,6 +645,47 @@ const PARCHMENT: ThemePalette = ThemePalette {
     accent_bot: 0xa84a06,
     danger_top: 0xd94450,
     danger_bot: 0xb82935,
+    is_dark: false,
+};
+
+const QUIET_LIGHT: ThemePalette = ThemePalette {
+    // Patterned after Quiet (`s1dashu/quiet-md`): sunken #eff0f1 window surface, pure white #ffffff
+    // cards, #e5e5e5 Neutral-200 borders, #1f2225 text, #737373 muted text, and #3a85f7 blue accent.
+    background: 0xeff0f1,
+    surface: 0xffffff,
+    popover: 0xffffff,
+    inset: 0xf5f5f5,
+    raised: 0xfafafa,
+    border: 0xe5e5e5,
+    line: 0xeaebeb,
+    text: 0x1f2225,
+    muted: 0x5c5f63,
+    faint: 0x6b6f75,
+    accent: 0x2f74e0,
+    accent_fill: 0x3a85f7,
+    on_accent: 0xffffff,
+    light: 0x171717,
+    on_light: 0xfafafa,
+    track: 0xe5e5e5,
+    knob: 0xffffff,
+    code: 0x303335,
+    info: 0x3a85f7,
+    warn: 0xbb4d00,
+    danger: 0xe7000b,
+    up: 0x00a63e,
+    accent_tint: 0x3a85f7,
+    card_top: 0xffffff,
+    card_bot: 0xfefefe,
+    raised_top: 0xffffff,
+    raised_bot: 0xf5f5f5,
+    pill_top: 0xffffff,
+    pill_bot: 0xf5f5f5,
+    light_top: 0x262626,
+    light_bot: 0x171717,
+    accent_top: 0x4b92fa,
+    accent_bot: 0x2f74e0,
+    danger_top: 0xef1f2a,
+    danger_bot: 0xc9000a,
     is_dark: false,
 };
 
@@ -1137,10 +1252,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn six_themes_cover_three_dark_and_three_light_distinct_palettes() {
-        assert_eq!(AppTheme::ALL.len(), 6);
-        assert_eq!(AppTheme::ALL_DARK.len(), 3);
-        assert_eq!(AppTheme::ALL_LIGHT.len(), 3);
+    fn eight_themes_cover_four_dark_and_four_light_distinct_palettes() {
+        assert_eq!(AppTheme::ALL.len(), 8);
+        assert_eq!(AppTheme::ALL_DARK.len(), 4);
+        assert_eq!(AppTheme::ALL_LIGHT.len(), 4);
 
         for theme in AppTheme::ALL_DARK {
             assert!(theme.is_dark());
@@ -1181,6 +1296,71 @@ mod tests {
             assert!(!style.badge().is_empty());
             assert!(!style.label().is_empty());
             assert!(!style.summary().is_empty());
+        }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let ch = |shift: u32| -> f64 {
+            let v = f64::from((hex >> shift) & 0xff) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_eight_themes_meet_wcag_aa_contrast_ratios() {
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            for (name, bg) in [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("raised", p.raised),
+                ("inset", p.inset),
+            ] {
+                let ratio = contrast_ratio(p.text, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} primary text on {name} must meet WCAG AA 4.5:1 (got {ratio:.2}:1)",
+                    theme.label()
+                );
+            }
+            for (name, bg) in [("background", p.background), ("surface", p.surface)] {
+                let ratio = contrast_ratio(p.muted, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} muted text on {name} must meet WCAG AA 4.5:1 (got {ratio:.2}:1)",
+                    theme.label()
+                );
+            }
+            let on_acc = contrast_ratio(p.on_accent, p.accent_fill);
+            assert!(
+                on_acc >= 3.5,
+                "{} on_accent on accent_fill contrast too low (got {on_acc:.2}:1)",
+                theme.label()
+            );
+            let on_lt = contrast_ratio(p.on_light, p.light);
+            assert!(
+                on_lt >= 7.0,
+                "{} on_light on light contrast must exceed 7:1 (got {on_lt:.2}:1)",
+                theme.label()
+            );
+            let acc_ui = contrast_ratio(p.accent, p.surface);
+            assert!(
+                acc_ui >= 3.5,
+                "{} accent on surface must exceed 3.5:1 (got {acc_ui:.2}:1)",
+                theme.label()
+            );
         }
     }
 

@@ -1463,4 +1463,145 @@ mod tests {
         assert!((diff_ci.difficulty().expected_attempts - 65_536.0).abs() < 1.0);
         assert!((diff_cs.difficulty().expected_attempts - 1_048_576.0).abs() < 1.0);
     }
+
+    #[test]
+    fn documented_regex_examples_all_compile_and_match() {
+        let cases: &[(RegexEngine, bool, &str, &str, Option<&str>)] = &[
+            // RE2 (Fast)
+            (
+                RegexEngine::RustDfa,
+                false,
+                r"^0x0000.*cafe$",
+                "0x0000a1b2c3d4e5f60718293a4b5c6d7e8f90cafe",
+                Some("0x0001a1b2c3d4e5f60718293a4b5c6d7e8f90cafe"),
+            ),
+            (
+                RegexEngine::RustDfa,
+                false,
+                r"^0x(dead|beef|cafe|c0de)",
+                "0xdead1234567890abcdef1234567890abcdef1234",
+                Some("0x1234567890abcdef1234567890abcdef12345678"),
+            ),
+            (
+                RegexEngine::RustDfa,
+                false,
+                r"^0x0{5,}",
+                "0x000008a9b0c1d2e3f4a5b6c7d8e9f0123456789a",
+                Some("0x00008a9b0c1d2e3f4a5b6c7d8e9f0123456789ab"),
+            ),
+            (
+                RegexEngine::RustDfa,
+                false,
+                r"^0x[0-9]{6}",
+                "0x420690abcdef1234567890abcdef1234567890ab",
+                Some("0x42069aabcdef1234567890abcdef1234567890ab"),
+            ),
+            (
+                RegexEngine::RustDfa,
+                true,
+                r"^0x5aAeb",
+                "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+                None,
+            ),
+            // PCRE (\1)
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"^0x([0-9a-f]{4}).*\1$",
+                "0x1337aabbccddeeff001122334455667788991337",
+                Some("0x1337aabbccddeeff00112233445566778899beef"),
+            ),
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"([0-9a-f])\1{5}",
+                "0x1234567890aaaaaa1234567890abcdef12345678",
+                Some("0x1234567890aaaaab1234567890abcdef12345678"),
+            ),
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"^0x([0-9a-f])([0-9a-f])([0-9a-f])\3\2\1",
+                "0xabccba1234567890abcdef1234567890abcdef12",
+                Some("0xabcabc1234567890abcdef1234567890abcdef12"),
+            ),
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"^0x000(?!0)",
+                "0x000f1234567890abcdef1234567890abcdef1234",
+                Some("0x00001234567890abcdef1234567890abcdef1234"),
+            ),
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"^(?=.*dead)(?=.*cafe)",
+                "0x1111cafe22223333444455556666dead77778888",
+                Some("0x1111cafe22223333444455556666beef77778888"),
+            ),
+            (
+                RegexEngine::PcreBackref,
+                false,
+                r"(?<=00)cafe$",
+                "0x1234567890abcdef1234567890abcdef1200cafe",
+                Some("0x1234567890abcdef1234567890abcdef1211cafe"),
+            ),
+            // Oniguruma
+            (
+                RegexEngine::Oniguruma,
+                false,
+                r"^0x[a-f&&[^bd]]{6}",
+                "0xacefae1234567890abcdef1234567890abcdef12",
+                Some("0xabcdef1234567890abcdef1234567890abcdef12"),
+            ),
+            (
+                RegexEngine::Oniguruma,
+                false,
+                r"^0x(?<tag>[0-9a-f]{4}).*\k<tag>$",
+                "0xc0de11223344556677889900aabbccddeeffc0de",
+                Some("0xc0de11223344556677889900aabbccddeeffbeef"),
+            ),
+            (
+                RegexEngine::Oniguruma,
+                false,
+                r"^0x(?>0{4,})[a-f]{2}",
+                "0x0000af1234567890abcdef1234567890abcdef12",
+                Some("0x0000121234567890abcdef1234567890abcdef12"),
+            ),
+            (
+                RegexEngine::Oniguruma,
+                false,
+                r"^0x([[:digit:]]{4}).*\1$",
+                "0x2026aabbccddeeff001122334455667788992026",
+                Some("0x2026aabbccddeeff001122334455667788992025"),
+            ),
+            (
+                RegexEngine::Oniguruma,
+                false,
+                r"^0x([a-f]{2})\1(?=[0-9]{4})",
+                "0xabab1234cdef0123456789abcdef0123456789ab",
+                Some("0xabab123acdef0123456789abcdef0123456789ab"),
+            ),
+        ];
+
+        for &(engine, cs, pat, yes_addr, no_addr) in cases {
+            let compiled = CompiledFilter::compile(&VanitySpec {
+                regex_patterns: vec![pat.to_owned()],
+                regex_engine: engine,
+                regex_case_sensitive: cs,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("doc example `{pat}` ({engine:?}) failed to compile: {e}"));
+            assert!(
+                compiled.matches_hex_str(yes_addr),
+                "doc example `{pat}` ({engine:?}) should match {yes_addr}"
+            );
+            if let Some(bad) = no_addr {
+                assert!(
+                    !compiled.matches_hex_str(bad),
+                    "doc example `{pat}` ({engine:?}) should reject {bad}"
+                );
+            }
+        }
+    }
 }

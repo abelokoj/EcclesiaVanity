@@ -47,6 +47,7 @@ use crate::{
         SavedRunPreset, clamp_clipboard_clear_secs, clamp_font_scale_percent, clamp_sidebar_width,
         clamp_ui_scale_percent,
     },
+    system_fonts::{self, SystemFontEntry},
     ui::{
         search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
         theme::{self, AppTheme, HeaderStyle},
@@ -146,18 +147,63 @@ pub enum ResultsTab {
     Inspector,
 }
 
-/// Active section inside the dedicated Settings drawer.
+/// Active page inside the Quiet-patterned dockable/undockable Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
-    /// Header layout (A/B/C/D), 6 Dark/Light themes, and App Icon style.
+    /// Header layout (A/B/C/D), 8 Dark/Light themes, App Icon, Display/Font Scale, Address Font.
     #[default]
     LayoutAndTheme,
     /// Search animation style, motion preview, and Before/Current/After scan colors.
     Animations,
-    /// Privacy Shield, auto-clear clipboard delay, auto-mask on blur, and global split copy.
+    /// Privacy Shield, auto-clear clipboard delay, auto-mask on blur, encrypted vault, entropy.
     Privacy,
-    /// OpenCL GPU / Multi-Core CPU device targeting and batch/thread tuning.
+    /// OpenCL GPU / Multi-Core CPU device targeting, thermal duty, and batch/thread tuning.
     Hardware,
+    /// Version, architecture summary, project repository, and Settings window docking info.
+    About,
+}
+
+impl SettingsTab {
+    /// Ordered sidebar navigation pages for the Quiet-patterned Settings layout.
+    pub const ALL: [Self; 5] = [
+        Self::LayoutAndTheme,
+        Self::Animations,
+        Self::Privacy,
+        Self::Hardware,
+        Self::About,
+    ];
+
+    /// Sidebar navigation label and page heading.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LayoutAndTheme => "Layout & Theme",
+            Self::Animations => "Animations",
+            Self::Privacy => "Privacy",
+            Self::Hardware => "Hardware",
+            Self::About => "About",
+        }
+    }
+
+    /// Concise one-line page description shown beneath the page title.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::LayoutAndTheme => {
+                "Titlebar layout, color themes, app icon, UI & font scaling, and address display font."
+            }
+            Self::Animations => {
+                "Live search canvas visuals, automatic run rotation, and scan-zone highlight colors."
+            }
+            Self::Privacy => {
+                "OS capture shield, clipboard wipe timer, sectioned secret copy, encrypted vault, and entropy."
+            }
+            Self::Hardware => {
+                "Zero-SDK OpenCL GPU selection, laptop thermal duty cycle, and CPU thread configuration."
+            }
+            Self::About => "Build version, post-quantum security architecture, and project links.",
+        }
+    }
 }
 
 /// Identifies each independently scrollable pane whose vertical scroll offset survives theme and
@@ -166,14 +212,16 @@ pub enum SettingsTab {
 pub enum ScrollSlot {
     /// Left configuration sidebar scroll container.
     Sidebar,
-    /// Dedicated Settings drawer: `Layout & Theme` tab.
+    /// Settings: `Layout & Theme` page.
     SettingsLayout,
-    /// Dedicated Settings drawer: `Animations` tab.
+    /// Settings: `Animations` page.
     SettingsAnimations,
-    /// Dedicated Settings drawer: `Privacy` tab.
+    /// Settings: `Privacy` page.
     SettingsPrivacy,
-    /// Dedicated Settings drawer: `Hardware` tab.
+    /// Settings: `Hardware` page.
     SettingsHardware,
+    /// Settings: `About` page.
+    SettingsAbout,
     /// Main workspace: `Live Matches` scroll container.
     LiveMatches,
     /// Main workspace: `SQLite Vault` scroll container.
@@ -183,7 +231,7 @@ pub enum ScrollSlot {
 }
 
 impl ScrollSlot {
-    const COUNT: usize = 8;
+    const COUNT: usize = 9;
 
     const fn index(self) -> usize {
         match self {
@@ -192,9 +240,10 @@ impl ScrollSlot {
             Self::SettingsAnimations => 2,
             Self::SettingsPrivacy => 3,
             Self::SettingsHardware => 4,
-            Self::LiveMatches => 5,
-            Self::Vault => 6,
-            Self::Inspector => 7,
+            Self::SettingsAbout => 5,
+            Self::LiveMatches => 6,
+            Self::Vault => 7,
+            Self::Inspector => 8,
         }
     }
 
@@ -206,6 +255,7 @@ impl ScrollSlot {
             SettingsTab::Animations => Self::SettingsAnimations,
             SettingsTab::Privacy => Self::SettingsPrivacy,
             SettingsTab::Hardware => Self::SettingsHardware,
+            SettingsTab::About => Self::SettingsAbout,
         }
     }
 }
@@ -438,13 +488,16 @@ pub struct AppController {
     /// Per-item set of already-copied section indices for out-of-order copy feedback.
     pub copied_parts: Signal<HashMap<String, HashSet<usize>>>,
 
-    /// Active desktop color theme (3 Dark themes + 3 Light themes).
+    /// Active desktop color theme (4 Dark themes + 4 Light themes).
     pub theme: Signal<AppTheme>,
     /// Active merged titlebar & header chrome style (Design A, B, C, or D).
     pub header_style: Signal<HeaderStyle>,
-    /// Whether the dedicated Settings slide-over drawer is currently open.
+    /// Whether Settings is currently open (either docked or in its own standalone OS window).
     pub settings_open: Signal<bool>,
-    /// Active category tab inside the dedicated Settings drawer.
+    /// Whether Settings pops out into its own standalone desktop window (`true`) or stays docked
+    /// inside the main window (`false`).
+    pub settings_undocked: Signal<bool>,
+    /// Active page inside Settings.
     pub settings_tab: Signal<SettingsTab>,
     /// Last selected dark theme remembered for the quick Dark/Light toggle button.
     last_dark_theme: Signal<AppTheme>,
@@ -468,6 +521,11 @@ pub struct AppController {
     pub font_scale_percent: Signal<u16>,
     /// Editable percentage input buffer for overall app font scale.
     pub font_scale_text: Signal<String>,
+    /// Selected installed system font family for displaying Ethereum addresses (`""` = System
+    /// Default Monospace).
+    pub address_font: Signal<String>,
+    /// Installed OS font families discovered on this machine (monospace first, then proportional).
+    pub system_fonts: Signal<Vec<SystemFontEntry>>,
     /// Active live search animation style.
     pub search_anim: Signal<SearchAnimStyle>,
     /// User-configurable Before / Current / After scan-zone animation colors.
@@ -513,6 +571,9 @@ pub struct AppController {
     pub export_pass_input: Signal<String>,
     /// Two-step destructive confirmation flag for shredding all rows in the SQLite vault.
     pub confirm_clear_vault: Signal<bool>,
+    /// Two-step destructive confirmation flag for resetting an encrypted vault (deleting all saved
+    /// wallets and removing encryption metadata so the user can start fresh).
+    pub confirm_reset_vault: Signal<bool>,
     /// Two-step destructive confirmation target for deleting a single wallet from the SQLite vault.
     pub pending_delete_vault_id: Signal<Option<i64>>,
 
@@ -522,6 +583,8 @@ pub struct AppController {
     pub inspector_input_visible: Signal<bool>,
     /// Offline Inspector: optional BIP-39 passphrase (RAM-only).
     pub inspector_passphrase: Signal<String>,
+    /// Offline Inspector: selected HD derivation path preset ID (or `"custom"`).
+    pub inspector_hd_preset: Signal<String>,
     /// Offline Inspector: base BIP-32/BIP-44 derivation path.
     pub inspector_hd_path: Signal<String>,
     /// Offline Inspector: verified derived wallet accounts (`1..=5`).
@@ -701,6 +764,7 @@ impl AppController {
             theme: signal(initial_theme),
             header_style: signal(saved.header_style),
             settings_open: signal(false),
+            settings_undocked: signal(saved.settings_undocked),
             settings_tab: signal(SettingsTab::LayoutAndTheme),
             last_dark_theme: signal(if initial_theme.is_dark() {
                 initial_theme
@@ -720,6 +784,8 @@ impl AppController {
             ui_scale_text: signal(initial_ui_scale.to_string()),
             font_scale_percent: signal(initial_font_scale),
             font_scale_text: signal(initial_font_scale.to_string()),
+            address_font: signal(system_fonts::normalize_address_font(&saved.address_font)),
+            system_fonts: signal(system_fonts::cached_system_fonts()),
             search_anim: signal(saved.search_anim),
             anim_before_text: signal(initial_anim_colors.before.clone()),
             anim_current_text: signal(initial_anim_colors.current.clone()),
@@ -741,10 +807,12 @@ impl AppController {
             vault_pass_confirm: signal(String::new()),
             export_pass_input: signal(String::new()),
             confirm_clear_vault: signal(false),
+            confirm_reset_vault: signal(false),
             pending_delete_vault_id: signal(None),
             inspector_input: signal(String::new()),
             inspector_input_visible: signal(false),
             inspector_passphrase: signal(String::new()),
+            inspector_hd_preset: signal(preset_id_for_path(default_hd).to_owned()),
             inspector_hd_path: signal(default_hd.to_owned()),
             inspector_results: signal(Vec::new()),
             inspector_error: signal(None),
@@ -854,10 +922,45 @@ impl AppController {
                     c_esc.close_settings();
                 } else if c_esc.confirm_clear_vault.get_untracked() {
                     c_esc.cancel_clear_vault();
+                } else if c_esc.confirm_reset_vault.get_untracked() {
+                    c_esc.cancel_reset_vault();
                 } else if c_esc.pending_delete_vault_id.get_untracked().is_some() {
                     c_esc.cancel_delete_vault_wallet();
                 }
             });
+        });
+    }
+
+    /// Installs keyboard shortcuts scoped to the standalone popped-out Settings window so `Escape`,
+    /// `Ctrl/Cmd+,`, `Ctrl/Cmd+L`, and zoom shortcuts work identically when Settings has focus.
+    pub fn install_settings_window_shortcuts(&self) {
+        let c_esc = self.clone();
+        let c_toggle = self.clone();
+        let c_lock = self.clone();
+        let c_zoom_in = self.clone();
+        let c_zoom_out = self.clone();
+        let c_zoom_reset = self.clone();
+        on_key("escape", move |_| {
+            if c_esc.confirm_reset_vault.get_untracked() {
+                c_esc.cancel_reset_vault();
+            } else {
+                c_esc.close_settings();
+            }
+        });
+        on_key("mod+,", move |_| {
+            c_toggle.toggle_settings();
+        });
+        on_key("mod+l", move |_| {
+            c_lock.lock_privacy();
+        });
+        on_key("mod+plus", move |_| {
+            c_zoom_in.step_ui_scale(crate::settings::UI_SCALE_STEP_PERCENT as i16);
+        });
+        on_key("mod+minus", move |_| {
+            c_zoom_out.step_ui_scale(-(crate::settings::UI_SCALE_STEP_PERCENT as i16));
+        });
+        on_key("mod+0", move |_| {
+            c_zoom_reset.reset_ui_scale();
         });
     }
 
@@ -914,12 +1017,14 @@ impl AppController {
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
             theme: self.theme.get_untracked(),
             header_style: self.header_style.get_untracked(),
+            settings_undocked: self.settings_undocked.get_untracked(),
             dark_mode: self.theme.get_untracked().is_dark(),
             app_icon: self.app_icon.get_untracked(),
             app_icon_follow_theme: self.app_icon_follow_theme.get_untracked(),
             app_icon_dark_variant: self.app_icon_dark_variant.get_untracked(),
             ui_scale_percent: clamp_ui_scale_percent(self.ui_scale_percent.get_untracked()),
             font_scale_percent: clamp_font_scale_percent(self.font_scale_percent.get_untracked()),
+            address_font: system_fonts::normalize_address_font(&self.address_font.get_untracked()),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
             search_anim: self.search_anim.get_untracked(),
             search_anim_colors: self.search_anim_colors.get_untracked().normalized(),
@@ -956,6 +1061,20 @@ impl AppController {
     /// Updates the custom HD derivation path text and keeps preset selection aligned.
     pub fn set_custom_hd_path(&self, path: String) {
         self.hd_path.set(path);
+    }
+
+    /// Selects an HD derivation path preset for the Offline Wallet Inspector (or activates custom
+    /// manual path entry).
+    pub fn select_inspector_hd_preset(&self, preset_id: &str) {
+        batch(|| {
+            self.inspector_hd_preset.set(preset_id.to_owned());
+            if preset_id != CUSTOM_HD_PRESET_ID
+                && let Some(preset) = find_preset(preset_id)
+                && !preset.path.is_empty()
+            {
+                self.inspector_hd_path.set(preset.path.to_owned());
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -1374,6 +1493,7 @@ impl AppController {
             self.inspector_error.set(None);
             self.inspector_note.set(None);
             self.confirm_clear_vault.set(false);
+            self.confirm_reset_vault.set(false);
             self.pending_delete_vault_id.set(None);
             if was_encrypted {
                 self.vault_rows.set(Vec::new());
@@ -1762,13 +1882,13 @@ impl AppController {
         self.persist_settings();
     }
 
-    /// Toggles the dedicated Settings slide-over drawer open or closed.
+    /// Toggles Settings open or closed (either in its standalone window or docked inside the main window).
     pub fn toggle_settings(&self) {
         let next = !self.settings_open.get_untracked();
         self.settings_open.set(next);
     }
 
-    /// Opens the dedicated Settings drawer directly to `tab`.
+    /// Opens Settings directly to `tab`.
     pub fn open_settings(&self, tab: SettingsTab) {
         batch(|| {
             self.settings_tab.set(tab);
@@ -1776,9 +1896,32 @@ impl AppController {
         });
     }
 
-    /// Closes the dedicated Settings drawer.
+    /// Closes Settings (both docked drawer and standalone window).
     pub fn close_settings(&self) {
-        self.settings_open.set(false);
+        batch(|| {
+            self.settings_open.set(false);
+            self.confirm_reset_vault.set(false);
+        });
+    }
+
+    /// Switches Settings between standalone popped-out window (`undocked = true`) and docked
+    /// in-window panel (`undocked = false`), keeping the active page and scroll position intact.
+    pub fn set_settings_undocked(&self, undocked: bool) {
+        batch(|| {
+            self.settings_undocked.set(undocked);
+            self.status_message.set(if undocked {
+                "Settings undocked into standalone window".to_owned()
+            } else {
+                "Settings docked inside main window".to_owned()
+            });
+        });
+        self.persist_settings();
+    }
+
+    /// Toggles Settings between standalone popped-out window and docked inside the main window.
+    pub fn toggle_settings_docked(&self) {
+        let next = !self.settings_undocked.get_untracked();
+        self.set_settings_undocked(next);
     }
 
     /// Returns the last recorded vertical scroll offset (in points) for `slot`.
@@ -1990,6 +2133,54 @@ impl AppController {
         self.persist_settings();
     }
 
+    // -------------------------------------------------------------------------
+    // System Font Selection for Ethereum Address Display
+    // -------------------------------------------------------------------------
+
+    /// Reactive CSS `font-family` stack applied to displayed Ethereum addresses (with automatic
+    /// `ui-monospace, monospace` fallback for any missing glyph or unavailable font).
+    #[must_use]
+    pub fn address_font_css(&self) -> SharedString {
+        let family = self.address_font.get();
+        system_fonts::address_font_css_stack(&family)
+    }
+
+    /// Selects an installed system font family for displaying Ethereum addresses (or `""` for
+    /// System Default Monospace) and persists the choice immediately.
+    pub fn set_address_font(&self, family: impl Into<String>) {
+        let raw = family.into();
+        let norm = system_fonts::normalize_address_font(&raw);
+        let msg = if norm.is_empty() {
+            "Address display font reset to System Default (Monospace)".to_owned()
+        } else {
+            format!("Address display font set to {norm}")
+        };
+        batch(|| {
+            self.address_font.set(norm);
+            self.error_message.set(None);
+            self.status_message.set(msg);
+        });
+        self.persist_settings();
+    }
+
+    /// Restores the Ethereum address display font to System Default Monospace.
+    pub fn reset_address_font(&self) {
+        self.set_address_font(system_fonts::SYSTEM_DEFAULT_FONT_ID);
+    }
+
+    /// Rescans installed OS system fonts so newly installed fonts appear without restarting.
+    pub fn refresh_system_fonts(&self) {
+        let fonts = system_fonts::scan_system_fonts();
+        let total = fonts.len();
+        let mono = fonts.iter().filter(|f| f.monospaced).count();
+        batch(|| {
+            self.system_fonts.set(fonts);
+            self.status_message.set(format!(
+                "Detected {total} installed system font(s) ({mono} monospace)"
+            ));
+        });
+    }
+
     fn active_vault_cipher(&self) -> Option<VaultCipher> {
         self.vault_cipher.lock().ok().and_then(|g| g.clone())
     }
@@ -2181,6 +2372,67 @@ impl AppController {
                 Err(err) => {
                     self.error_message
                         .set(Some(format!("Vault shred failed: {err}")));
+                }
+            },
+            Err(err) => {
+                self.error_message
+                    .set(Some(format!("Vault open failed: {err}")));
+            }
+        }
+    }
+
+    /// Arms two-step destructive confirmation before resetting the encrypted vault (deleting all
+    /// saved wallets and removing vault encryption metadata).
+    pub fn request_reset_vault(&self) {
+        self.confirm_reset_vault.set(true);
+        self.status_message.set(
+            "Click Confirm Reset Vault to permanently delete all saved items and remove vault encryption (Esc cancels)"
+                .to_owned(),
+        );
+    }
+
+    /// Cancels an armed reset-vault confirmation.
+    pub fn cancel_reset_vault(&self) {
+        self.confirm_reset_vault.set(false);
+    }
+
+    /// Permanently resets the vault: stops any running search, zeroizes the in-memory cipher,
+    /// deletes all saved wallets and encryption metadata, scrubs freed SQLite pages/WAL frames,
+    /// and switches storage safely back to `Memory-Only` until re-encrypted.
+    pub fn confirm_reset_vault_now(&self) {
+        self.confirm_reset_vault.set(false);
+        if self.running.get_untracked() {
+            self.stop_search();
+        }
+        if let Ok(mut guard) = self.vault_cipher.lock() {
+            *guard = None;
+        }
+        match VaultStore::open(&self.vault_path) {
+            Ok(mut store) => match store.reset_vault() {
+                Ok(removed) => {
+                    batch(|| {
+                        self.vault_encrypted.set(false);
+                        self.vault_unlocked.set(false);
+                        self.vault_total.set(0);
+                        self.vault_rows.set(Vec::new());
+                        self.vault_pass_input.set(String::new());
+                        self.vault_pass_confirm.set(String::new());
+                        self.confirm_clear_vault.set(false);
+                        self.pending_delete_vault_id.set(None);
+                        if self.run_storage_mode.get_untracked() == RunStorageMode::SaveToVault {
+                            self.run_storage_mode.set(RunStorageMode::MemoryOnly);
+                            self.dry_run.set(false);
+                        }
+                        self.error_message.set(None);
+                        self.status_message.set(format!(
+                            "Vault reset: permanently deleted {removed} saved wallet(s), cleared encryption, and scrubbed SQLite pages"
+                        ));
+                    });
+                    self.refresh_vault();
+                }
+                Err(err) => {
+                    self.error_message
+                        .set(Some(format!("Vault reset failed: {err}")));
                 }
             },
             Err(err) => {
