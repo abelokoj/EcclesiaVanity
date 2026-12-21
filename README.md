@@ -19,7 +19,9 @@ EcclesiaVanity/
 ├── docs/               # Security, quantum resistance, Profanity immunity & HD derivation path guide
 ├── platforms/          # Platform runtime and Windows Inno Setup packaging scripts
 ├── tests/              # Integration verification suite notes
-└── vendor/             # Vendoring policy (zero vendored forks required)
+├── vendor/             # Vendoring policy (zero vendored forks required)
+├── SECURITY.md         # GitHub security policy, controls inventory & threat-model boundaries
+└── THIRD_PARTY_NOTICES.md
 ```
 
 ## Key Capabilities
@@ -92,7 +94,8 @@ cargo xtask audit
 
 ## Security, Quantum Resistance & Derivation Guide
 
-For the full post-quantum threat model (Grover's & Shor's algorithms, why Web3 Keystore V3 uses `aes-128-ctr` while Ecclesia Vanity's vault uses Argon2id + AES-256-GCM, and how `CREATE2` smart accounts enable seamless post-quantum signer upgrades), Profanity 32-bit PRNG immunity proof, BIP-32/BIP-44 path comparison table, cross-platform OS hardening matrix, and offline Foundry verification commands, see [docs/SECURITY_AND_DERIVATION_PATHS.md](docs/SECURITY_AND_DERIVATION_PATHS.md).
+- **[SECURITY.md](SECURITY.md)** - Vulnerability reporting policy, complete security controls inventory (Argon2id + AES-256-GCM vault, HKDF-SHA512 extra entropy, VRAM/RAM zeroization, OS crash-dump & clipboard hardening, Profanity immunity, post-quantum posture), threat-model boundaries, and audit verification commands.
+- **[docs/SECURITY_AND_DERIVATION_PATHS.md](docs/SECURITY_AND_DERIVATION_PATHS.md)** - Full post-quantum threat model (Grover's & Shor's algorithms, why Web3 Keystore V3 uses `aes-128-ctr` while Ecclesia Vanity's vault uses Argon2id + AES-256-GCM, and how `CREATE2` smart accounts enable seamless post-quantum signer upgrades), Profanity 32-bit PRNG immunity proof, BIP-32/BIP-44 path comparison table, cross-platform OS hardening matrix, and offline Foundry `cast` verification commands.
 
 ## Security Notice
 

@@ -1,6 +1,6 @@
 # Security, Quantum Resistance & HD Derivation Path Guide
 
-This guide explains the cryptographic architecture, post-quantum threat model, Profanity-immunity guarantee, BIP-32/BIP-44 HD derivation path trade-offs, and cross-platform privacy protections built into **Ecclesia Vanity**.
+This guide explains the cryptographic architecture, post-quantum threat model, Profanity-immunity guarantee, BIP-32/BIP-44 HD derivation path trade-offs, and cross-platform privacy protections built into **Ecclesia Vanity**. For our vulnerability disclosure policy, full controls inventory, and threat-model boundaries, also see [SECURITY.md](../SECURITY.md).
 
 ---
 
