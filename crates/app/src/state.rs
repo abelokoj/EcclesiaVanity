@@ -33,7 +33,10 @@ use crate::{
     hd_presets::{CUSTOM_HD_PRESET_ID, find_preset, preset_id_for_path},
     privacy_shield,
     secret_split::{SecretSection, next_split_parts, normalize_split_parts},
-    settings::AppSettings,
+    settings::{
+        AppSettings, MAX_CLIPBOARD_CLEAR_SECS, MIN_CLIPBOARD_CLEAR_SECS, SIDEBAR_WIDTH_STEP,
+        clamp_clipboard_clear_secs, clamp_sidebar_width,
+    },
     ui::search_anim::SearchAnimStyle,
 };
 
@@ -221,6 +224,10 @@ pub struct AppController {
     pub shield_mode_label: Signal<String>,
     /// Automatically wipe sensitive clipboard entries after copying.
     pub auto_clear_clipboard: Signal<bool>,
+    /// Configured auto-clear delay in seconds (`1..=3600`, default `30`).
+    pub clipboard_clear_secs: Signal<u64>,
+    /// Editable text representation of `clipboard_clear_secs` in the Privacy card.
+    pub clipboard_clear_secs_text: Signal<String>,
     /// Remaining seconds before copied secret is cleared from clipboard (`None` = idle).
     pub clipboard_countdown: Signal<Option<u64>>,
     /// Automatically mask revealed secrets when the window loses focus.
@@ -244,14 +251,16 @@ pub struct AppController {
     pub anim_phase: Signal<f32>,
     /// Whether the user enabled live animation preview while idle in the Appearance card.
     pub anim_previewing: Signal<bool>,
+    /// Whether the left configuration sidebar is collapsed into a slim icon rail.
+    pub sidebar_collapsed: Signal<bool>,
+    /// Current expanded width of the left configuration sidebar in points (`280..=520`).
+    pub sidebar_width: Signal<u16>,
 
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
     pub error_message: Signal<Option<String>>,
 
-    /// Configured auto-clear delay in seconds.
-    clipboard_clear_secs: u64,
     /// Monotonic counter invalidating earlier clipboard auto-clear timers on new copies.
     clipboard_gen: Arc<AtomicU64>,
     /// Monotonic counter invalidating earlier animation loops.
@@ -315,6 +324,9 @@ impl AppController {
             pattern: signal(String::new()),
         }];
 
+        let initial_clear_secs = clamp_clipboard_clear_secs(saved.clipboard_clear_secs);
+        let initial_sidebar_w = clamp_sidebar_width(saved.sidebar_width);
+
         let ctrl = Self {
             mode_is_mnemonic: signal(true),
             bits_256: signal(false),
@@ -353,6 +365,8 @@ impl AppController {
             prevent_screen_capture: signal(saved.prevent_screen_capture),
             shield_mode_label: signal(shield_report.mode_label.to_owned()),
             auto_clear_clipboard: signal(saved.auto_clear_clipboard),
+            clipboard_clear_secs: signal(initial_clear_secs),
+            clipboard_clear_secs_text: signal(initial_clear_secs.to_string()),
             clipboard_countdown: signal(None),
             auto_mask_on_blur: signal(saved.auto_mask_on_blur),
             split_copy_parts: signal(normalize_split_parts(saved.split_copy_parts)),
@@ -364,9 +378,10 @@ impl AppController {
             auto_cycle_search_anim: signal(saved.auto_cycle_search_anim),
             anim_phase: signal(0.22_f32),
             anim_previewing: signal(false),
+            sidebar_collapsed: signal(saved.sidebar_collapsed),
+            sidebar_width: signal(initial_sidebar_w),
             status_message: signal(initial_status),
             error_message: signal(None),
-            clipboard_clear_secs: saved.clipboard_clear_secs.max(5),
             clipboard_gen: Arc::new(AtomicU64::new(0)),
             anim_gen: Arc::new(AtomicU64::new(0)),
             next_row_id: Arc::new(AtomicU64::new(3)),
@@ -410,13 +425,17 @@ impl AppController {
         let snapshot = AppSettings {
             prevent_screen_capture: self.prevent_screen_capture.get_untracked(),
             auto_clear_clipboard: self.auto_clear_clipboard.get_untracked(),
-            clipboard_clear_secs: self.clipboard_clear_secs,
+            clipboard_clear_secs: clamp_clipboard_clear_secs(
+                self.clipboard_clear_secs.get_untracked(),
+            ),
             auto_mask_on_blur: self.auto_mask_on_blur.get_untracked(),
             dark_mode: self.dark_mode.get_untracked(),
             app_icon: self.app_icon.get_untracked(),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
             search_anim: self.search_anim.get_untracked(),
             auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
+            sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
+            sidebar_width: clamp_sidebar_width(self.sidebar_width.get_untracked()),
         };
         let _ = snapshot.save_to(path);
     }
@@ -676,13 +695,90 @@ impl AppController {
             self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
             self.clipboard_countdown.set(None);
         }
+        let secs = self.clipboard_clear_secs.get_untracked();
         self.status_message.set(if enabled {
-            format!(
-                "Auto-clear clipboard enabled ({}s timer for copied secrets)",
-                self.clipboard_clear_secs
-            )
+            format!("Auto-clear clipboard enabled ({secs}s timer for copied secrets)")
         } else {
             "Auto-clear clipboard disabled".to_owned()
+        });
+        self.persist_settings();
+    }
+
+    /// Updates the editable clipboard clear delay text and applies valid values (`1..=3600`s).
+    pub fn set_clipboard_clear_secs_text(&self, raw: String) {
+        self.clipboard_clear_secs_text.set(raw.clone());
+        let trimmed = raw.trim();
+        if let Ok(parsed) = trimmed.parse::<u64>()
+            && (MIN_CLIPBOARD_CLEAR_SECS..=MAX_CLIPBOARD_CLEAR_SECS).contains(&parsed)
+        {
+            self.clipboard_clear_secs.set(parsed);
+            self.status_message
+                .set(format!("Clipboard auto-clear delay set to {parsed}s"));
+            self.persist_settings();
+        }
+    }
+
+    /// Sets the clipboard auto-clear delay directly (used by quick preset buttons).
+    pub fn set_clipboard_clear_secs(&self, secs: u64) {
+        let clamped = clamp_clipboard_clear_secs(secs);
+        batch(|| {
+            self.clipboard_clear_secs.set(clamped);
+            self.clipboard_clear_secs_text.set(clamped.to_string());
+            self.status_message
+                .set(format!("Clipboard auto-clear delay set to {clamped}s"));
+        });
+        self.persist_settings();
+    }
+
+    // -------------------------------------------------------------------------
+    // Left Sidebar Shrink / Expand / Collapse Controls
+    // -------------------------------------------------------------------------
+
+    /// Toggles the left configuration sidebar between collapsed slim rail and expanded view.
+    pub fn toggle_sidebar_collapsed(&self) {
+        let next = !self.sidebar_collapsed.get_untracked();
+        self.set_sidebar_collapsed(next);
+    }
+
+    /// Explicitly sets whether the left configuration sidebar is collapsed.
+    pub fn set_sidebar_collapsed(&self, collapsed: bool) {
+        self.sidebar_collapsed.set(collapsed);
+        self.status_message.set(if collapsed {
+            "Left sidebar collapsed to slim rail".to_owned()
+        } else {
+            format!(
+                "Left sidebar expanded ({}px)",
+                self.sidebar_width.get_untracked()
+            )
+        });
+        self.persist_settings();
+    }
+
+    /// Shrinks the expanded left sidebar width by one step (`44px`, down to `280px`).
+    pub fn shrink_sidebar(&self) {
+        let cur = self.sidebar_width.get_untracked();
+        let next = clamp_sidebar_width(cur.saturating_sub(SIDEBAR_WIDTH_STEP));
+        batch(|| {
+            self.sidebar_collapsed.set(false);
+            self.sidebar_width.set(next);
+            self.status_message
+                .set(format!("Left sidebar width set to {next}px"));
+        });
+        self.persist_settings();
+    }
+
+    /// Expands the left sidebar (restoring if collapsed, or widening by `44px` up to `520px`).
+    pub fn widen_sidebar(&self) {
+        if self.sidebar_collapsed.get_untracked() {
+            self.set_sidebar_collapsed(false);
+            return;
+        }
+        let cur = self.sidebar_width.get_untracked();
+        let next = clamp_sidebar_width(cur.saturating_add(SIDEBAR_WIDTH_STEP));
+        batch(|| {
+            self.sidebar_width.set(next);
+            self.status_message
+                .set(format!("Left sidebar width set to {next}px"));
         });
         self.persist_settings();
     }
@@ -790,8 +886,8 @@ impl AppController {
                 }
                 phase.update(|p| {
                     *p += 0.018;
-                    if *p >= 1000.0 {
-                        *p -= 1000.0;
+                    if *p >= 4800.0 {
+                        *p -= 4800.0;
                     }
                 });
             }
@@ -1036,7 +1132,7 @@ impl AppController {
         let label = label.into();
         let status = self.status_message;
         let auto_clear = is_secret && self.auto_clear_clipboard.get_untracked();
-        let clear_secs = self.clipboard_clear_secs;
+        let clear_secs = clamp_clipboard_clear_secs(self.clipboard_clear_secs.get_untracked());
         let countdown = self.clipboard_countdown;
         let gen_counter = Arc::clone(&self.clipboard_gen);
         let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;

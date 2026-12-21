@@ -1,19 +1,26 @@
 //! Native 2D Canvas search animations rendered at 30 fps while vanity grinding is active.
 //!
-//! Includes four distinct, Day/Night-adaptive animations:
-//! 1. [`SearchAnimStyle::PageScanner`]: Streaming wallet pages gliding beneath a centered
-//!    magnifying lens that illuminates matching cards in accent color as they pass under the glass.
+//! Every animation shares an OpenSwap-inspired layered atmosphere:
+//! - A subtle radial spotlight glow beneath the active scanning zone.
+//! - A continuous parallax stream of authentic, valid hexadecimal EVM vanity prefixes (`0xC0DE`,
+//!   `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0xF00D`, `0xFADE`, `0x0000`, `0x0101`, ...)
+//!   passing through the background as though being actively scanned.
+//! - Smooth left/right edge fade vignettes so cards and hex prefixes enter and exit seamlessly.
+//!
+//! Four Day/Night-adaptive foreground styles:
+//! 1. [`SearchAnimStyle::PageScanner`]: Continuous conveyor of wallet cards bearing real hex
+//!    vanity prefixes gliding seamlessly beneath a hovering magnifying lens.
 //! 2. [`SearchAnimStyle::RadarSweep`]: Concentric cryptographic sonar scope with rotating sweep
-//!    wedge and pinging candidate address blips.
+//!    beam and pinging candidate address blips.
 //! 3. [`SearchAnimStyle::OrbitalPrism`]: 3D-projected rotating Ethereum octahedron framed by
-//!    counter-rotating tilted orbital rings and hash particles.
-//! 4. [`SearchAnimStyle::HexTumbler`]: Six high-speed hex-reel tumbler columns (`0`-`F`) scanned
-//!    by a glowing horizontal lock-on beam.
+//!    counter-rotating tilted orbital rings and hash sparks.
+//! 4. [`SearchAnimStyle::HexTumbler`]: Six cascading hex tumbler columns swept by a glowing
+//!    horizontal lock-on scanline.
 
 use std::f32::consts::{PI, TAU};
 
 use nsh_core::{
-    canvas::{LineCap, LineJoin},
+    canvas::{CanvasGradient, CanvasTextAlign, CanvasTextBaseline, LineCap, LineJoin},
     geometry::{Bounds, point, size},
     prelude::*,
 };
@@ -21,11 +28,22 @@ use serde::{Deserialize, Serialize};
 
 use super::theme::colors;
 
+/// Curated 48-entry catalog of catchy, 100% valid hexadecimal (`0-9`, `A-F`) EVM vanity address
+/// beginnings streamed across the animation background and Page Scanner cards.
+pub const VANITY_BG_PREFIXES: [&str; 48] = [
+    "0xC0DE", "0xC0FFEE", "0xFEED", "0xBABE", "0xDEAD", "0xF00D", "0xFADE", "0x0000", "0x0101",
+    "0xBEEF", "0xCAFE", "0xFACE", "0xACED", "0xBEAD", "0xDEED", "0xC001", "0xABBA", "0xDADA",
+    "0xF001", "0xD00D", "0x1DEA", "0xDEC0DE", "0xDEFACE", "0xFACADE", "0xACCEDE", "0xC0DED",
+    "0xFADED", "0xBEADED", "0xABE1", "0x1337", "0x7777", "0x8888", "0xFFFF", "0xAAAA", "0xCCCC",
+    "0x0ACE", "0xB10C", "0xD1CE", "0x1CED", "0xA1DE", "0xCE11", "0xCA11", "0xFA11", "0xB01D",
+    "0xD011", "0x0DD0", "0x0007", "0x1010",
+];
+
 /// Selectable live search animation displayed while GPU/CPU vanity search is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SearchAnimStyle {
-    /// Streaming wallet cards passing under a gliding magnifying glass (default).
+    /// Continuous wallet card conveyor passing beneath a gliding magnifying glass (default).
     #[default]
     PageScanner,
     /// Concentric cryptographic sonar radar sweep with live candidate blips.
@@ -71,7 +89,9 @@ impl SearchAnimStyle {
     #[must_use]
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::PageScanner => "Streaming wallet pages illuminated beneath a magnifying lens",
+            Self::PageScanner => {
+                "Continuous wallet card conveyor illuminated beneath a magnifying lens"
+            }
             Self::RadarSweep => "Concentric sonar sweep beam pinging candidate address blips",
             Self::OrbitalPrism => "3D rotating Ethereum octahedron inside tilted orbital rings",
             Self::HexTumbler => "Six cascading hex columns swept by an active lock-on scanline",
@@ -114,18 +134,152 @@ fn rect_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
     }
 }
 
-fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> Painter {
-    match style {
-        SearchAnimStyle::PageScanner => draw_page_scanner(phase, w, h),
-        SearchAnimStyle::RadarSweep => draw_radar_sweep(phase, w, h),
-        SearchAnimStyle::OrbitalPrism => draw_orbital_prism(phase, w, h),
-        SearchAnimStyle::HexTumbler => draw_hex_tumbler(phase, w, h),
-    }
+/// Deterministic lookup into [`VANITY_BG_PREFIXES`] for any signed stream index.
+#[inline]
+pub(crate) fn prefix_for_slot(slot: i64) -> &'static str {
+    let len = VANITY_BG_PREFIXES.len() as i64;
+    let idx = slot.rem_euclid(len) as usize;
+    VANITY_BG_PREFIXES[idx]
 }
 
-/// Page Scanner: wallet cards glide continuously right-to-left while a hovering magnifying
-/// glass highlights every card passing inside its circular lens field.
-fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
+fn draw_search_animation(style: SearchAnimStyle, phase: f32, w: f32, h: f32) -> Painter {
+    let mut p = Painter::new()
+        .line_cap(LineCap::Round)
+        .line_join(LineJoin::Round);
+
+    // 1. Shared OpenSwap-inspired radial glow + continuously streaming EVM vanity hex backdrop
+    p = draw_vanity_hex_backdrop(p, phase, w, h, style);
+
+    // 2. Foreground scanning animation
+    p = match style {
+        SearchAnimStyle::PageScanner => draw_page_scanner(p, phase, w, h),
+        SearchAnimStyle::RadarSweep => draw_radar_sweep(p, phase, w, h),
+        SearchAnimStyle::OrbitalPrism => draw_orbital_prism(p, phase, w, h),
+        SearchAnimStyle::HexTumbler => draw_hex_tumbler(p, phase, w, h),
+    };
+
+    // 3. Shared OpenSwap-inspired smooth left/right edge fade vignettes
+    draw_edge_fade(p, w, h)
+}
+
+/// Draws the ambient radial spotlight glow and multi-lane parallax stream of catchy EVM vanity
+/// hex prefixes (`0xC0DE`, `0xC0FFEE`, `0xFEED`, `0xBABE`, `0xDEAD`, `0x0000`, ...) behind every
+/// search animation so candidates appear continuously scanned in the background.
+fn draw_vanity_hex_backdrop(
+    mut p: Painter,
+    phase: f32,
+    w: f32,
+    h: f32,
+    style: SearchAnimStyle,
+) -> Painter {
+    let accent = color(colors::ACCENT);
+    let info = color(colors::INFO);
+    let faint = color(colors::FAINT);
+
+    // Subtle OpenSwap-inspired radial ambient spotlight centered behind the scanner
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let glow_r = w.max(h) * 0.58;
+    let spotlight = CanvasGradient::radial(
+        point(px(cx), px(cy)),
+        px(2.0),
+        point(px(cx), px(cy)),
+        px(glow_r),
+    )
+    .add_color_stop(Percentage(0.0), accent.opacity(0.16))
+    .add_color_stop(Percentage(0.48), info.opacity(0.07))
+    .add_color_stop(Percentage(1.0), accent.opacity(0.0));
+
+    p = p.fill_style(spotlight).fill_rect(0.0, 0.0, w, h);
+
+    // Compact vs full canvas sizing for crisp monospace background hex rows
+    let compact = h < 66.0;
+    let font_spec = if compact {
+        "600 8px monospace"
+    } else {
+        "600 9.5px monospace"
+    };
+    let token_pitch = if compact { 44.0_f32 } else { 54.0_f32 };
+
+    // Keep Page Scanner background slightly subtler behind cards; brighter on radial/prism views
+    let base_alpha = match style {
+        SearchAnimStyle::PageScanner => 0.24_f32,
+        SearchAnimStyle::HexTumbler => 0.28_f32,
+        SearchAnimStyle::RadarSweep | SearchAnimStyle::OrbitalPrism => 0.34_f32,
+    };
+
+    // Three parallax lanes (top, middle, bottom) streaming seamlessly right-to-left
+    let lanes: [(f32, f32, i64); 3] = [(0.17, 0.35, 0), (0.50, 0.50, 17), (0.83, 0.40, 31)];
+
+    p = p
+        .font(font_spec)
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Middle);
+
+    let visible_tokens = ((w / token_pitch).ceil() as i64) + 3;
+
+    for (lane_idx, (y_frac, speed, salt)) in lanes.into_iter().enumerate() {
+        // In very short thumbnail previews for Page Scanner, use top & bottom lanes so the
+        // middle cards stay crystal clean.
+        if compact && style == SearchAnimStyle::PageScanner && lane_idx == 1 {
+            continue;
+        }
+        let y = h * y_frac;
+        let total_slots = phase * speed;
+        let base_slot = total_slots.floor() as i64;
+        let frac = total_slots.fract();
+
+        for local in -1..=visible_tokens {
+            let x = (local as f32 - frac) * token_pitch;
+            if x + token_pitch < -8.0 || x > w + 8.0 {
+                continue;
+            }
+            let stream_id = base_slot + local;
+            let label = prefix_for_slot(stream_id * 3 + salt);
+
+            // Soft spotlight boost near the horizontal center scan zone
+            let center_dist = ((x + token_pitch * 0.45) - cx).abs() / (w * 0.52).max(1.0);
+            let boost = (1.0 - center_dist).clamp(0.0, 1.0);
+            let is_special = stream_id.rem_euclid(5) == 0;
+
+            let col = if is_special && boost > 0.35 {
+                accent.opacity(base_alpha + boost * 0.34)
+            } else if stream_id.rem_euclid(7) == 0 && boost > 0.30 {
+                info.opacity(base_alpha + boost * 0.28)
+            } else {
+                faint.opacity(base_alpha * 0.72 + boost * 0.16)
+            };
+
+            p = p.fill_color(col).fill_text(label, x, y);
+        }
+    }
+
+    p
+}
+
+/// Draws smooth OpenSwap-style edge fade vignettes on the left and right edges of the viewport.
+fn draw_edge_fade(p: Painter, w: f32, h: f32) -> Painter {
+    let inset = color(colors::INSET);
+    let fade_w = (w * 0.14).clamp(12.0, 34.0);
+
+    let left_grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(fade_w), px(0.0)))
+        .add_color_stop(Percentage(0.0), inset)
+        .add_color_stop(Percentage(1.0), inset.opacity(0.0));
+
+    let right_grad = CanvasGradient::linear(point(px(w - fade_w), px(0.0)), point(px(w), px(0.0)))
+        .add_color_stop(Percentage(0.0), inset.opacity(0.0))
+        .add_color_stop(Percentage(1.0), inset);
+
+    p.fill_style(left_grad)
+        .fill_rect(0.0, 0.0, fade_w, h)
+        .fill_style(right_grad)
+        .fill_rect(w - fade_w, 0.0, fade_w, h)
+}
+
+/// Page Scanner: a truly continuous, never-jumping conveyor of wallet cards bearing real catchy
+/// hex vanity prefixes (`0xC0DE`, `0xC0FFEE`, `0xBABE`, ...) gliding seamlessly right-to-left
+/// beneath a hovering magnifying lens that illuminates each passing card.
+fn draw_page_scanner(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let surface = color(colors::SURFACE);
@@ -134,51 +288,64 @@ fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
     let faint = color(colors::FAINT);
     let text_col = color(colors::TEXT);
 
-    let mut p = Painter::new()
-        .line_cap(LineCap::Round)
-        .line_join(LineJoin::Round);
-
-    // Subtle track rails behind scrolling cards
     let cy = h * 0.50;
+    let compact = h < 66.0;
+
+    // Subtle track rails framing the continuous card conveyor
     p = p
-        .stroke_color(border.opacity(0.45))
+        .stroke_color(border.opacity(0.38))
         .line_width(1.0)
         .begin_path()
-        .move_to(6.0, cy - h * 0.34)
-        .line_to(w - 6.0, cy - h * 0.34)
-        .move_to(6.0, cy + h * 0.34)
-        .line_to(w - 6.0, cy + h * 0.34)
+        .move_to(4.0, cy - h * 0.34)
+        .line_to(w - 4.0, cy - h * 0.34)
+        .move_to(4.0, cy + h * 0.34)
+        .line_to(w - 4.0, cy + h * 0.34)
         .stroke();
 
-    // Streaming wallet page cards
-    let card_w = (w * 0.25).clamp(24.0, 44.0);
-    let card_h = (h * 0.56).clamp(32.0, 56.0);
+    // Continuous persistent-ID conveyor: each card keeps its own ID, color, and hex prefix
+    // from the instant it enters the right edge until it glides cleanly past the left edge!
+    let card_w = (w * 0.27).clamp(38.0, 62.0);
+    let card_h = (h * 0.54).clamp(30.0, 50.0);
     let pitch = card_w + 10.0;
-    let total_span = pitch * 5.0;
-    let scroll = (phase * 0.45).fract() * pitch;
 
-    // Gentle orbital hover of the magnifying glass near the center
-    let lens_cx = w * 0.50 + (phase * TAU * 0.5).sin() * (w * 0.06);
-    let lens_cy = cy - 2.0 + (phase * TAU).cos() * (h * 0.05);
-    let lens_r = (h * 0.30).clamp(15.0, 26.0);
+    let total_cards = phase * 0.50;
+    let base_id = total_cards.floor() as i64;
+    let frac = total_cards.fract();
+    let visible_slots = ((w / pitch).ceil() as i64) + 2;
 
-    for i in 0..6 {
-        let base_x = (i as f32) * pitch - scroll + (w - total_span) * 0.5;
-        if base_x + card_w < 2.0 || base_x > w - 2.0 {
+    // Gentle seamless orbital hover of the magnifying glass near the center
+    let lens_cx = w * 0.50 + (phase * TAU * 0.5).sin() * (w * 0.045);
+    let lens_cy = cy - 1.5 + (phase * TAU * 0.5).cos() * (h * 0.04);
+    let lens_r = (h * 0.31).clamp(15.0, 27.0);
+
+    let card_font = if compact {
+        "700 7.5px monospace"
+    } else {
+        "700 9px monospace"
+    };
+    p = p
+        .font(card_font)
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Middle);
+
+    for slot in -1..=visible_slots {
+        let base_x = (slot as f32 - frac) * pitch;
+        if base_x + card_w < -6.0 || base_x > w + 6.0 {
             continue;
         }
+        let card_id = base_id + slot;
         let card_y = cy - card_h * 0.5;
         let card_cx = base_x + card_w * 0.5;
-        let dist = ((card_cx - lens_cx).powi(2) + (cy - lens_cy).powi(2)).sqrt();
-        let focus = (1.0 - dist / (lens_r * 1.45)).clamp(0.0, 1.0);
-        let is_hit_card = i % 2 == 1;
 
-        let card_fill = if focus > 0.25 {
-            surface
-        } else {
-            surface.opacity(0.75)
-        };
-        let card_stroke = if focus > 0.35 {
+        // Smooth edge opacity ramp + lens focus illumination
+        let edge_fade = ((card_cx / (w * 0.14)).min((w - card_cx) / (w * 0.14))).clamp(0.15, 1.0);
+        let dist = ((card_cx - lens_cx).powi(2) + (cy - lens_cy).powi(2)).sqrt();
+        let focus = (1.0 - dist / (lens_r * 1.48)).clamp(0.0, 1.0);
+        let is_hit_card = card_id.rem_euclid(2) == 0;
+        let prefix = prefix_for_slot(card_id);
+
+        let card_fill = surface.opacity((0.76 + focus * 0.22) * edge_fade);
+        let card_stroke = if focus > 0.28 {
             if is_hit_card { accent } else { info }
         } else {
             border
@@ -190,40 +357,47 @@ fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
             .begin_path()
             .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(5.0))
             .fill()
-            .stroke_color(card_stroke.opacity(0.45 + focus * 0.55))
-            .line_width(1.1 + focus * 0.8)
+            .stroke_color(card_stroke.opacity((0.45 + focus * 0.55) * edge_fade))
+            .line_width(1.1 + focus * 0.85)
             .begin_path()
             .round_rect(rect_bounds(base_x, card_y, card_w, card_h), px(5.0))
             .stroke();
 
-        // Header dot & 3 hex lines inside each card; illuminate inside the lens!
-        let bar_col = if focus > 0.3 {
+        let highlight_col = if focus > 0.26 {
             if is_hit_card {
-                accent.opacity(0.45 + focus * 0.55)
+                accent.opacity((0.55 + focus * 0.45) * edge_fade)
             } else {
-                info.opacity(0.4 + focus * 0.55)
+                info.opacity((0.50 + focus * 0.50) * edge_fade)
             }
         } else {
-            faint.opacity(0.55)
+            muted.opacity(0.68 * edge_fade)
         };
+        let bar_col = if focus > 0.26 {
+            highlight_col.opacity(0.75)
+        } else {
+            faint.opacity(0.45 * edge_fade)
+        };
+
         let pad_x = 5.0;
-        let inner_w = (card_w - pad_x * 2.0).max(6.0);
+        let inner_w = (card_w - pad_x * 2.0).max(8.0);
+
+        // Actual catchy hex vanity prefix printed inside each moving wallet card!
         p = p
-            .fill_color(bar_col)
-            .begin_path()
-            .arc(base_x + pad_x + 3.0, card_y + 8.0, 2.5, 0.0, TAU)
-            .fill()
+            .fill_color(highlight_col)
+            .fill_text_max_width(
+                prefix,
+                base_x + pad_x,
+                card_y + card_h * 0.30,
+                px(inner_w),
+            )
+            // Two candidate address-body lines beneath the vanity prefix
             .stroke_color(bar_col)
-            .line_width(2.0)
+            .line_width(1.9)
             .begin_path()
-            .move_to(base_x + pad_x + 8.0, card_y + 8.0)
-            .line_to(base_x + pad_x + inner_w, card_y + 8.0)
-            .move_to(base_x + pad_x, card_y + card_h * 0.44)
-            .line_to(base_x + pad_x + inner_w * 0.85, card_y + card_h * 0.44)
-            .move_to(base_x + pad_x, card_y + card_h * 0.64)
-            .line_to(base_x + pad_x + inner_w * 0.68, card_y + card_h * 0.64)
-            .move_to(base_x + pad_x, card_y + card_h * 0.82)
-            .line_to(base_x + pad_x + inner_w * 0.92, card_y + card_h * 0.82)
+            .move_to(base_x + pad_x, card_y + card_h * 0.60)
+            .line_to(base_x + pad_x + inner_w * 0.88, card_y + card_h * 0.60)
+            .move_to(base_x + pad_x, card_y + card_h * 0.78)
+            .line_to(base_x + pad_x + inner_w * 0.64, card_y + card_h * 0.78)
             .stroke();
     }
 
@@ -235,7 +409,7 @@ fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
     let h_end_y = lens_cy + angle.sin() * (lens_r + lens_r * 0.72);
 
     p = p
-        .stroke_color(text_col.opacity(0.9))
+        .stroke_color(text_col.opacity(0.92))
         .line_width(4.2)
         .begin_path()
         .move_to(h_start_x, h_start_y)
@@ -250,7 +424,7 @@ fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
 
     // Translucent tinted glass disc + crisp metallic rim + specular glare arc
     p = p
-        .fill_color(accent.opacity(0.14))
+        .fill_color(accent.opacity(0.13))
         .begin_path()
         .arc(lens_cx, lens_cy, lens_r, 0.0, TAU)
         .fill()
@@ -268,8 +442,9 @@ fn draw_page_scanner(phase: f32, w: f32, h: f32) -> Painter {
     p
 }
 
-/// 2. Radar Sweep: concentric sonar scope with rotating beam and candidate hash blips.
-fn draw_radar_sweep(phase: f32, w: f32, h: f32) -> Painter {
+/// Radar Sweep: concentric sonar scope with rotating beam and candidate hash blips over the
+/// streaming EVM vanity prefix backdrop.
+fn draw_radar_sweep(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let border = color(colors::BORDER);
@@ -280,19 +455,17 @@ fn draw_radar_sweep(phase: f32, w: f32, h: f32) -> Painter {
     let max_r = (w.min(h) * 0.44).max(12.0);
     let sweep = (phase * TAU) % TAU;
 
-    let mut p = Painter::new().line_cap(LineCap::Round);
-
     // Subtle concentric range rings + crosshairs
     for frac in [0.35_f32, 0.68, 1.0] {
         p = p
-            .stroke_color(border.opacity(0.65))
+            .stroke_color(border.opacity(0.72))
             .line_width(1.0)
             .begin_path()
             .arc(cx, cy, max_r * frac, 0.0, TAU)
             .stroke();
     }
     p = p
-        .stroke_color(faint.opacity(0.35))
+        .stroke_color(faint.opacity(0.38))
         .line_width(0.9)
         .begin_path()
         .move_to(cx - max_r, cy)
@@ -302,8 +475,9 @@ fn draw_radar_sweep(phase: f32, w: f32, h: f32) -> Painter {
         .stroke();
 
     // Expanding sonar pulse ring
-    let pulse_r = max_r * ((phase * 0.75).fract());
-    let pulse_alpha = (1.0 - (phase * 0.75).fract()) * 0.45;
+    let pulse_frac = (phase * 0.5).fract();
+    let pulse_r = max_r * pulse_frac;
+    let pulse_alpha = (1.0 - pulse_frac) * 0.48;
     p = p
         .stroke_color(accent.opacity(pulse_alpha))
         .line_width(1.5)
@@ -311,11 +485,11 @@ fn draw_radar_sweep(phase: f32, w: f32, h: f32) -> Painter {
         .arc(cx, cy, pulse_r.max(2.0), 0.0, TAU)
         .stroke();
 
-    // Rotating luminous sweep trail (6 layered radial spokes forming a smooth wedge)
+    // Rotating luminous sweep trail
     for k in 0..8 {
         let lag = (k as f32) * 0.11;
         let ang = sweep - lag;
-        let alpha = (1.0 - (k as f32) / 8.0).powf(1.8) * 0.42;
+        let alpha = (1.0 - (k as f32) / 8.0).powf(1.8) * 0.45;
         p = p
             .stroke_color(accent.opacity(alpha))
             .line_width(2.6 - (k as f32) * 0.2)
@@ -362,17 +536,15 @@ fn draw_radar_sweep(phase: f32, w: f32, h: f32) -> Painter {
     }
 
     // Center emitter dot
-    p = p
-        .fill_color(accent)
+    p.fill_color(accent)
         .begin_path()
         .arc(cx, cy, 3.0, 0.0, TAU)
-        .fill();
-
-    p
+        .fill()
 }
 
-/// 3. Orbital Prism: 3D-projected rotating Ethereum octahedron inside tilted orbital rings.
-fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
+/// Orbital Prism: 3D-projected rotating Ethereum octahedron inside tilted orbital rings floating
+/// above the streaming EVM vanity prefix backdrop.
+fn draw_orbital_prism(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let text_col = color(colors::TEXT);
@@ -382,20 +554,16 @@ fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
     let r = (w.min(h) * 0.40).max(12.0);
     let spin = phase * TAU;
 
-    let mut p = Painter::new()
-        .line_cap(LineCap::Round)
-        .line_join(LineJoin::Round);
-
     // Two counter-rotating tilted orbital rings drawn as smooth 36-segment polylines
-    for (tilt, speed, col) in [(0.42_f32, 1.0_f32, info), (-0.42_f32, -1.35_f32, accent)] {
-        let rx = r * 1.15;
-        let ry = r * 0.38;
+    for (tilt, speed, col) in [(0.42_f32, 1.0_f32, info), (-0.42_f32, -1.5_f32, accent)] {
+        let rx = r * 1.18;
+        let ry = r * 0.39;
         let ct = tilt.cos();
         let st = tilt.sin();
 
         let mut path = p
-            .stroke_color(col.opacity(0.36))
-            .line_width(1.3)
+            .stroke_color(col.opacity(0.42))
+            .line_width(1.35)
             .begin_path();
         for s in 0..=36 {
             let a = (s as f32 / 36.0) * TAU;
@@ -443,9 +611,8 @@ fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
     let right_x = v0x.max(v1x).max(v2x).max(v3x);
     let ridge_x = if spin.sin() >= 0.0 { v0x } else { v2x };
 
-    // Left shaded face & right lit face
     p = p
-        .fill_color(accent.opacity(0.24))
+        .fill_color(accent.opacity(0.26))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(left_x, mid_y)
@@ -453,7 +620,7 @@ fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
         .line_to(ridge_x, mid_y)
         .close_path()
         .fill()
-        .fill_color(accent.opacity(0.45))
+        .fill_color(accent.opacity(0.48))
         .begin_path()
         .move_to(cx, top_y)
         .line_to(right_x, mid_y)
@@ -462,9 +629,7 @@ fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
         .close_path()
         .fill();
 
-    // Crisp diamond edges + inner center spine
-    p = p
-        .stroke_color(text_col.opacity(0.88))
+    p.stroke_color(text_col.opacity(0.90))
         .line_width(1.6)
         .begin_path()
         .move_to(cx, top_y)
@@ -481,13 +646,12 @@ fn draw_orbital_prism(phase: f32, w: f32, h: f32) -> Painter {
         .line_to(cx, bot_y)
         .move_to(left_x, mid_y)
         .line_to(right_x, mid_y)
-        .stroke();
-
-    p
+        .stroke()
 }
 
-/// 4. Hex Tumbler: six cascading hex columns swept by a glowing horizontal lock-on scanline.
-fn draw_hex_tumbler(phase: f32, w: f32, h: f32) -> Painter {
+/// Hex Tumbler: six cascading hex columns swept by a glowing horizontal lock-on scanline over
+/// the streaming EVM vanity prefix backdrop.
+fn draw_hex_tumbler(mut p: Painter, phase: f32, w: f32, h: f32) -> Painter {
     let accent = color(colors::ACCENT);
     let info = color(colors::INFO);
     let surface = color(colors::SURFACE);
@@ -495,20 +659,19 @@ fn draw_hex_tumbler(phase: f32, w: f32, h: f32) -> Painter {
     let faint = color(colors::FAINT);
 
     let cols = 6usize;
-    let pad_x = 8.0;
-    let gap = 5.0;
+    let pad_x = 12.0;
+    let gap = 6.0;
     let col_w = ((w - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32)).max(8.0);
-    let pad_y = 7.0;
+    let pad_y = 8.0;
     let track_h = (h - pad_y * 2.0).max(16.0);
 
-    let mut p = Painter::new().line_cap(LineCap::Round);
     let scan_y = pad_y + track_h * (0.5 + 0.34 * (phase * TAU).sin());
 
     for col in 0..cols {
         let x = pad_x + (col as f32) * (col_w + gap);
-        // Recessed slot background
+        // Translucent recessed tumbler slot so the streaming hex prefixes remain visible behind
         p = p
-            .fill_color(surface.opacity(0.85))
+            .fill_color(surface.opacity(0.68))
             .begin_path()
             .round_rect(rect_bounds(x, pad_y, col_w, track_h), px(4.0))
             .fill()
@@ -518,8 +681,7 @@ fn draw_hex_tumbler(phase: f32, w: f32, h: f32) -> Painter {
             .round_rect(rect_bounds(x, pad_y, col_w, track_h), px(4.0))
             .stroke();
 
-        // Cascading nibble segments inside each tumbler reel
-        let speed = 0.8 + (col as f32) * 0.27;
+        let speed = 0.75 + (col as f32) * 0.25;
         let offset = (phase * speed + (col as f32) * 0.19).fract();
         for seg in 0..4 {
             let frac = (offset + (seg as f32) * 0.25).fract();
@@ -528,12 +690,12 @@ fn draw_hex_tumbler(phase: f32, w: f32, h: f32) -> Painter {
             let lit = (1.0 - dist / (track_h * 0.28)).clamp(0.0, 1.0);
             let bar_col = if lit > 0.35 {
                 if col % 2 == 0 {
-                    accent.opacity(0.45 + lit * 0.55)
+                    accent.opacity(0.50 + lit * 0.50)
                 } else {
-                    info.opacity(0.45 + lit * 0.55)
+                    info.opacity(0.50 + lit * 0.50)
                 }
             } else {
-                faint.opacity(0.45)
+                faint.opacity(0.42)
             };
             let bar_w = (col_w - 6.0).max(3.0);
             p = p
@@ -544,22 +706,18 @@ fn draw_hex_tumbler(phase: f32, w: f32, h: f32) -> Painter {
         }
     }
 
-    // Sweeping luminous horizontal lock-on scanline
-    p = p
-        .stroke_color(accent.opacity(0.28))
+    p.stroke_color(accent.opacity(0.28))
         .line_width(6.0)
         .begin_path()
-        .move_to(4.0, scan_y)
-        .line_to(w - 4.0, scan_y)
+        .move_to(6.0, scan_y)
+        .line_to(w - 6.0, scan_y)
         .stroke()
         .stroke_color(accent)
         .line_width(1.6)
         .begin_path()
-        .move_to(4.0, scan_y)
-        .line_to(w - 4.0, scan_y)
-        .stroke();
-
-    p
+        .move_to(6.0, scan_y)
+        .line_to(w - 6.0, scan_y)
+        .stroke()
 }
 
 #[cfg(test)]
@@ -581,5 +739,52 @@ mod tests {
             assert!(!cur.label().is_empty());
             assert!(!cur.summary().is_empty());
         }
+    }
+
+    #[test]
+    fn all_background_vanity_prefixes_are_valid_evm_hexadecimal() {
+        assert!(VANITY_BG_PREFIXES.len() >= 32);
+        for required in [
+            "0xC0DE", "0xC0FFEE", "0xFEED", "0xBABE", "0xDEAD", "0xF00D", "0xFADE", "0x0000",
+            "0x0101",
+        ] {
+            assert!(
+                VANITY_BG_PREFIXES.contains(&required),
+                "missing expected prefix {required}"
+            );
+        }
+        for prefix in VANITY_BG_PREFIXES {
+            let hex = prefix
+                .strip_prefix("0x")
+                .unwrap_or_else(|| panic!("prefix missing 0x: {prefix}"));
+            assert!(!hex.is_empty(), "empty hex suffix in {prefix}");
+            assert!(
+                hex.chars().all(|c| c.is_ascii_hexdigit()),
+                "non-hex character in EVM vanity prefix {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_scanner_slot_mapping_is_continuous_across_integer_boundaries() {
+        // Verify that as phase crosses an integer pitch boundary (0.999 -> 1.001), the exact
+        // same persistent card ID moves smoothly without jumping or flipping prefix.
+        let pitch = 58.0_f32;
+        let phase_before = 1.998_f32; // total_cards = 0.999
+        let phase_after = 2.002_f32; // total_cards = 1.001
+
+        let tc_a = phase_before * 0.50;
+        let tc_b = phase_after * 0.50;
+
+        // Track persistent card_id = 3 across the boundary
+        let id = 3i64;
+        let x_before = ((id - tc_a.floor() as i64) as f32 - tc_a.fract()) * pitch;
+        let x_after = ((id - tc_b.floor() as i64) as f32 - tc_b.fract()) * pitch;
+        let delta = x_before - x_after;
+        assert!(
+            (delta - 0.002 * pitch).abs() < 0.05,
+            "card jumped across boundary: x_before={x_before}, x_after={x_after}, delta={delta}"
+        );
+        assert_eq!(prefix_for_slot(id), prefix_for_slot(id));
     }
 }

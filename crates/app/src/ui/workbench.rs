@@ -17,6 +17,9 @@ use crate::{
     hd_presets::{CUSTOM_HD_PRESET_ID, HD_PATH_PRESETS, find_preset},
     privacy_shield,
     secret_split::{ALLOWED_SPLIT_PARTS, split_parts_short_label, split_secret},
+    settings::{
+        MAX_CLIPBOARD_CLEAR_SECS, MAX_SIDEBAR_WIDTH, MIN_CLIPBOARD_CLEAR_SECS, MIN_SIDEBAR_WIDTH,
+    },
     state::{AppController, GpuTargetChoice, ResultsTab},
 };
 
@@ -146,6 +149,8 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
     let c_action_icon = ctrl.clone();
     let c_action_lbl = ctrl.clone();
     let c_action_click = ctrl.clone();
+    let sidebar_collapsed = ctrl.sidebar_collapsed;
+    let c_sidebar_toggle = ctrl.clone();
 
     view()
         .flex_col()
@@ -157,7 +162,7 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
         .bg(colors::SURFACE)
         .finish_fill(Finish::Card)
         .child(
-            // Row 1: Brand mark, instant Privacy Shield pill, theme toggle, and Start/Stop CTA.
+            // Row 1: Sidebar toggle, Brand mark, instant Privacy Shield pill, theme toggle, and Start/Stop CTA.
             view()
                 .flex_row()
                 .flex_wrap()
@@ -169,6 +174,34 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_3()
+                        .child(
+                            view()
+                                .tooltip(styled_tooltip(
+                                    move || {
+                                        if sidebar_collapsed.get() {
+                                            "Expand Left Sidebar"
+                                        } else {
+                                            "Collapse Left Sidebar"
+                                        }
+                                    },
+                                    "Toggle the left configuration sidebar between full and slim rail mode",
+                                    None,
+                                ))
+                                .child(compact_icon_button(
+                                    IconName::PanelLeft,
+                                    move || {
+                                        if sidebar_collapsed.get() {
+                                            colors::ACCENT
+                                        } else {
+                                            colors::TEXT
+                                        }
+                                    },
+                                    move || sidebar_collapsed.get(),
+                                    false,
+                                    "Toggle sidebar",
+                                    move || c_sidebar_toggle.toggle_sidebar_collapsed(),
+                                )),
+                        )
                         .child(
                             view()
                                 .w(px(40.0))
@@ -353,28 +386,200 @@ fn header_bar(ctrl: AppController) -> impl IntoElement {
 }
 
 fn config_sidebar(ctrl: AppController) -> impl IntoElement {
+    let collapsed = ctrl.sidebar_collapsed;
+    let width = ctrl.sidebar_width;
+    let c_expanded = ctrl.clone();
+    let c_collapsed = ctrl;
+
     view()
-        .w(px(384.0))
+        .w(move || {
+            if collapsed.get() {
+                px(52.0)
+            } else {
+                px(f32::from(width.get()))
+            }
+        })
         .flex_shrink_0()
+        .flex_col()
         .border_r_1()
         .border_r_color(colors::BORDER)
         .bg(colors::BACKGROUND)
-        .child(
-            scroll()
-                .flex_1()
-                .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_3()
-                        .p_3()
-                        .child(mode_card(ctrl.clone()))
-                        .child(vanity_card(ctrl.clone()))
-                        .child(engine_card(ctrl.clone()))
-                        .child(privacy_card(ctrl.clone()))
-                        .child(appearance_card(ctrl)),
-                ),
-        )
+        .child(when(
+            move || collapsed.get(),
+            move || {
+                let c_exp = c_collapsed.clone();
+                let rail_sections: [(IconName, &'static str, AdaptiveColor); 5] = [
+                    (IconName::Key, "1. Wallet Mode & Derivation", colors::ACCENT),
+                    (IconName::Search, "2. Vanity Filter & Target", colors::INFO),
+                    (IconName::Cpu, "3. Compute Hardware", colors::UP),
+                    (IconName::Shield, "4. Privacy & Capture Shield", colors::ACCENT),
+                    (IconName::Moon, "5. Appearance & App Icon", colors::INFO),
+                ];
+
+                let mut rail = view()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py_3()
+                    .bg(colors::SURFACE)
+                    .child(
+                        view()
+                            .tooltip(styled_tooltip(
+                                "Expand Sidebar",
+                                "Restore the full configuration sidebar",
+                                None,
+                            ))
+                            .child(compact_icon_button(
+                                IconName::ChevronRight,
+                                colors::ACCENT,
+                                true,
+                                false,
+                                "Expand sidebar",
+                                move || c_exp.set_sidebar_collapsed(false),
+                            )),
+                    )
+                    .child(view().w(px(28.0)).h(px(1.0)).bg(colors::LINE));
+
+                for (ic, label, tint) in rail_sections {
+                    let c_open = c_collapsed.clone();
+                    rail = rail.child(
+                        view()
+                            .tooltip(styled_tooltip(
+                                label,
+                                "Click to expand sidebar and edit this section",
+                                None,
+                            ))
+                            .child(compact_icon_button(
+                                ic,
+                                tint,
+                                false,
+                                false,
+                                format!("Open {label}"),
+                                move || c_open.set_sidebar_collapsed(false),
+                            )),
+                    );
+                }
+
+                rail
+            },
+        ))
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                let c_shrink = c_expanded.clone();
+                let c_widen = c_expanded.clone();
+                let c_collapse = c_expanded.clone();
+                let c_body = c_expanded.clone();
+
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex_col()
+                    .child(
+                        // Sidebar width & collapse control bar
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_b_color(colors::LINE)
+                            .bg(colors::SURFACE)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text("Configuration")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT),
+                                    )
+                                    .child(
+                                        text(move || format!("{}px", width.get()))
+                                            .app_class("font-mono")
+                                            .text_size(px(10.5))
+                                            .text_color(colors::FAINT)
+                                            .tabular_nums(),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        view()
+                                            .tooltip(styled_tooltip(
+                                                "Shrink Sidebar",
+                                                "Narrow the left sidebar to give more room to results",
+                                                None,
+                                            ))
+                                            .child(compact_icon_button(
+                                                IconName::Minus,
+                                                colors::TEXT,
+                                                false,
+                                                move || width.get() <= MIN_SIDEBAR_WIDTH,
+                                                "Shrink sidebar",
+                                                move || c_shrink.shrink_sidebar(),
+                                            )),
+                                    )
+                                    .child(
+                                        view()
+                                            .tooltip(styled_tooltip(
+                                                "Widen Sidebar",
+                                                "Expand the left sidebar width for longer filters and paths",
+                                                None,
+                                            ))
+                                            .child(compact_icon_button(
+                                                IconName::Plus,
+                                                colors::TEXT,
+                                                false,
+                                                move || width.get() >= MAX_SIDEBAR_WIDTH,
+                                                "Widen sidebar",
+                                                move || c_widen.widen_sidebar(),
+                                            )),
+                                    )
+                                    .child(
+                                        view()
+                                            .tooltip(styled_tooltip(
+                                                "Collapse Sidebar",
+                                                "Collapse the sidebar into a slim 52px icon rail",
+                                                None,
+                                            ))
+                                            .child(compact_icon_button(
+                                                IconName::ChevronLeft,
+                                                colors::MUTED,
+                                                false,
+                                                false,
+                                                "Collapse sidebar",
+                                                move || c_collapse.set_sidebar_collapsed(true),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap_3()
+                                    .p_3()
+                                    .child(mode_card(c_body.clone()))
+                                    .child(vanity_card(c_body.clone()))
+                                    .child(engine_card(c_body.clone()))
+                                    .child(privacy_card(c_body.clone()))
+                                    .child(appearance_card(c_body)),
+                            ),
+                    )
+            },
+        ))
 }
 
 fn mode_card(ctrl: AppController) -> impl IntoElement {
@@ -1060,12 +1265,16 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
     let shield_sig = ctrl.prevent_screen_capture;
     let shield_mode = ctrl.shield_mode_label;
     let auto_clip = ctrl.auto_clear_clipboard;
+    let clip_secs = ctrl.clipboard_clear_secs;
+    let clip_secs_text = ctrl.clipboard_clear_secs_text;
     let clip_countdown = ctrl.clipboard_countdown;
     let auto_mask = ctrl.auto_mask_on_blur;
     let split_parts = ctrl.split_copy_parts;
 
     let c_shield = ctrl.clone();
     let c_clip_toggle = ctrl.clone();
+    let c_clip_secs = ctrl.clone();
+    let c_clip_preset = ctrl.clone();
     let c_clip_now = ctrl.clone();
     let c_mask_toggle = ctrl.clone();
     let c_split = ctrl.clone();
@@ -1120,7 +1329,7 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         .flex_col()
                         .gap(px(2.0))
                         .child(
-                            text("Auto-Clear Clipboard (30s)")
+                            text(move || format!("Auto-Clear Clipboard ({}s)", clip_secs.get()))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::TEXT),
@@ -1145,6 +1354,119 @@ fn privacy_card(ctrl: AppController) -> impl IntoElement {
                         }),
                 ),
         )
+        .child(when(
+            move || auto_clip.get(),
+            move || {
+                let c_in = c_clip_secs.clone();
+                let mut preset_row = view().flex_row().items_center().gap(px(4.0));
+                for secs in [15u64, 30, 60, 120] {
+                    let c_p = c_clip_preset.clone();
+                    preset_row = preset_row.child(
+                        press()
+                            .label(Some(SharedString::from(format!("Set clipboard timer {secs}s"))))
+                            .on_press(move || c_p.set_clipboard_clear_secs(secs))
+                            .child(
+                                view()
+                                    .h(px(26.0))
+                                    .px(px(7.0))
+                                    .rounded(px(6.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .border_1()
+                                    .border_color(move || {
+                                        if clip_secs.get() == secs {
+                                            colors::ACCENT
+                                        } else {
+                                            colors::BORDER
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if clip_secs.get() == secs {
+                                            colors::RAISED
+                                        } else {
+                                            colors::SURFACE
+                                        }
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(format!("{secs}s"))
+                                            .app_class("font-mono")
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if clip_secs.get() == secs {
+                                                    colors::ACCENT
+                                                } else {
+                                                    colors::MUTED
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+
+                view()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(field_label("Delay (sec)"))
+                                    .child(
+                                        input()
+                                            .value(move || clip_secs_text.get())
+                                            .on_change(move |v: &str| {
+                                                c_in.set_clipboard_clear_secs_text(v.to_owned());
+                                            })
+                                            .placeholder("30")
+                                            .w(px(68.0))
+                                            .h(px(28.0))
+                                            .px(px(8.0))
+                                            .border_1()
+                                            .border_color(colors::BORDER)
+                                            .rounded(px(6.0))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(colors::SURFACE)
+                                            .text_size(px(12.0))
+                                            .text_color(colors::TEXT),
+                                    ),
+                            )
+                            .child(preset_row),
+                    )
+                    .child(when(
+                        move || {
+                            let raw = clip_secs_text.get();
+                            let trimmed = raw.trim();
+                            trimmed
+                                .parse::<u64>()
+                                .map(|n| {
+                                    !(MIN_CLIPBOARD_CLEAR_SECS..=MAX_CLIPBOARD_CLEAR_SECS)
+                                        .contains(&n)
+                                })
+                                .unwrap_or(true)
+                        },
+                        move || {
+                            text(move || {
+                                format!(
+                                    "Enter {MIN_CLIPBOARD_CLEAR_SECS}-{MAX_CLIPBOARD_CLEAR_SECS} seconds (currently {}s)",
+                                    clip_secs.get()
+                                )
+                            })
+                            .text_size(px(10.5))
+                            .text_color(colors::DANGER)
+                        },
+                    ))
+            },
+        ))
         .child(
             Row::new(false)
                 .child(
@@ -1342,13 +1664,13 @@ fn appearance_card(ctrl: AppController) -> impl IntoElement {
             .child(
                 view()
                     .w_full()
-                    .h(px(54.0))
+                    .h(px(62.0))
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
                     .bg(colors::INSET)
                     .overflow_hidden()
-                    .child(search_animation_preview(style, anim_phase, 136.0, 52.0)),
+                    .child(search_animation_preview(style, anim_phase, 146.0, 60.0)),
             )
             .child(
                 text(style.label())
@@ -1466,8 +1788,8 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                     .gap_3()
                     .child(
                         view()
-                            .w(px(164.0))
-                            .h(px(74.0))
+                            .w(px(228.0))
+                            .h(px(86.0))
                             .rounded(px(radius::INSET))
                             .border_curve(BorderCurve::Continuous)
                             .border_1()
@@ -1476,7 +1798,7 @@ fn active_search_banner(ctrl: AppController) -> impl IntoElement {
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
-                            .child(search_animation_canvas(anim_style, anim_phase, 160.0, 70.0)),
+                            .child(search_animation_canvas(anim_style, anim_phase, 224.0, 82.0)),
                     )
                     .child(
                         view()

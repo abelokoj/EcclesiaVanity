@@ -180,6 +180,29 @@ mod tests {
         app.wait_for("Auto-cycle animation each run")
             .expect("renders auto-cycle animation toggle");
 
+        // Custom clipboard auto-clear seconds preset + left sidebar shrink/widen/collapse/expand.
+        app.press("Set clipboard timer 60s")
+            .expect("updates clipboard auto-clear delay to 60s");
+        app.wait_for("Auto-Clear Clipboard (60s)")
+            .expect("displays updated 60s clipboard clear delay");
+        app.press("Set clipboard timer 30s")
+            .expect("restores default 30s clipboard clear delay");
+
+        app.press("Shrink sidebar")
+            .expect("shrinks left sidebar width");
+        app.wait_for("340px")
+            .expect("displays narrowed sidebar width");
+        app.press("Widen sidebar")
+            .expect("restores default sidebar width");
+        app.wait_for("384px")
+            .expect("displays restored 384px sidebar width");
+        app.press("Collapse sidebar")
+            .expect("collapses left sidebar to slim rail");
+        app.press("Expand sidebar")
+            .expect("expands left sidebar back from slim rail");
+        app.wait_for("Configuration")
+            .expect("restores full sidebar header after expand");
+
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
@@ -246,7 +269,22 @@ mod tests {
             .expect("multi-pair filter compiles");
         assert_eq!(diff.active_pairs, 2);
 
-        // Verify persisted settings capture split_copy_parts and search_anim.
+        // Verify custom clipboard auto-clear seconds and sidebar shrink/expand persistence.
+        assert_eq!(ctrl.clipboard_clear_secs.get_untracked(), 30);
+        ctrl.set_clipboard_clear_secs_text("75".to_owned());
+        assert_eq!(ctrl.clipboard_clear_secs.get_untracked(), 75);
+        ctrl.set_clipboard_clear_secs_text("0".to_owned());
+        assert_eq!(
+            ctrl.clipboard_clear_secs.get_untracked(),
+            75,
+            "invalid 0s input must preserve last valid delay"
+        );
+        ctrl.shrink_sidebar();
+        assert_eq!(ctrl.sidebar_width.get_untracked(), 340);
+        ctrl.set_sidebar_collapsed(true);
+        assert!(ctrl.sidebar_collapsed.get_untracked());
+
+        // Verify persisted settings capture split_copy_parts, search_anim, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
@@ -256,6 +294,9 @@ mod tests {
             ui::search_anim::SearchAnimStyle::OrbitalPrism
         );
         assert!(reloaded.auto_cycle_search_anim);
+        assert_eq!(reloaded.clipboard_clear_secs, 75);
+        assert_eq!(reloaded.sidebar_width, 340);
+        assert!(reloaded.sidebar_collapsed);
 
         view().child(text("CONTROLLER_OK"))
     }

@@ -16,6 +16,46 @@ use crate::{
 
 const SETTINGS_FILE: &str = "settings.json";
 
+/// Default clipboard auto-clear delay in seconds.
+pub const DEFAULT_CLIPBOARD_CLEAR_SECS: u64 = 30;
+/// Minimum supported clipboard auto-clear delay in seconds.
+pub const MIN_CLIPBOARD_CLEAR_SECS: u64 = 1;
+/// Maximum supported clipboard auto-clear delay in seconds (1 hour).
+pub const MAX_CLIPBOARD_CLEAR_SECS: u64 = 3600;
+
+/// Minimum expanded left sidebar width in points.
+pub const MIN_SIDEBAR_WIDTH: u16 = 280;
+/// Default expanded left sidebar width in points.
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 384;
+/// Maximum expanded left sidebar width in points.
+pub const MAX_SIDEBAR_WIDTH: u16 = 520;
+/// Width increment/decrement step when shrinking or widening the left sidebar.
+pub const SIDEBAR_WIDTH_STEP: u16 = 44;
+
+/// Clamps a clipboard clear delay into [`MIN_CLIPBOARD_CLEAR_SECS`]..=[`MAX_CLIPBOARD_CLEAR_SECS`].
+#[must_use]
+pub const fn clamp_clipboard_clear_secs(secs: u64) -> u64 {
+    if secs < MIN_CLIPBOARD_CLEAR_SECS {
+        MIN_CLIPBOARD_CLEAR_SECS
+    } else if secs > MAX_CLIPBOARD_CLEAR_SECS {
+        MAX_CLIPBOARD_CLEAR_SECS
+    } else {
+        secs
+    }
+}
+
+/// Clamps an expanded sidebar width into [`MIN_SIDEBAR_WIDTH`]..=[`MAX_SIDEBAR_WIDTH`].
+#[must_use]
+pub const fn clamp_sidebar_width(width: u16) -> u16 {
+    if width < MIN_SIDEBAR_WIDTH {
+        MIN_SIDEBAR_WIDTH
+    } else if width > MAX_SIDEBAR_WIDTH {
+        MAX_SIDEBAR_WIDTH
+    } else {
+        width
+    }
+}
+
 /// Persisted user preferences for privacy protections, theme, and application icon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +78,10 @@ pub struct AppSettings {
     pub search_anim: SearchAnimStyle,
     /// Automatically rotate to the next search animation on each new search run.
     pub auto_cycle_search_anim: bool,
+    /// Whether the left configuration sidebar is collapsed to a slim icon rail.
+    pub sidebar_collapsed: bool,
+    /// Expanded width of the left configuration sidebar in points (`280..=520`).
+    pub sidebar_width: u16,
 }
 
 impl Default for AppSettings {
@@ -45,13 +89,15 @@ impl Default for AppSettings {
         Self {
             prevent_screen_capture: true,
             auto_clear_clipboard: true,
-            clipboard_clear_secs: 30,
+            clipboard_clear_secs: DEFAULT_CLIPBOARD_CLEAR_SECS,
             auto_mask_on_blur: true,
             dark_mode: true,
             app_icon: AppIconStyle::default(),
             split_copy_parts: DEFAULT_SPLIT_PARTS,
             search_anim: SearchAnimStyle::default(),
             auto_cycle_search_anim: false,
+            sidebar_collapsed: false,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         }
     }
 }
@@ -74,6 +120,8 @@ impl AppSettings {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         settings.split_copy_parts = normalize_split_parts(settings.split_copy_parts);
+        settings.clipboard_clear_secs = clamp_clipboard_clear_secs(settings.clipboard_clear_secs);
+        settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
         settings
     }
 
@@ -106,11 +154,13 @@ mod tests {
         assert!(defaults.prevent_screen_capture);
         assert!(defaults.auto_clear_clipboard);
         assert!(defaults.auto_mask_on_blur);
-        assert_eq!(defaults.clipboard_clear_secs, 30);
+        assert_eq!(defaults.clipboard_clear_secs, DEFAULT_CLIPBOARD_CLEAR_SECS);
         assert_eq!(defaults.app_icon, AppIconStyle::Monolith);
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
         assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
         assert!(!defaults.auto_cycle_search_anim);
+        assert!(!defaults.sidebar_collapsed);
+        assert_eq!(defaults.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
@@ -125,6 +175,8 @@ mod tests {
             split_copy_parts: 6,
             search_anim: SearchAnimStyle::OrbitalPrism,
             auto_cycle_search_anim: true,
+            sidebar_collapsed: true,
+            sidebar_width: 340,
         };
         custom.save_to(&path).expect("save settings");
         let loaded = AppSettings::load_from(&path);

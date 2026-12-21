@@ -51,12 +51,20 @@ pub enum IconName {
     Check,
     /// Folder / file picker.
     Folder,
-    /// Plus sign for adding dynamic filter rows.
+    /// Plus sign for adding dynamic filter rows or widening sidebar.
     Plus,
+    /// Minus sign for narrowing sidebar width.
+    Minus,
     /// Cross sign for removing dynamic filter rows.
     X,
     /// Downward chevron for dropdown triggers.
     ChevronDown,
+    /// Leftward chevron for collapsing the left sidebar.
+    ChevronLeft,
+    /// Rightward chevron for expanding the left sidebar.
+    ChevronRight,
+    /// Left sidebar panel glyph.
+    PanelLeft,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -228,11 +236,18 @@ impl IconName {
                 let c = stroke_poly(c, &[10.0, 4.5, 10.0, 15.5]);
                 stroke_poly(c, &[4.5, 10.0, 15.5, 10.0])
             }
+            Self::Minus => stroke_poly(c, &[4.5, 10.0, 15.5, 10.0]),
             Self::X => {
                 let c = stroke_poly(c, &[5.5, 5.5, 14.5, 14.5]);
                 stroke_poly(c, &[14.5, 5.5, 5.5, 14.5])
             }
             Self::ChevronDown => stroke_poly(c, &[5.5, 8.0, 10.0, 12.8, 14.5, 8.0]),
+            Self::ChevronLeft => stroke_poly(c, &[12.5, 5.0, 7.2, 10.0, 12.5, 15.0]),
+            Self::ChevronRight => stroke_poly(c, &[7.5, 5.0, 12.8, 10.0, 7.5, 15.0]),
+            Self::PanelLeft => {
+                let c = round_box(c, 3.0, 3.5, 14.0, 13.0, 2.2);
+                stroke_poly(c, &[8.0, 3.5, 8.0, 16.5])
+            }
         }
     }
 }
