@@ -1,12 +1,14 @@
 //! Headless command-line interface for Ecclesia Vanity.
 
+mod term;
+
 use std::{
     env, fs,
     path::PathBuf,
     process::ExitCode,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -22,6 +24,10 @@ use ecclesia_vanity_gpu::{
     DeviceSelection, GpuSearchConfig, list_devices, resolve_device_indices, run_gpu_search,
 };
 use ecclesia_vanity_store::{VaultCipher, VaultStore, collect_passphrases};
+use term::{
+    BannerInfo, ColorMode, ProgressSnapshot, TermStyle, describe_filter, describe_mode,
+    describe_storage,
+};
 use zeroize::Zeroizing;
 
 /// Generation mode selector for the CLI.
@@ -64,7 +70,7 @@ impl From<CliRegexEngine> for RegexEngine {
     about = "High-throughput Ethereum vanity wallet & CREATE2 salt generator with BIP-39 passphrases and OpenCL GPU acceleration"
 )]
 struct CliArgs {
-    /// Wallet generation mode (`mnemonic` or `privkey`).
+    /// Wallet generation mode (`mnemonic`, `privkey`, or `create2`).
     #[arg(long, value_enum, default_value_t = CliMode::Mnemonic)]
     mode: CliMode,
 
@@ -221,6 +227,14 @@ struct CliArgs {
     /// Emit matched wallets and final summary as JSON lines.
     #[arg(long)]
     json: bool,
+
+    /// Control ANSI terminal color output (`auto`, `always`, or `never`; respects `NO_COLOR`).
+    #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+    color: ColorMode,
+
+    /// Disable live in-place progress bar animation (logging-compatible mode for CI or dumb terminals).
+    #[arg(long, alias = "compatible")]
+    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -236,13 +250,25 @@ fn main() -> ExitCode {
 }
 
 fn run(args: CliArgs) -> Result<(), String> {
+    let style = TermStyle::detect(args.color, args.no_progress, args.json);
+
     if args.gpu_list {
         let devices = list_devices().map_err(|e| e.to_string())?;
         if devices.is_empty() {
-            println!("No OpenCL GPU devices detected.");
+            println!("{}", style.yellow("No OpenCL GPU devices detected."));
         } else {
+            println!("{}", style.bold_cyan("Detected OpenCL GPU Devices:"));
             for dev in devices {
-                println!("{}", dev.summary_line());
+                let line = dev.summary_line();
+                if let Some((prefix, rest)) = line.split_once(']') {
+                    println!(
+                        "{} {}",
+                        style.cyan(&format!("{prefix}]")),
+                        style.bold_green(rest.trim_start())
+                    );
+                } else {
+                    println!("{}", style.bold_green(&line));
+                }
             }
         }
         return Ok(());
@@ -408,8 +434,13 @@ fn run(args: CliArgs) -> Result<(), String> {
     };
 
     let diff = filter.difficulty();
+    let engine_uses_gpu = use_gpu && !matches!(mode, GenerationMode::Create2 { .. });
+    let show_passphrase_col = matches!(
+        &mode,
+        GenerationMode::Mnemonic { passphrases, .. } if passphrases.iter().any(|p| !p.is_empty())
+    );
     if !args.json {
-        if use_gpu {
+        let engine_desc = if engine_uses_gpu {
             let active = resolve_device_indices(&device_selection).map_err(|e| e.to_string())?;
             let all = list_devices().map_err(|e| e.to_string())?;
             let names: Vec<String> = active
@@ -419,7 +450,12 @@ fn run(args: CliArgs) -> Result<(), String> {
                         .map(ecclesia_vanity_gpu::GpuDeviceInfo::summary_line)
                 })
                 .collect();
-            println!("Engine: OpenCL GPU ({})", names.join(" + "));
+            let duty_note = if args.gpu_duty < 100 {
+                format!(", duty {}%", args.gpu_duty.clamp(25, 100))
+            } else {
+                String::new()
+            };
+            format!("OpenCL GPU ({}{duty_note})", names.join(" + "))
         } else {
             let tc = if args.threads == 0 {
                 thread::available_parallelism()
@@ -428,17 +464,27 @@ fn run(args: CliArgs) -> Result<(), String> {
             } else {
                 args.threads
             };
-            println!("Engine: CPU ({tc} threads)");
-        }
-        println!(
-            "Difficulty: ~{:.0} attempts/match{}",
-            diff.expected_attempts,
-            if diff.is_lower_bound {
-                " (lower bound)"
+            if matches!(mode, GenerationMode::Create2 { .. }) {
+                format!("CPU ({tc} threads, native Keccak-256 engine)")
             } else {
-                ""
+                format!("CPU ({tc} threads)")
             }
-        );
+        };
+
+        let db_display = args.db.display().to_string();
+        let mode_desc = describe_mode(&mode);
+        let filter_desc = describe_filter(&spec, limit, args.duration);
+        let storage_desc = describe_storage(run_mode, &db_display, vault_cipher.is_some());
+        style.print_banner(&BannerInfo {
+            version: ecclesia_vanity_core::FULL_VERSION,
+            mode_desc: &mode_desc,
+            engine_desc: &engine_desc,
+            is_gpu: engine_uses_gpu,
+            filter_desc: &filter_desc,
+            difficulty_attempts: diff.expected_attempts,
+            difficulty_lower_bound: diff.is_lower_bound,
+            storage_desc: &storage_desc,
+        });
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -458,14 +504,54 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let emit_json = args.json;
     let no_print_secrets = args.no_print_secrets;
+    let is_dry_run = run_mode == RunMode::DryRun;
     let vault_cb = vault.clone();
     let cipher_cb = vault_cipher.clone();
     let stop_cb = Arc::clone(&stop);
     let save_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let save_error_cb = Arc::clone(&save_error);
-    let print_lock = Mutex::new(());
+    let print_lock = Arc::new(Mutex::new(()));
+    let print_lock_cb = Arc::clone(&print_lock);
+    let printed_rows = Arc::new(AtomicU64::new(0));
+    let printed_rows_cb = Arc::clone(&printed_rows);
+    let mode_for_table = mode.clone();
+    let spec_for_table = spec.clone();
+
+    // Live interactive progress bar thread (active on TTY when not `--json` / `--no-progress`).
+    let progress_done = Arc::new(AtomicBool::new(false));
+    let progress_handle = if style.live_progress {
+        let stats_p = Arc::clone(&stats);
+        let done_p = Arc::clone(&progress_done);
+        let lock_p = Arc::clone(&print_lock);
+        let dur_p = args.duration;
+        Some(thread::spawn(move || {
+            let mut tick = 0usize;
+            while !done_p.load(Ordering::Acquire) {
+                if let Ok(_guard) = lock_p.lock()
+                    && !done_p.load(Ordering::Acquire)
+                {
+                    let snap = ProgressSnapshot {
+                        checked: stats_p.checked(),
+                        matched: stats_p.matched(),
+                        limit,
+                        duration_secs: dur_p,
+                        elapsed_secs: stats_p.elapsed().as_secs_f64(),
+                        rate_per_sec: stats_p.rate_per_sec(),
+                    };
+                    style.draw_live_progress(&snap, tick);
+                }
+                tick = tick.wrapping_add(1);
+                thread::sleep(Duration::from_millis(100));
+            }
+        }))
+    } else {
+        None
+    };
 
     let on_match = move |wallet: Wallet| {
+        if is_dry_run {
+            return;
+        }
         if let Some(v) = &vault_cb {
             let save_res = match v.lock() {
                 Ok(guard) => guard
@@ -486,7 +572,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                 stop_cb.store(true, Ordering::Release);
             }
         }
-        if let Ok(_guard) = print_lock.lock() {
+        if let Ok(_guard) = print_lock_cb.lock() {
             if emit_json {
                 if no_print_secrets {
                     println!(
@@ -496,10 +582,19 @@ fn run(args: CliArgs) -> Result<(), String> {
                 } else if let Ok(line) = serde_json::to_string(&wallet) {
                     println!("{line}");
                 }
-            } else if no_print_secrets {
-                println!("MATCH | {} | [secrets hidden]", wallet.checksum_address);
             } else {
-                print_wallet_line(&wallet);
+                style.clear_progress_line();
+                let row_idx = printed_rows_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                if row_idx == 1 {
+                    style.print_table_header(&mode_for_table, show_passphrase_col);
+                }
+                style.print_match_row(
+                    row_idx,
+                    &wallet,
+                    &spec_for_table,
+                    show_passphrase_col,
+                    no_print_secrets,
+                );
             }
         }
     };
@@ -536,8 +631,15 @@ fn run(args: CliArgs) -> Result<(), String> {
     };
 
     stop.store(true, Ordering::Release);
+    progress_done.store(true, Ordering::Release);
+    if let Some(handle) = progress_handle {
+        let _ = handle.join();
+    }
     if let Some(handle) = timer_handle {
         let _ = handle.join();
+    }
+    if !args.json {
+        style.clear_progress_line();
     }
 
     result?;
@@ -557,10 +659,15 @@ fn run(args: CliArgs) -> Result<(), String> {
             "{{\"summary\":true,\"checked\":{checked},\"matched\":{matched},\"elapsed_secs\":{elapsed:.3},\"rate_per_sec\":{rate:.2}}}"
         );
     } else {
-        println!(
-            "Done: checked {} wallets, matched {} in {:.2}s ({:.2} w/s)",
-            checked, matched, elapsed, rate
-        );
+        let final_snap = ProgressSnapshot {
+            checked,
+            matched,
+            limit,
+            duration_secs: args.duration,
+            elapsed_secs: elapsed,
+            rate_per_sec: rate,
+        };
+        style.print_summary(&final_snap, printed_rows.load(Ordering::Relaxed) > 0);
     }
 
     if let Some(v) = vault
@@ -622,29 +729,6 @@ fn load_extra_entropy(
         Ok(None)
     } else {
         Ok(Some(combined))
-    }
-}
-
-fn print_wallet_line(w: &Wallet) {
-    if w.is_create2() {
-        println!(
-            "MATCH | {} | CREATE2 salt=0x{} | deployer={}",
-            w.checksum_address,
-            w.private_key,
-            w.hd_path.as_deref().unwrap_or("-")
-        );
-        return;
-    }
-    let pass = w.passphrase.as_deref().unwrap_or("-");
-    match &w.mnemonic {
-        Some(seed) => println!(
-            "MATCH | {} | pass={} | path={} | seed={}",
-            w.checksum_address,
-            pass,
-            w.hd_path.as_deref().unwrap_or("-"),
-            seed
-        ),
-        None => println!("MATCH | {} | privkey={}", w.checksum_address, w.private_key),
     }
 }
 
@@ -764,5 +848,82 @@ mod tests {
 
         let err = run(args).expect_err("CLI must fail fast when encrypted vault is locked");
         assert!(err.contains("encrypted"));
+    }
+
+    #[test]
+    fn formats_numbers_rates_progress_bar_and_address_highlights() {
+        assert_eq!(term::format_u64_commas(0), "0");
+        assert_eq!(term::format_u64_commas(1_897_922_560), "1,897,922,560");
+        assert_eq!(term::format_f64_commas(373_439_490.5), "373,439,490.50");
+        assert_eq!(term::format_rate_compact(373_439_490.5), "373.44M w/s");
+        assert_eq!(term::format_rate_compact(146_471.28), "146.47K w/s");
+        assert_eq!(term::format_elapsed(0.16), "0.16s");
+        assert_eq!(term::format_elapsed(135.4), "02m 15.4s");
+
+        let plain = TermStyle {
+            color: false,
+            live_progress: false,
+        };
+        let bar = plain.format_progress_line(
+            &ProgressSnapshot {
+                checked: 5000,
+                matched: 2,
+                limit: Some(4),
+                duration_secs: None,
+                elapsed_secs: 2.5,
+                rate_per_sec: 2000.0,
+            },
+            false,
+            0,
+        );
+        assert!(bar.contains("50.00%"));
+        assert!(bar.contains("2.00K w/s"));
+        assert!(bar.contains("checked: 5,000"));
+        assert!(bar.contains("matched: 2 / 4"));
+
+        let live_bar = plain.format_progress_line(
+            &ProgressSnapshot {
+                checked: 5000,
+                matched: 1,
+                limit: None,
+                duration_secs: None,
+                elapsed_secs: 2.5,
+                rate_per_sec: 2000.0,
+            },
+            false,
+            3,
+        );
+        assert!(live_bar.contains("LIVE"));
+
+        let colored = TermStyle {
+            color: true,
+            live_progress: false,
+        };
+        let spec = VanitySpec {
+            prefix: "0x0000".to_owned(),
+            suffix: "cafe".to_owned(),
+            ..VanitySpec::default()
+        };
+        let addr = "0x00003A3dA2BeCa1934F617d310CDea37fFd4cafe";
+        let styled = colored.highlight_address(addr, &spec);
+        assert!(styled.contains("\x1b[1;93m0000\x1b[0m"));
+        assert!(styled.contains("\x1b[1;93mcafe\x1b[0m"));
+    }
+
+    #[test]
+    fn parses_color_and_compatible_flags() {
+        let parsed = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--color",
+            "always",
+            "--compatible",
+            "--dry-run",
+            "--duration",
+            "1",
+        ])
+        .expect("valid color/compatible args");
+        assert_eq!(parsed.color, ColorMode::Always);
+        assert!(parsed.no_progress);
+        assert!(parsed.dry_run);
     }
 }
