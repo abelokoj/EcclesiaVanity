@@ -54,7 +54,7 @@ jobs:
       release_date: ${{ steps.info.outputs.release_date }}
       is_prerelease: ${{ steps.info.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: info
@@ -116,7 +116,7 @@ jobs:
       ECCLESIA_UPDATER_PUBLIC_KEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
       ECCLESIA_UPDATER_REPO: ${{ vars.ECCLESIA_UPDATER_REPO }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -145,7 +145,7 @@ jobs:
           Copy-Item LICENSE, README.md, SECURITY.md, THIRD_PARTY_NOTICES.md $root\
           $zip = "dist\EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-win-x64-portable.zip"
           Compress-Archive -Path $root -DestinationPath $zip -Force
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assets-windows
           path: |
@@ -170,7 +170,7 @@ jobs:
           - arch: x64
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -186,7 +186,7 @@ jobs:
           chmod +x stage/EcclesiaVanity/ecclesia-vanity stage/EcclesiaVanity/ecclesia-vanity-cli
           cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/EcclesiaVanity/
           tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-macos-${{ matrix.arch }}.tar.gz" -C stage EcclesiaVanity
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assets-macos-${{ matrix.arch }}
           path: dist/EcclesiaVanity-v*.tar.gz
@@ -201,7 +201,7 @@ jobs:
       ECCLESIA_UPDATER_PUBLIC_KEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
       ECCLESIA_UPDATER_REPO: ${{ vars.ECCLESIA_UPDATER_REPO }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux GTK 4 build dependencies
         run: |
           sudo apt-get update
@@ -227,7 +227,7 @@ jobs:
           chmod +x stage/EcclesiaVanity/ecclesia-vanity stage/EcclesiaVanity/ecclesia-vanity-cli
           cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/EcclesiaVanity/
           tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-linux-x64.tar.gz" -C stage EcclesiaVanity
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assets-linux
           path: dist/EcclesiaVanity-v*.tar.gz
@@ -238,12 +238,12 @@ jobs:
     if: needs.meta.outputs.should_release == 'true' && needs.meta.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
