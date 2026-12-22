@@ -10,6 +10,7 @@ pub mod settings;
 pub mod state;
 pub mod system_fonts;
 pub mod ui;
+pub mod updater;
 
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
@@ -597,8 +598,31 @@ mod tests {
         app.wait_for("Compute Hardware")
             .expect("renders compute hardware group inside Settings");
 
-        // About page inside Quiet-patterned Settings.
+        // About page inside Quiet-patterned Settings (Software Updates + Application metadata).
         app.press("About").expect("switches Settings to About page");
+        app.wait_for("Software Updates")
+            .expect("renders Software Updates group on About page");
+        app.wait_for("Signed Release Updates")
+            .expect("renders Signed Release Updates row on About page");
+        if updater::UPDATER_COMPILED {
+            app.wait_for("Check for Updates")
+                .expect("renders manual Check for Updates button");
+            app.wait_for("Update Channel")
+                .expect("renders Stable/Beta update channel selector");
+            app.press("Stable")
+                .expect("switches update channel to Stable");
+            app.press("Beta")
+                .expect("switches update channel back to Beta");
+            app.press("Check for updates on startup")
+                .expect("toggles opt-in startup update checks on");
+            app.press("Check for updates on startup")
+                .expect("toggles opt-in startup update checks back off");
+        } else {
+            app.wait_for("Offline Build")
+                .expect("renders Offline Build badge when updater feature is compiled out");
+        }
+        app.scroll("Software Updates", px(260.0))
+            .expect("scrolls About page down to Application metadata");
         app.wait_for("Project Page")
             .expect("renders Quiet-style About page with project metadata");
 
@@ -866,10 +890,38 @@ mod tests {
         ctrl.apply_search_anim_speed_raw("225%");
         assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 225);
 
-        // Verify persisted settings capture split_copy_parts, theme, scales, address_font, icon toggle, animation speed & colors, clipboard delay, and sidebar state.
+        // Verify updater preferences default to strict zero-network manual mode and persist.
+        assert!(!ctrl.auto_check_updates.get_untracked());
+        assert_eq!(
+            ctrl.update_channel.get_untracked(),
+            updater::UpdateChannel::default()
+        );
+        assert!(ctrl.skipped_update_version.get_untracked().is_none());
+        ctrl.set_update_channel(updater::UpdateChannel::Stable);
+        ctrl.set_auto_check_updates(true);
+        ctrl.skip_update_version("0.2.0".to_owned());
+
+        // Verify crypto-safety restart guard blocks Install & Relaunch while searching.
+        ctrl.running.set(true);
+        ctrl.install_update_and_relaunch();
+        assert!(
+            ctrl.error_message
+                .get_untracked()
+                .as_deref()
+                .is_some_and(|m| m.contains("Stop the active search")),
+            "updater must refuse restarting while a vanity search is active"
+        );
+        ctrl.running.set(false);
+        ctrl.error_message.set(None);
+
+        // Verify persisted settings capture split_copy_parts, theme, scales, address_font, icon toggle, animation speed & colors, updater preferences, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
+        assert!(reloaded.auto_check_updates);
+        assert_eq!(reloaded.update_channel, updater::UpdateChannel::Stable);
+        assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.2.0"));
+        ctrl.set_auto_check_updates(false);
         assert_eq!(reloaded.split_copy_parts, 5);
         assert_eq!(reloaded.theme, theme::AppTheme::Parchment);
         assert_eq!(reloaded.header_style, theme::HeaderStyle::FullHeightSplit);

@@ -54,6 +54,7 @@ use crate::{
         search_anim::{AnimColorSlot, SearchAnimPalette, SearchAnimStyle, normalize_anim_color},
         theme::{self, AppTheme, HeaderStyle},
     },
+    updater::{self, UpdateChannel, UpdateInfo, UpdatePhase},
 };
 
 const ACTIVE_KDF_PARAMS: KdfParams = if cfg!(test) {
@@ -621,6 +622,15 @@ pub struct AppController {
     /// Offline Inspector: verification summary note, if valid.
     pub inspector_note: Signal<Option<String>>,
 
+    /// Opt-in automatic update check on startup (`false` by default for strict zero-network operation).
+    pub auto_check_updates: Signal<bool>,
+    /// Selected release channel for signed updates (`Stable` or `Beta`).
+    pub update_channel: Signal<UpdateChannel>,
+    /// Optional release version skipped by the user for quiet startup update checks.
+    pub skipped_update_version: Signal<Option<String>>,
+    /// Live reactive status of the signed self-updater state machine.
+    pub update_phase: Signal<UpdatePhase>,
+
     /// Concise status line text.
     pub status_message: Signal<String>,
     /// Current error banner text, if any.
@@ -641,6 +651,10 @@ pub struct AppController {
     last_copied_secret_hash: Arc<Mutex<Option<[u8; 32]>>>,
     /// Monotonic counter invalidating earlier animation loops.
     anim_gen: Arc<AtomicU64>,
+    /// Monotonic counter invalidating superseded background update checks/downloads.
+    update_op_gen: Arc<AtomicU64>,
+    /// Shared cancellation flag for an active update archive download.
+    update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     /// Monotonic row ID generator for dynamic pair/regex filter rows.
     next_row_id: Arc<AtomicU64>,
     /// Monotonic run counter (`1`, `2`, `3`, ...).
@@ -851,6 +865,14 @@ impl AppController {
             inspector_results: signal(Vec::new()),
             inspector_error: signal(None),
             inspector_note: signal(None),
+            auto_check_updates: signal(saved.auto_check_updates),
+            update_channel: signal(saved.update_channel),
+            skipped_update_version: signal(saved.skipped_update_version),
+            update_phase: signal(if updater::UPDATER_COMPILED {
+                UpdatePhase::Idle
+            } else {
+                UpdatePhase::OfflineBuild
+            }),
             status_message: signal(initial_status),
             error_message: signal(None),
             vault_cipher: Arc::new(Mutex::new(None)),
@@ -859,6 +881,8 @@ impl AppController {
             clipboard_gen: Arc::new(AtomicU64::new(0)),
             last_copied_secret_hash: Arc::new(Mutex::new(None)),
             anim_gen: Arc::new(AtomicU64::new(0)),
+            update_op_gen: Arc::new(AtomicU64::new(0)),
+            update_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             next_row_id: Arc::new(AtomicU64::new(3)),
             next_run_id: Arc::new(AtomicU64::new(1)),
             next_preset_id: Arc::new(AtomicU64::new(next_preset_start)),
@@ -873,6 +897,7 @@ impl AppController {
             // explicitly opts into unencrypted SQLite storage.
             ctrl.run_storage_mode.set(RunStorageMode::MemoryOnly);
         }
+        ctrl.schedule_opt_in_startup_update_check();
         ctrl
     }
 
@@ -1079,6 +1104,9 @@ impl AppController {
             sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
             sidebar_width: clamp_sidebar_width(self.sidebar_width.get_untracked()),
             gpu_duty_percent: self.gpu_duty_percent.get_untracked().clamp(25, 100),
+            auto_check_updates: self.auto_check_updates.get_untracked(),
+            update_channel: self.update_channel.get_untracked(),
+            skipped_update_version: self.skipped_update_version.get_untracked(),
             last_run: self
                 .last_run_config
                 .get_untracked()
@@ -2238,6 +2266,462 @@ impl AppController {
                 .set("UI scale and font scale reset to 100%".to_owned());
         });
         self.persist_settings();
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed Self-Updater (Opt-In, Ed25519 Verified via `nsh-updater`)
+    // -------------------------------------------------------------------------
+
+    /// Schedules a quiet startup update check ONLY when compiled with the `updater` feature,
+    /// outside unit tests, and explicitly opted in by the user (`auto_check_updates == true`).
+    pub fn schedule_opt_in_startup_update_check(&self) {
+        if !updater::UPDATER_COMPILED || cfg!(test) || !self.auto_check_updates.get_untracked() {
+            return;
+        }
+        let ctrl = self.clone();
+        self.spawn_owned(async move {
+            timer(Duration::from_secs(3)).await;
+            if ctrl.auto_check_updates.get_untracked()
+                && matches!(ctrl.update_phase.get_untracked(), UpdatePhase::Idle)
+            {
+                ctrl.check_for_updates(true);
+            }
+        });
+    }
+
+    /// Toggles opt-in automatic startup update checks (`false` by default for zero network traffic).
+    pub fn set_auto_check_updates(&self, enabled: bool) {
+        self.auto_check_updates.set(enabled);
+        self.status_message.set(if enabled {
+            "Startup update checks enabled (manual confirmation still required before downloading)"
+                .to_owned()
+        } else {
+            "Startup update checks disabled (strictly manual checks only)".to_owned()
+        });
+        self.persist_settings();
+    }
+
+    /// Switches the release feed channel (`Stable` or `Beta`) and resets any stale non-staged state.
+    pub fn set_update_channel(&self, channel: UpdateChannel) {
+        self.update_channel.set(channel);
+        if updater::UPDATER_COMPILED
+            && matches!(
+                self.update_phase.get_untracked(),
+                UpdatePhase::UpToDate { .. }
+                    | UpdatePhase::Available(_)
+                    | UpdatePhase::Error { .. }
+            )
+        {
+            self.update_phase.set(UpdatePhase::Idle);
+        }
+        self.status_message.set(format!(
+            "Update channel set to {} ({})",
+            channel.label(),
+            updater::active_release_repo()
+        ));
+        self.persist_settings();
+    }
+
+    /// Marks `version` as skipped for quiet startup update checks (manual checks still display it).
+    pub fn skip_update_version(&self, version: String) {
+        let trimmed = version.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        batch(|| {
+            self.skipped_update_version.set(Some(trimmed.clone()));
+            if matches!(self.update_phase.get_untracked(), UpdatePhase::Available(_)) {
+                self.update_phase.set(UpdatePhase::Idle);
+            }
+            self.status_message.set(format!(
+                "Skipped v{trimmed} for startup checks (manual Check for Updates still shows it)"
+            ));
+        });
+        self.persist_settings();
+    }
+
+    /// Checks the configured GitHub release channel for a cryptographically signed update.
+    ///
+    /// When `quiet` is `true` (opt-in startup check), up-to-date responses, skipped versions, and
+    /// offline errors remain silent without disturbing the user.
+    pub fn check_for_updates(&self, quiet: bool) {
+        if !updater::UPDATER_COMPILED {
+            self.update_phase.set(UpdatePhase::OfflineBuild);
+            if !quiet {
+                self.status_message
+                    .set("In-app updates are compiled out in this offline build".to_owned());
+            }
+            return;
+        }
+        if self.update_phase.get_untracked().is_busy() {
+            return;
+        }
+
+        let channel = self.update_channel.get_untracked();
+        let skipped = self.skipped_update_version.get_untracked();
+        let my_gen = self.update_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let op_gen = Arc::clone(&self.update_op_gen);
+        let phase_sig = self.update_phase;
+        let status_sig = self.status_message;
+
+        if !quiet {
+            batch(|| {
+                phase_sig.set(UpdatePhase::Checking { channel });
+                status_sig.set(format!(
+                    "Checking {} ({} channel) for signed updates...",
+                    updater::active_release_repo(),
+                    channel.label()
+                ));
+            });
+        }
+
+        type UpdateCheckOutcome = Result<Option<UpdateInfo>, String>;
+        let slot: Arc<Mutex<Option<UpdateCheckOutcome>>> = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        thread::spawn(move || {
+            let outcome = updater::check_for_update_blocking(channel);
+            if let Ok(mut guard) = worker_slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+
+        self.spawn_owned(async move {
+            loop {
+                timer(Duration::from_millis(80)).await;
+                if op_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let finished = slot.lock().ok().and_then(|mut g| g.take());
+                let Some(outcome) = finished else {
+                    continue;
+                };
+                match outcome {
+                    Ok(Some(info)) => {
+                        if quiet && skipped.as_deref() == Some(info.version.as_str()) {
+                            break;
+                        }
+                        let ver = info.version.clone();
+                        batch(|| {
+                            phase_sig.set(UpdatePhase::Available(info));
+                            if !quiet {
+                                status_sig.set(format!(
+                                    "Verified signed update v{ver} available ({} channel)",
+                                    channel.label()
+                                ));
+                            }
+                        });
+                    }
+                    Ok(None) => {
+                        if !quiet {
+                            let checked_at = utc_hms_now();
+                            batch(|| {
+                                phase_sig.set(UpdatePhase::UpToDate {
+                                    channel,
+                                    checked_at,
+                                });
+                                status_sig.set(format!(
+                                    "Ecclesia Vanity is up to date (v{})",
+                                    ecclesia_vanity_core::APP_VERSION
+                                ));
+                            });
+                        }
+                    }
+                    Err(message) => {
+                        if !quiet {
+                            batch(|| {
+                                phase_sig.set(UpdatePhase::Error { message });
+                                status_sig.set("Update check failed".to_owned());
+                            });
+                        }
+                    }
+                }
+                break;
+            }
+        });
+    }
+
+    /// Streams and SHA-256 verifies the currently available signed release archive in the
+    /// background, reporting live byte progress into `update_phase`.
+    pub fn download_available_update(&self) {
+        if !updater::UPDATER_COMPILED {
+            return;
+        }
+        let info = match self.update_phase.get_untracked() {
+            UpdatePhase::Available(info) if info.can_install => info,
+            _ => return,
+        };
+
+        let my_gen = self.update_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let op_gen = Arc::clone(&self.update_op_gen);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.update_cancel.lock() {
+            guard.store(true, Ordering::Release);
+            *guard = Arc::clone(&cancel);
+        }
+
+        let received_atomic = Arc::new(AtomicU64::new(0));
+        let total_atomic = Arc::new(AtomicU64::new(info.size.unwrap_or(0)));
+        let slot: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
+
+        let phase_sig = self.update_phase;
+        let status_sig = self.status_message;
+        let initial_total = info.size;
+        batch(|| {
+            phase_sig.set(UpdatePhase::Downloading {
+                info: info.clone(),
+                received: 0,
+                total: initial_total,
+            });
+            status_sig.set(format!("Downloading verified update v{}...", info.version));
+        });
+
+        let worker_info = info.clone();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_received = Arc::clone(&received_atomic);
+        let worker_total = Arc::clone(&total_atomic);
+        let worker_slot = Arc::clone(&slot);
+        thread::spawn(move || {
+            let outcome =
+                updater::download_update_blocking(&worker_info, &worker_cancel, |rec, tot| {
+                    worker_received.store(rec, Ordering::Relaxed);
+                    if let Some(t) = tot {
+                        worker_total.store(t, Ordering::Relaxed);
+                    }
+                });
+            if let Ok(mut guard) = worker_slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+
+        self.spawn_owned(async move {
+            loop {
+                timer(Duration::from_millis(60)).await;
+                if op_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let finished = slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(outcome) = finished {
+                    match outcome {
+                        Ok(archive_path) => {
+                            let ver = info.version.clone();
+                            batch(|| {
+                                phase_sig.set(UpdatePhase::ReadyToInstall { info, archive_path });
+                                status_sig.set(format!(
+                                    "Update v{ver} downloaded and SHA-256 verified - ready to install"
+                                ));
+                            });
+                        }
+                        Err(message) => {
+                            if cancel.load(Ordering::Acquire) {
+                                batch(|| {
+                                    phase_sig.set(UpdatePhase::Available(info));
+                                    status_sig.set("Update download cancelled".to_owned());
+                                });
+                            } else {
+                                batch(|| {
+                                    phase_sig.set(UpdatePhase::Error { message });
+                                    status_sig.set("Update download failed".to_owned());
+                                });
+                            }
+                        }
+                    }
+                    break;
+                }
+                let rec = received_atomic.load(Ordering::Relaxed);
+                let tot_raw = total_atomic.load(Ordering::Relaxed);
+                let tot = (tot_raw > 0).then_some(tot_raw);
+                phase_sig.set(UpdatePhase::Downloading {
+                    info: info.clone(),
+                    received: rec,
+                    total: tot,
+                });
+            }
+        });
+    }
+
+    /// Requests immediate cancellation of an active update download (deleting any partial file).
+    pub fn cancel_update_download(&self) {
+        if let Ok(guard) = self.update_cancel.lock() {
+            guard.store(true, Ordering::Release);
+        }
+        self.status_message
+            .set("Cancelling update download...".to_owned());
+    }
+
+    /// Stages a verified update archive beside the app so it applies automatically on normal quit.
+    pub fn stage_update_on_quit(&self) {
+        let (info, archive_path) = match self.update_phase.get_untracked() {
+            UpdatePhase::ReadyToInstall { info, archive_path } => (info, archive_path),
+            _ => return,
+        };
+
+        let my_gen = self.update_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let op_gen = Arc::clone(&self.update_op_gen);
+        let phase_sig = self.update_phase;
+        let status_sig = self.status_message;
+        let ver = info.version.clone();
+        batch(|| {
+            phase_sig.set(UpdatePhase::Installing {
+                version: ver.clone(),
+            });
+            status_sig.set(format!("Staging verified update v{ver} for next quit..."));
+        });
+
+        let slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        thread::spawn(move || {
+            let outcome = updater::stage_for_quit(&archive_path);
+            if let Ok(mut guard) = worker_slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+
+        self.spawn_owned(async move {
+            loop {
+                timer(Duration::from_millis(60)).await;
+                if op_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let Some(outcome) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                    continue;
+                };
+                match outcome {
+                    Ok(()) => {
+                        batch(|| {
+                            phase_sig.set(UpdatePhase::StagedForQuit { info });
+                            status_sig.set(format!(
+                                "Update v{ver} staged - close Ecclesia Vanity to apply automatically"
+                            ));
+                        });
+                    }
+                    Err(message) => {
+                        batch(|| {
+                            phase_sig.set(UpdatePhase::Error { message });
+                            status_sig.set("Failed to stage update".to_owned());
+                        });
+                    }
+                }
+                break;
+            }
+        });
+    }
+
+    /// Checks crypto-safety preconditions (no active search and no unsaved Memory-Only live
+    /// matches), installs the verified update in place, performs full cryptographic teardown, and
+    /// relaunches into the new version via `nsh_core::element::desktop::restart()`.
+    pub fn install_update_and_relaunch(&self) {
+        if self.running.get_untracked() {
+            self.error_message.set(Some(
+                "Stop the active search before restarting to install an update.".to_owned(),
+            ));
+            return;
+        }
+        let unsaved = self.unsaved_live_match_count();
+        if unsaved > 0 {
+            self.error_message.set(Some(format!(
+                "Save or export {unsaved} unsaved Memory-Only live match(es) before restarting, or choose Install on Quit."
+            )));
+            return;
+        }
+
+        let (version, archive_path) = match self.update_phase.get_untracked() {
+            UpdatePhase::ReadyToInstall { info, archive_path } => {
+                (info.version, Some(archive_path))
+            }
+            UpdatePhase::StagedForQuit { info } => (info.version, None),
+            _ => return,
+        };
+
+        let my_gen = self.update_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let op_gen = Arc::clone(&self.update_op_gen);
+        let ctrl = self.clone();
+        let phase_sig = self.update_phase;
+        let status_sig = self.status_message;
+        let ver_display = version.clone();
+        batch(|| {
+            self.error_message.set(None);
+            phase_sig.set(UpdatePhase::Installing { version });
+            status_sig.set(format!(
+                "Installing verified update v{ver_display} and relaunching..."
+            ));
+        });
+
+        let slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        thread::spawn(move || {
+            let outcome = updater::install_for_immediate_restart(archive_path.as_deref());
+            if let Ok(mut guard) = worker_slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+
+        self.spawn_owned(async move {
+            loop {
+                timer(Duration::from_millis(60)).await;
+                if op_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let Some(outcome) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                    continue;
+                };
+                match outcome {
+                    Ok(()) => {
+                        // Zeroize vault keys, clear RAM-only passwords/entropy, wipe pending
+                        // secret clipboard entries, persist preferences, then relaunch cleanly.
+                        if let Ok(mut guard) = ctrl.vault_cipher.lock() {
+                            *guard = None;
+                        }
+                        batch(|| {
+                            ctrl.vault_unlocked.set(false);
+                            ctrl.vault_pass_input.set(String::new());
+                            ctrl.vault_pass_confirm.set(String::new());
+                            ctrl.export_pass_input.set(String::new());
+                            ctrl.extra_entropy_text.set(String::new());
+                            ctrl.inspector_input.set(String::new());
+                            ctrl.inspector_passphrase.set(String::new());
+                            ctrl.reveal_secrets.set(false);
+                            ctrl.item_reveal_overrides.set(HashMap::new());
+                        });
+                        ctrl.persist_settings();
+                        ctrl.prepare_clean_shutdown();
+                        nsh_core::element::desktop::restart();
+                    }
+                    Err(message) => {
+                        batch(|| {
+                            phase_sig.set(UpdatePhase::Error { message });
+                            status_sig.set("Failed to install update".to_owned());
+                        });
+                    }
+                }
+                break;
+            }
+        });
+    }
+
+    /// Opens the verified update download URL (or GitHub Releases page) in the user's browser,
+    /// falling back to copying the URL when `open_url` is unavailable.
+    pub fn open_update_download_url(&self) {
+        let url = self
+            .update_phase
+            .get_untracked()
+            .available_info()
+            .map(|info| info.url.clone())
+            .unwrap_or_else(updater::releases_page_url);
+        let ctrl = self.clone();
+        self.spawn_owned(async move {
+            let opened = open_url(url.clone()).await;
+            if !opened {
+                ctrl.copy_text("update URL", url, false);
+            }
+        });
+    }
+
+    /// Opens Settings directly to the About / Software Updates page.
+    pub fn open_updates_settings(&self) {
+        batch(|| {
+            self.settings_tab.set(SettingsTab::About);
+            self.settings_open.set(true);
+        });
     }
 
     // -------------------------------------------------------------------------

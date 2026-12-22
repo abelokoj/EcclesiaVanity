@@ -1,7 +1,7 @@
 {
   "name": "Ecclesia Vanity",
   "id": "com.ecclesiavanity.app",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "build": 1,
   "icon": "icon.png",
   "appearance": "system",
@@ -15,8 +15,16 @@
   "theme": "themes/default.json",
   "rust": "../crates/app",
   "root": "App",
+  "updater": {
+    "github": "EccleSoftLabs/EcclesiaVanity",
+    "channels": {
+      "beta": "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/download/beta-channel/latest.json"
+    },
+    "publicKey": "3wcLvcesztB2U0N9KNaA/4ilI6FsG9qAx2ebizKcRRo="
+  },
   "capabilities": {
     "clipboard": true,
-    "windows": { "kinds": ["normal"] }
+    "windows": { "kinds": ["normal"] },
+    "openUrl": { "schemes": ["https"] }
   }
 }

@@ -36,6 +36,7 @@ use crate::{
         WalletModeKind, parse_scale_percent_input,
     },
     system_fonts::{SYSTEM_DEFAULT_FONT_ID, address_font_css_stack, display_font_label},
+    updater::{self, UpdateChannel, UpdatePhase},
 };
 
 use super::{
@@ -438,6 +439,8 @@ fn header_action_cluster(
     let c_theme_icon = ctrl.clone();
     let c_settings_full = ctrl.clone();
     let c_settings_icon = ctrl.clone();
+    let c_update_pill = ctrl.clone();
+    let update_phase_hdr = ctrl.update_phase;
     let c_action_variant = ctrl.clone();
     let c_action_icon = ctrl.clone();
     let c_action_lbl = ctrl.clone();
@@ -645,6 +648,26 @@ fn header_action_cluster(
                         },
                         move || c_btn.toggle_appearance(),
                     ))
+            },
+        ))
+        .child(when(
+            move || update_phase_hdr.get().available_info().is_some(),
+            move || {
+                let c = c_update_pill.clone();
+                let phase = update_phase_hdr;
+                Button::new(
+                    move || {
+                        phase
+                            .get()
+                            .available_info()
+                            .map(|info| format!("Update v{}", info.version))
+                            .unwrap_or_else(|| "Update".to_owned())
+                    },
+                    move || c.open_updates_settings(),
+                )
+                .compact()
+                .icon(IconName::Download)
+                .variant(ButtonVariant::Primary)
             },
         ))
         .child(when(
@@ -5381,20 +5404,479 @@ fn settings_hardware_page(ctrl: AppController) -> impl IntoElement {
 }
 
 /// Quiet-patterned `About` settings page (`s1dashu/quiet-md` `about_page`): centered large app
-/// icon, version readout, tagline, and hairline-separated metadata rows.
+/// icon, version readout, tagline, signed Software Updates controls, and metadata rows.
 fn settings_about_page(ctrl: AppController, is_undocked: bool) -> impl IntoElement {
     let c_icon = ctrl.clone();
     let c_copy_repo = ctrl.clone();
+    let c_check = ctrl.clone();
+    let c_channel = ctrl.clone();
+    let c_auto = ctrl.clone();
+    let c_body = ctrl.clone();
     let vault_enc = ctrl.vault_encrypted;
+    let phase_sig = ctrl.update_phase;
+    let channel_sig = ctrl.update_channel;
+    let auto_check_sig = ctrl.auto_check_updates;
     let c_dock = ctrl;
-    let repo_url = "https://github.com/EccleSoftLabs/EcclesiaVanity";
+    let repo_url = format!("https://github.com/{}", updater::active_release_repo());
+    let repo_display = format!("github.com/{}", updater::active_release_repo());
+
+    let phase_key = |p: &UpdatePhase| -> u8 {
+        match p {
+            UpdatePhase::Idle => 0,
+            UpdatePhase::OfflineBuild => 1,
+            UpdatePhase::Checking { .. } => 2,
+            UpdatePhase::UpToDate { .. } => 3,
+            UpdatePhase::Available(_) => 4,
+            UpdatePhase::Downloading { .. } => 5,
+            UpdatePhase::ReadyToInstall { .. } => 6,
+            UpdatePhase::StagedForQuit { .. } => 7,
+            UpdatePhase::Installing { .. } => 8,
+            UpdatePhase::Error { .. } => 9,
+        }
+    };
+
+    let update_action: Option<AnyElement> = if updater::UPDATER_COMPILED {
+        Some(
+            Button::new(
+                move || match phase_sig.get() {
+                    UpdatePhase::Checking { .. } => "Checking...",
+                    UpdatePhase::Downloading { .. } => "Downloading...",
+                    UpdatePhase::Installing { .. } => "Installing...",
+                    _ => "Check for Updates",
+                },
+                move || c_check.check_for_updates(false),
+            )
+            .compact()
+            .icon(IconName::Refresh)
+            .disabled(move || phase_sig.get().is_busy())
+            .variant(ButtonVariant::Secondary)
+            .into_element(),
+        )
+    } else {
+        Some(Badge::new("Offline Build").tone(Tone::Info).into_element())
+    };
+
+    let update_dynamic_body = each(
+        move || vec![phase_key(&phase_sig.get())],
+        |k| *k,
+        move |key_sig, _| {
+            let key = key_sig.get_untracked();
+            let c = c_body.clone();
+            match key {
+                4 => {
+                    // Available(info)
+                    let info = match phase_sig.get_untracked() {
+                        UpdatePhase::Available(i) => i,
+                        _ => return view().into_element(),
+                    };
+                    let notes_preview = info.notes.as_deref().map(|raw| {
+                        let clean = raw.trim();
+                        if clean.chars().count() > 360 {
+                            let truncated: String = clean.chars().take(360).collect();
+                            format!("{truncated}...")
+                        } else {
+                            clean.to_owned()
+                        }
+                    });
+                    let size_note = info
+                        .size
+                        .map(|sz| format!("Archive size: {}", updater::format_bytes(sz)))
+                        .unwrap_or_else(|| "Signed release download".to_owned());
+                    let ver_skip = info.version.clone();
+                    let url_copy = info.url.clone();
+                    let c_dl = c.clone();
+                    let c_open = c.clone();
+                    let c_copy = c.clone();
+                    let c_skip = c;
+
+                    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(s(6.0)));
+                    if info.can_install {
+                        actions = actions.child(
+                            Button::new("Download Update", move || {
+                                c_dl.download_available_update()
+                            })
+                            .compact()
+                            .icon(IconName::Download)
+                            .variant(ButtonVariant::Primary),
+                        );
+                    } else {
+                        actions = actions.child(
+                            Button::new("Open Release Page", move || {
+                                c_open.open_update_download_url()
+                            })
+                            .compact()
+                            .icon(IconName::Download)
+                            .variant(ButtonVariant::Primary),
+                        );
+                    }
+                    actions = actions
+                        .child(
+                            Button::new("Copy Download URL", move || {
+                                c_copy.copy_text("update URL", url_copy.clone(), false);
+                            })
+                            .compact()
+                            .icon(IconName::Copy)
+                            .variant(ButtonVariant::Secondary),
+                        )
+                        .child(
+                            Button::new("Skip Version", move || {
+                                c_skip.skip_update_version(ver_skip.clone());
+                            })
+                            .compact()
+                            .variant(ButtonVariant::Ghost),
+                        );
+
+                    let mut card = view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .p(px(s(10.0)))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::accent())
+                        .bg(colors::raised())
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    text(format!(
+                                        "Ecclesia Vanity v{} ({} channel)",
+                                        info.version,
+                                        info.channel.label()
+                                    ))
+                                    .text_size(px(fs(12.5)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::text()),
+                                )
+                                .child(Badge::new("Ed25519 Signed").tone(Tone::Up)),
+                        )
+                        .child(
+                            text(size_note)
+                                .app_class("font-mono")
+                                .text_size(px(fs(11.0)))
+                                .text_color(colors::muted()),
+                        );
+
+                    if let Some(notes) = notes_preview
+                        && !notes.is_empty()
+                    {
+                        card = card.child(
+                            text(notes)
+                                .text_size(px(fs(11.5)))
+                                .text_color(colors::text()),
+                        );
+                    }
+                    if let Some(reason) = info.cannot_install_reason {
+                        card = card.child(
+                            text(reason)
+                                .text_size(px(fs(11.0)))
+                                .text_color(colors::warn()),
+                        );
+                    }
+                    card.child(actions).into_element()
+                }
+                5 => {
+                    // Downloading { info, received, total }
+                    let c_cancel = c;
+                    let progress_sig = phase_sig;
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .p(px(s(10.0)))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::border())
+                        .bg(colors::surface())
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    text(move || match progress_sig.get() {
+                                        UpdatePhase::Downloading {
+                                            info,
+                                            received,
+                                            total: Some(tot),
+                                        } if tot > 0 => {
+                                            let pct = ((received as f64 / tot as f64) * 100.0)
+                                                .clamp(0.0, 100.0);
+                                            format!(
+                                                "Downloading v{}: {} / {} ({pct:.0}%)",
+                                                info.version,
+                                                updater::format_bytes(received),
+                                                updater::format_bytes(tot)
+                                            )
+                                        }
+                                        UpdatePhase::Downloading { info, received, .. } => {
+                                            format!(
+                                                "Downloading v{}: {}",
+                                                info.version,
+                                                updater::format_bytes(received)
+                                            )
+                                        }
+                                        _ => "Downloading update...".to_owned(),
+                                    })
+                                    .app_class("font-mono")
+                                    .text_size(px(fs(11.5)))
+                                    .text_color(colors::text()),
+                                )
+                                .child(
+                                    Button::new("Cancel Download", move || {
+                                        c_cancel.cancel_update_download();
+                                    })
+                                    .compact()
+                                    .variant(ButtonVariant::Ghost),
+                                ),
+                        )
+                        .child(Meter::new(move || match progress_sig.get() {
+                            UpdatePhase::Downloading {
+                                received,
+                                total: Some(tot),
+                                ..
+                            } if tot > 0 => (received as f32 / tot as f32).clamp(0.02, 1.0),
+                            _ => 0.15,
+                        }))
+                        .into_element()
+                }
+                6 => {
+                    // ReadyToInstall
+                    let version = match phase_sig.get_untracked() {
+                        UpdatePhase::ReadyToInstall { info, .. } => info.version,
+                        _ => String::new(),
+                    };
+                    let c_now = c.clone();
+                    let c_quit = c;
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .p(px(s(10.0)))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::accent())
+                        .bg(colors::raised())
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    text(format!("Update v{version} verified and ready"))
+                                        .text_size(px(fs(12.5)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text()),
+                                )
+                                .child(Badge::new("SHA-256 Verified").tone(Tone::Up)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    Button::new("Install & Relaunch", move || {
+                                        c_now.install_update_and_relaunch();
+                                    })
+                                    .compact()
+                                    .icon(IconName::Check)
+                                    .variant(ButtonVariant::Primary),
+                                )
+                                .child(
+                                    Button::new("Install on Quit", move || {
+                                        c_quit.stage_update_on_quit();
+                                    })
+                                    .compact()
+                                    .variant(ButtonVariant::Secondary),
+                                ),
+                        )
+                        .into_element()
+                }
+                7 => {
+                    // StagedForQuit
+                    let version = match phase_sig.get_untracked() {
+                        UpdatePhase::StagedForQuit { info } => info.version,
+                        _ => String::new(),
+                    };
+                    let c_now = c;
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .p(px(s(10.0)))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::accent())
+                        .bg(colors::raised())
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    text(format!(
+                                        "Update v{version} staged - applies automatically when you quit"
+                                    ))
+                                    .text_size(px(fs(12.0)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::text()),
+                                )
+                                .child(Badge::new("Staged").tone(Tone::Info)),
+                        )
+                        .child(
+                            Button::new("Restart Now", move || {
+                                c_now.install_update_and_relaunch();
+                            })
+                            .compact()
+                            .icon(IconName::Refresh)
+                            .variant(ButtonVariant::Primary),
+                        )
+                        .into_element()
+                }
+                9 => {
+                    // Error
+                    let message = match phase_sig.get_untracked() {
+                        UpdatePhase::Error { message } => message,
+                        _ => "Update error".to_owned(),
+                    };
+                    let c_retry = c;
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(s(6.0)))
+                        .p(px(s(10.0)))
+                        .rounded(px(s(radius::CONTROL)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(colors::danger())
+                        .bg(colors::surface())
+                        .child(
+                            text(message)
+                                .text_size(px(fs(11.5)))
+                                .text_color(colors::danger()),
+                        )
+                        .child(
+                            view().flex_row().child(
+                                Button::new("Retry Check", move || {
+                                    c_retry.check_for_updates(false);
+                                })
+                                .compact()
+                                .icon(IconName::Refresh)
+                                .variant(ButtonVariant::Secondary),
+                            ),
+                        )
+                        .into_element()
+                }
+                _ => view().into_element(),
+            }
+        },
+    );
+
+    let mut update_rows = vec![quiet_stacked_row(
+        "Signed Release Updates",
+        quiet_desc(move || {
+            match phase_sig.get() {
+            UpdatePhase::OfflineBuild => {
+                "Compiled with --no-default-features (strict zero-network air-gapped build)."
+                    .to_owned()
+            }
+            UpdatePhase::Idle => {
+                "Manual checks only by default (zero background network calls). Manifests require an Ed25519 signature."
+                    .to_owned()
+            }
+            UpdatePhase::Checking { channel } => format!(
+                "Checking {} ({} channel) and verifying Ed25519 signature...",
+                updater::active_release_repo(),
+                channel.label()
+            ),
+            UpdatePhase::UpToDate {
+                channel,
+                checked_at,
+            } => format!(
+                "Up to date on v{} ({} channel verified at {checked_at}).",
+                ecclesia_vanity_core::APP_VERSION,
+                channel.label()
+            ),
+            UpdatePhase::Available(info) => format!(
+                "Verified update v{} is available from the {} channel.",
+                info.version,
+                info.channel.label()
+            ),
+            UpdatePhase::Downloading { info, .. } => format!(
+                "Downloading and SHA-256 verifying v{}...",
+                info.version
+            ),
+            UpdatePhase::ReadyToInstall { info, .. } => format!(
+                "Update v{} passed Ed25519 and SHA-256 verification.",
+                info.version
+            ),
+            UpdatePhase::StagedForQuit { info } => format!(
+                "Update v{} is staged to swap in automatically on exit.",
+                info.version
+            ),
+            UpdatePhase::Installing { version } => {
+                format!("Applying verified update v{version}...")
+            }
+            UpdatePhase::Error { .. } => {
+                "Last update check did not complete; installed app was not modified.".to_owned()
+            }
+        }
+        }),
+        update_action,
+        update_dynamic_body,
+    )];
+
+    if updater::UPDATER_COMPILED {
+        update_rows.push(quiet_row(
+            "Update Channel",
+            quiet_desc(move || channel_sig.get().summary().to_owned()),
+            view().w(px(s(164.0))).child(
+                segmented()
+                    .options(vec![Segment::new("Stable"), Segment::new("Beta")])
+                    .selected(move || u32::from(channel_sig.get() == UpdateChannel::Beta))
+                    .on_change(move |&idx: &u32| {
+                        c_channel.set_update_channel(if idx == 1 {
+                            UpdateChannel::Beta
+                        } else {
+                            UpdateChannel::Stable
+                        });
+                    }),
+            ),
+        ));
+        update_rows.push(quiet_row(
+            "Check for updates on startup",
+            quiet_desc(
+                "Off by default for strict zero-network operation. Never downloads automatically without your confirmation.",
+            ),
+            toggle()
+                .value(move || auto_check_sig.get())
+                .label(Some(SharedString::from("Check for updates on startup")))
+                .on_change(move |&v: &bool| c_auto.set_auto_check_updates(v)),
+        ));
+    }
 
     let mut rows = vec![
         quiet_row(
             "Project Page",
-            quiet_desc("github.com/EccleSoftLabs/EcclesiaVanity"),
+            quiet_desc(repo_display),
             Button::new("Copy URL", move || {
-                c_copy_repo.copy_text("project URL", repo_url.to_owned(), false);
+                c_copy_repo.copy_text("project URL", repo_url.clone(), false);
             })
             .compact()
             .icon(IconName::Copy)
@@ -5483,6 +5965,7 @@ fn settings_about_page(ctrl: AppController, is_undocked: bool) -> impl IntoEleme
                         .text_color(colors::muted()),
                 ),
         )
+        .child(quiet_group(Some("Software Updates"), None, update_rows))
         .child(quiet_group(Some("Application"), None, rows))
 }
 

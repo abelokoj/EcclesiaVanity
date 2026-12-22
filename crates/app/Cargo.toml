@@ -15,6 +15,13 @@ workspace = true
 name = "ecclesia-vanity"
 path = "src/main.rs"
 
+[features]
+default = ["updater"]
+# Opt-in signed in-app updater via `nsh-updater` (manual-only by default; zero background network
+# calls unless enabled by the user). Disable with `--no-default-features` for a strictly air-gapped
+# zero-network build with no HTTP/TLS or updater crates compiled in.
+updater = ["dep:nsh-updater", "dep:ureq"]
+
 [dependencies]
 ecclesia-vanity-core.workspace = true
 ecclesia-vanity-gpu.workspace = true
@@ -24,9 +31,11 @@ fontdb.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine.workspace = true
+nsh-updater = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ureq = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

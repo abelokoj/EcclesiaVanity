@@ -14,3 +14,6 @@
 # Local build and script caches
 __pycache__/
 **/.cargo-ok
+
+# Release signing private keys (never commit secret keys)
+*.secret

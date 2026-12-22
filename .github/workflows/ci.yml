@@ -63,8 +63,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify strict air-gapped offline build (--no-default-features) & xtask manifest signer
+        run: |
+          cargo clippy -p ecclesia-vanity-app --no-default-features --all-targets -- -D warnings
+          cargo clippy -p xtask --features manifest --all-targets -- -D warnings
       - name: Run workspace test suite
         run: cargo test --workspace
+      - name: Run xtask manifest signer tests
+        run: cargo test -p xtask --features manifest
       - name: Run OpenCL kernel KAT & verification tests via PoCL (Linux)
         if: runner.os == 'Linux'
         env:

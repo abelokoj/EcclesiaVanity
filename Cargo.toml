@@ -25,6 +25,8 @@ nsh-platform-macos = { version = "0.10", default-features = false, features = ["
 nsh-platform-linux = { version = "0.10", default-features = false, features = ["svg"] }
 nsh-engine = { version = "0.10", default-features = false }
 nsh-testing = { version = "0.10", default-features = false }
+nsh-updater = "0.10"
+ureq = { version = "3.5", features = ["platform-verifier"] }
 
 # Cryptography and hashing
 aes = "0.8"

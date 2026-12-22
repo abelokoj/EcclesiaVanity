@@ -5,9 +5,27 @@ name: Release
 # - Release Title:     Ecclesia Vanity v0.1.0-beta.1 (2026-12-21)
 # - Installer / Asset: EcclesiaVanity-v0.1.0-beta.1-2026-12-21-<platform>.<ext>
 # - App / CLI Version: v0.1.0-beta.1 (2026-12-21)
+#
+# Auto-build & publish triggers:
+# 1. Pushing any version tag (`v*`), OR
+# 2. Pushing a Cargo.toml version bump to `main` (skips cleanly if tag `v<semver>` already exists), OR
+# 3. Manual workflow_dispatch.
+#
+# Signed in-app updates (`nsh-updater`):
+# - Set repository secret `ECCLESIA_UPDATER_SECRET_KEY` (base64 Ed25519 `.secret` from `nsh keygen`).
+# - Optional repository variables `ECCLESIA_UPDATER_PUBLIC_KEY` and `ECCLESIA_UPDATER_REPO`
+#   override the checked-in canonical public key and `EccleSoftLabs/EcclesiaVanity` slug.
+# - Stable releases publish `latest.json` + `latest.json.sig` directly on the release tag (served at
+#   `releases/latest/download/latest.json`) AND refresh the rolling `beta-channel` tag.
+# - Beta prereleases publish signed archives on `v<semver>` and refresh `beta-channel/latest.json`
+#   + `beta-channel/latest.json.sig`.
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
     tags:
       - "v*"
   workflow_dispatch:
@@ -20,20 +38,31 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   meta:
-    name: Resolve Version & Release Date
+    name: Resolve Version & Release Gate
     runs-on: ubuntu-latest
     outputs:
+      should_release: ${{ steps.info.outputs.should_release }}
+      should_publish: ${{ steps.info.outputs.should_publish }}
       tag: ${{ steps.info.outputs.tag }}
       semver: ${{ steps.info.outputs.semver }}
       release_date: ${{ steps.info.outputs.release_date }}
       is_prerelease: ${{ steps.info.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - id: info
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
@@ -54,6 +83,24 @@ jobs:
             PRERELEASE="false"
           fi
 
+          SHOULD_RELEASE="true"
+          SHOULD_PUBLISH="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+            # On `push` to `main` touching Cargo.toml, only release when `v<semver>` does not yet exist.
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || gh release view "${TAG}" >/dev/null 2>&1; then
+              echo "Tag/release ${TAG} already exists; skipping auto-release for non-version Cargo.toml edit."
+              SHOULD_RELEASE="false"
+              SHOULD_PUBLISH="false"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            # Manual dispatch builds artifacts for inspection unless tag is not yet released.
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
           echo "release_date=${DATE}" >> "$GITHUB_OUTPUT"
@@ -62,9 +109,12 @@ jobs:
   build-windows:
     name: Build Windows x64 Installer & Portable
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: windows-latest
     env:
       ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+      ECCLESIA_UPDATER_PUBLIC_KEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
+      ECCLESIA_UPDATER_REPO: ${{ vars.ECCLESIA_UPDATER_REPO }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -83,16 +133,18 @@ jobs:
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File platforms\windows\build-installer.ps1 -Date "${{ needs.meta.outputs.release_date }}"
-      - name: Package Windows portable archive
+      - name: Package Windows portable & self-updater archive (single root folder)
         shell: pwsh
         run: |
-          $stage = "release-stage-win"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item platforms\windows\dist\ecclesia-vanity.exe $stage\
-          Copy-Item platforms\windows\dist\ecclesia-vanity-cli.exe $stage\
-          Copy-Item LICENSE, README.md, SECURITY.md, THIRD_PARTY_NOTICES.md $stage\
+          $root = "release-stage-win\EcclesiaVanity"
+          $bin = Join-Path $root "bin"
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Copy-Item platforms\windows\dist\ecclesia-vanity.exe $root\
+          Copy-Item platforms\windows\dist\ecclesia-vanity-cli.exe $bin\
+          Copy-Item platforms\windows\Assets\ecclesia-vanity.ico $root\
+          Copy-Item LICENSE, README.md, SECURITY.md, THIRD_PARTY_NOTICES.md $root\
           $zip = "dist\EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-win-x64-portable.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Compress-Archive -Path $root -DestinationPath $zip -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-windows
@@ -103,9 +155,12 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: macos-latest
     env:
       ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+      ECCLESIA_UPDATER_PUBLIC_KEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
+      ECCLESIA_UPDATER_REPO: ${{ vars.ECCLESIA_UPDATER_REPO }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,13 +178,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p ecclesia-vanity-cli -p ecclesia-vanity-app
-      - name: Package macOS tarball
+      - name: Package macOS tarball (single root folder for nsh-updater)
         run: |
-          mkdir -p dist stage
-          cp "target/${{ matrix.target }}/release/ecclesia-vanity" stage/
-          cp "target/${{ matrix.target }}/release/ecclesia-vanity-cli" stage/
-          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
-          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-macos-${{ matrix.arch }}.tar.gz" -C stage .
+          mkdir -p dist stage/EcclesiaVanity
+          cp "target/${{ matrix.target }}/release/ecclesia-vanity" stage/EcclesiaVanity/
+          cp "target/${{ matrix.target }}/release/ecclesia-vanity-cli" stage/EcclesiaVanity/
+          chmod +x stage/EcclesiaVanity/ecclesia-vanity stage/EcclesiaVanity/ecclesia-vanity-cli
+          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/EcclesiaVanity/
+          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-macos-${{ matrix.arch }}.tar.gz" -C stage EcclesiaVanity
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-macos-${{ matrix.arch }}
@@ -138,9 +194,12 @@ jobs:
   build-linux:
     name: Build Linux x64
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     env:
       ECCLESIA_RELEASE_DATE: ${{ needs.meta.outputs.release_date }}
+      ECCLESIA_UPDATER_PUBLIC_KEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
+      ECCLESIA_UPDATER_REPO: ${{ vars.ECCLESIA_UPDATER_REPO }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Linux GTK 4 build dependencies
@@ -160,38 +219,88 @@ jobs:
         run: cargo build --release -p ecclesia-vanity-cli -p ecclesia-vanity-app
       - name: Verify CLI version string
         run: ./target/release/ecclesia-vanity-cli --version
-      - name: Package Linux tarball
+      - name: Package Linux tarball (single root folder for nsh-updater)
         run: |
-          mkdir -p dist stage
-          cp target/release/ecclesia-vanity stage/
-          cp target/release/ecclesia-vanity-cli stage/
-          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/
-          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-linux-x64.tar.gz" -C stage .
+          mkdir -p dist stage/EcclesiaVanity
+          cp target/release/ecclesia-vanity stage/EcclesiaVanity/
+          cp target/release/ecclesia-vanity-cli stage/EcclesiaVanity/
+          chmod +x stage/EcclesiaVanity/ecclesia-vanity stage/EcclesiaVanity/ecclesia-vanity-cli
+          cp LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md stage/EcclesiaVanity/
+          tar -czf "dist/EcclesiaVanity-v${{ needs.meta.outputs.semver }}-${{ needs.meta.outputs.release_date }}-linux-x64.tar.gz" -C stage EcclesiaVanity
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assets-linux
           path: dist/EcclesiaVanity-v*.tar.gz
 
   publish:
-    name: Publish GitHub Release
+    name: Sign Manifest & Publish GitHub Release
     needs: [meta, build-windows, build-macos, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.meta.outputs.should_release == 'true' && needs.meta.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
+      - name: Generate and Ed25519-sign updater manifest (latest.json + latest.json.sig)
+        id: manifest
+        env:
+          ECCLESIA_UPDATER_SECRET_KEY: ${{ secrets.ECCLESIA_UPDATER_SECRET_KEY }}
+          EXPECTED_PUBKEY: ${{ vars.ECCLESIA_UPDATER_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ECCLESIA_UPDATER_SECRET_KEY}" ]]; then
+            echo "::notice::ECCLESIA_UPDATER_SECRET_KEY secret is not configured; publishing binaries without signed updater manifest."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="${{ needs.meta.outputs.tag }}"
+          SEMVER="${{ needs.meta.outputs.semver }}"
+          DATE="${{ needs.meta.outputs.release_date }}"
+          REPO="${{ github.repository }}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          RELEASE_PAGE="https://github.com/${REPO}/releases/tag/${TAG}"
+
+          if [[ -z "${EXPECTED_PUBKEY}" ]]; then
+            EXPECTED_PUBKEY=$(grep -m1 'pub const DEFAULT_UPDATER_PUBLIC_KEY' crates/app/src/updater.rs | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+
+          printf "Ecclesia Vanity %s (%s)\n\nSee full release notes at %s\n" "${TAG}" "${DATE}" "${RELEASE_PAGE}" > release-notes.txt
+
+          ARCHIVES=()
+          for f in release-assets/*-portable.zip release-assets/*.tar.gz; do
+            if [[ -f "$f" ]]; then
+              ARCHIVES+=("$f")
+            fi
+          done
+
+          cargo run -p xtask --features manifest -- release-manifest \
+            --version "${SEMVER}" \
+            --base-url "${BASE_URL}" \
+            --notes-file release-notes.txt \
+            --verify-pubkey "${EXPECTED_PUBKEY}" \
+            --link "ios=${RELEASE_PAGE}" \
+            --link "android=${RELEASE_PAGE}" \
+            --out-dir release-assets \
+            "${ARCHIVES[@]}"
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create GitHub Release
+      - name: Create GitHub Release and update Beta channel feed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ needs.meta.outputs.tag }}"
           DATE="${{ needs.meta.outputs.release_date }}"
           TITLE="Ecclesia Vanity ${TAG} (${DATE})"
@@ -200,6 +309,24 @@ jobs:
             FLAGS+=(--prerelease)
           fi
           gh release create "${TAG}" release-assets/* \
+            --target "${{ github.sha }}" \
             --title "${TITLE}" \
             --generate-notes \
             "${FLAGS[@]}"
+
+          # Refresh the rolling `beta-channel` feed with signed latest.json + latest.json.sig
+          # so Beta-channel users immediately discover both beta prereleases and stable releases.
+          if [[ "${{ steps.manifest.outputs.signed }}" == "true" ]]; then
+            if gh release view beta-channel >/dev/null 2>&1; then
+              gh release upload beta-channel release-assets/latest.json release-assets/latest.json.sig --clobber
+              gh release edit beta-channel \
+                --title "Beta Update Channel (${TAG})" \
+                --notes "Signed Ed25519 update manifest feed pointing to ${TAG} (${DATE})."
+            else
+              gh release create beta-channel release-assets/latest.json release-assets/latest.json.sig \
+                --target "${{ github.sha }}" \
+                --prerelease \
+                --title "Beta Update Channel (${TAG})" \
+                --notes "Signed Ed25519 update manifest feed pointing to ${TAG} (${DATE})."
+            fi
+          fi

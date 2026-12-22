@@ -17,6 +17,7 @@ use crate::{
         search_anim::{SearchAnimPalette, SearchAnimStyle},
         theme::{AppTheme, HeaderStyle},
     },
+    updater::UpdateChannel,
 };
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -421,6 +422,12 @@ pub struct AppSettings {
     pub sidebar_width: u16,
     /// GPU thermal duty cycle percentage (`100` = Full, `75` = Cool, `50` = Quiet).
     pub gpu_duty_percent: u8,
+    /// Opt-in automatic update check on startup (`false` by default for strict zero-network operation).
+    pub auto_check_updates: bool,
+    /// Release channel used when checking for signed updates (`Stable` or `Beta`).
+    pub update_channel: UpdateChannel,
+    /// Optional release version skipped by the user during opt-in startup update checks.
+    pub skipped_update_version: Option<String>,
     /// Most recently started run configuration (saved without passphrases) for quick saving/reuse.
     pub last_run: Option<RunPresetConfig>,
     /// User-named saved run presets for one-click reuse across sessions.
@@ -452,6 +459,9 @@ impl Default for AppSettings {
             sidebar_collapsed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             gpu_duty_percent: 100,
+            auto_check_updates: false,
+            update_channel: UpdateChannel::default(),
+            skipped_update_version: None,
             last_run: None,
             saved_runs: Vec::new(),
         }
@@ -496,6 +506,10 @@ impl AppSettings {
         settings.font_scale_percent = clamp_font_scale_percent(settings.font_scale_percent);
         settings.address_font = normalize_address_font(&settings.address_font);
         settings.gpu_duty_percent = settings.gpu_duty_percent.clamp(25, 100);
+        settings.skipped_update_version = settings
+            .skipped_update_version
+            .map(|v| v.trim().chars().take(64).collect::<String>())
+            .filter(|v| !v.is_empty());
         settings.search_anim_speed_percent =
             clamp_anim_speed_percent(settings.search_anim_speed_percent);
         settings.search_anim_colors = settings.search_anim_colors.normalized();
@@ -544,6 +558,9 @@ mod tests {
         assert!(!defaults.auto_cycle_search_anim);
         assert!(!defaults.sidebar_collapsed);
         assert_eq!(defaults.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert!(!defaults.auto_check_updates);
+        assert_eq!(defaults.update_channel, UpdateChannel::default());
+        assert!(defaults.skipped_update_version.is_none());
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
@@ -607,6 +624,9 @@ mod tests {
             sidebar_collapsed: true,
             sidebar_width: 340,
             gpu_duty_percent: 75,
+            auto_check_updates: true,
+            update_channel: UpdateChannel::Stable,
+            skipped_update_version: Some("0.2.0".to_owned()),
             last_run: Some(sample_cfg.without_passphrases()),
             saved_runs: vec![SavedRunPreset {
                 id: 1,
