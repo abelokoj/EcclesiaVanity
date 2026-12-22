@@ -27,6 +27,10 @@ An offline-first Ethereum vanity wallet and EIP-1014 `CREATE2` salt address gene
 <a href="https://github.com/EccleSoftLabs/EcclesiaVanity/releases"><img src="https://img.shields.io/badge/Download_Latest_Release-Windows_%7C_macOS_%7C_Linux-168349?style=for-the-badge&logo=github&logoColor=white" alt="Download Latest Release"></a>
 <a href="SECURITY.md"><img src="https://img.shields.io/badge/Read_Security_Model-SECURITY.md-1E293B?style=for-the-badge&logo=shield&logoColor=white" alt="Read Security Model"></a>
 
+<br>
+
+https://github.com/user-attachments/assets/1ff43d74-8c97-4674-9eb0-479f7d1862ab
+
 </div>
 
 <p align="center">
