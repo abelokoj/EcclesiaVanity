@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Canonical public GitHub repository (`owner/repo`) hosting signed Ecclesia Vanity releases.
-pub const DEFAULT_RELEASE_REPO: &str = "EccleSoftLabs/EcclesiaVanity";
+pub const DEFAULT_RELEASE_REPO: &str = "abelokoj/EcclesiaVanity";
 
 /// HTTPS URL of the signed rolling manifest for the opt-in Beta prerelease channel.
 pub const DEFAULT_BETA_MANIFEST_URL: &str =
-    "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/download/beta-channel/latest.json";
+    "https://github.com/abelokoj/EcclesiaVanity/releases/download/beta-channel/latest.json";
 
 /// Pinned Ed25519 release verifying key (`nsh keygen`'s `.pub`, 32-byte base64) used to verify
 /// `latest.json.sig` signatures unless overridden at compile time via
@@ -1015,12 +1015,12 @@ mod imp {
             .expect("stable config validates");
             assert_eq!(
                 stable.manifest_url(),
-                "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/latest/download/latest.json"
+                "https://github.com/abelokoj/EcclesiaVanity/releases/latest/download/latest.json"
             );
             assert_eq!(
                 stable.signature_url().as_deref(),
                 Some(
-                    "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/latest/download/latest.json.sig"
+                    "https://github.com/abelokoj/EcclesiaVanity/releases/latest/download/latest.json.sig"
                 )
             );
 
@@ -1036,7 +1036,7 @@ mod imp {
             assert_eq!(
                 beta.signature_url().as_deref(),
                 Some(
-                    "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/download/beta-channel/latest.json.sig"
+                    "https://github.com/abelokoj/EcclesiaVanity/releases/download/beta-channel/latest.json.sig"
                 )
             );
         }

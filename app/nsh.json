@@ -16,9 +16,9 @@
   "rust": "../crates/app",
   "root": "App",
   "updater": {
-    "github": "EccleSoftLabs/EcclesiaVanity",
+    "github": "abelokoj/EcclesiaVanity",
     "channels": {
-      "beta": "https://github.com/EccleSoftLabs/EcclesiaVanity/releases/download/beta-channel/latest.json"
+      "beta": "https://github.com/abelokoj/EcclesiaVanity/releases/download/beta-channel/latest.json"
     },
     "publicKey": "3wcLvcesztB2U0N9KNaA/4ilI6FsG9qAx2ebizKcRRo="
   },
