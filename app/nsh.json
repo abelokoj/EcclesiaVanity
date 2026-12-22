@@ -1,8 +1,8 @@
 {
   "name": "Ecclesia Vanity",
   "id": "com.ecclesiavanity.app",
-  "version": "0.1.0-beta.1",
-  "build": 1,
+  "version": "0.1.0-beta.2",
+  "build": 2,
   "icon": "icon.png",
   "appearance": "system",
   "window": {

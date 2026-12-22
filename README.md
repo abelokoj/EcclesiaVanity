@@ -10,7 +10,7 @@
 
 An offline-first Ethereum vanity wallet and EIP-1014 `CREATE2` salt address generator built in Rust with [Native Shell (`nsh`)](https://nsh.dev), zero-SDK dynamic OpenCL GPU acceleration, Argon2id + AES-256-GCM vault encryption, an opt-in Ed25519-signed desktop updater, and a zero-network standalone CLI.
 
-<a href="https://github.com/EccleSoftLabs/EcclesiaVanity/releases"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.1"></a>
+<a href="https://github.com/EccleSoftLabs/EcclesiaVanity/releases"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.2"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-2563EB?style=flat-square" alt="Windows, macOS, and Linux"></a>
 <a href="#benchmarks"><img src="https://img.shields.io/badge/GPU-Zero--SDK_OpenCL-F59E0B?style=flat-square&logo=opencl&logoColor=white" alt="Zero-SDK OpenCL GPU"></a>
 <a href="#security"><img src="https://img.shields.io/badge/Network-Offline_by_Default-10B981?style=flat-square" alt="Offline by Default"></a>

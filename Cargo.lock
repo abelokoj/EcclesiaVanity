@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-vanity-app"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "ecclesia-vanity-core",
  "ecclesia-vanity-gpu",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-vanity-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "clap",
  "ecclesia-vanity-core",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-vanity-core"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "fancy-regex",
  "getrandom 0.3.4",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-vanity-gpu"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "ecclesia-vanity-core",
  "getrandom 0.3.4",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-vanity-store"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4689,7 +4689,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "nsh-updater",
  "serde_json",

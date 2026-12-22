@@ -4,7 +4,7 @@
 
 #define AppName "Ecclesia Vanity"
 #ifndef AppVersion
-  #define AppVersion "0.1.0-beta.1"
+  #define AppVersion "0.1.0-beta.2"
 #endif
 #ifndef NumericVersion
   #define NumericVersion "0.1.0.0"
