@@ -25,10 +25,11 @@ use crate::{
     os_hardening, privacy_shield,
     secret_split::{ALLOWED_SPLIT_PARTS, split_parts_short_label, split_secret},
     settings::{
-        DEFAULT_FONT_SCALE_PERCENT, DEFAULT_SIDEBAR_WIDTH, DEFAULT_UI_SCALE_PERCENT,
-        FONT_SCALE_STEP_PERCENT, MAX_CLIPBOARD_CLEAR_SECS, MAX_FONT_SCALE_PERCENT,
-        MAX_SIDEBAR_WIDTH, MAX_UI_SCALE_PERCENT, MIN_CLIPBOARD_CLEAR_SECS, MIN_FONT_SCALE_PERCENT,
-        MIN_SIDEBAR_WIDTH, MIN_UI_SCALE_PERCENT, UI_SCALE_STEP_PERCENT,
+        ANIM_SPEED_STEP_PERCENT, DEFAULT_ANIM_SPEED_PERCENT, DEFAULT_FONT_SCALE_PERCENT,
+        DEFAULT_SIDEBAR_WIDTH, DEFAULT_UI_SCALE_PERCENT, FONT_SCALE_STEP_PERCENT,
+        MAX_ANIM_SPEED_PERCENT, MAX_CLIPBOARD_CLEAR_SECS, MAX_FONT_SCALE_PERCENT,
+        MAX_SIDEBAR_WIDTH, MAX_UI_SCALE_PERCENT, MIN_ANIM_SPEED_PERCENT, MIN_CLIPBOARD_CLEAR_SECS,
+        MIN_FONT_SCALE_PERCENT, MIN_SIDEBAR_WIDTH, MIN_UI_SCALE_PERCENT, UI_SCALE_STEP_PERCENT,
     },
     state::{
         AppController, GpuTargetChoice, ResultsTab, RunStorageMode, ScrollSlot, SettingsTab,
@@ -4398,12 +4399,69 @@ fn settings_layout_and_theme_page(ctrl: AppController) -> impl IntoElement {
 fn settings_animations_page(ctrl: AppController) -> impl IntoElement {
     let anim_sig = ctrl.search_anim;
     let anim_colors = ctrl.search_anim_colors;
+    let anim_speed_pct = ctrl.search_anim_speed_percent;
+    let anim_speed_text = ctrl.search_anim_speed_text;
     let auto_cycle_sig = ctrl.auto_cycle_search_anim;
     let anim_phase = ctrl.anim_phase;
     let previewing = ctrl.anim_previewing;
     let c_preview = ctrl.clone();
+    let c_speed_dec = ctrl.clone();
+    let c_speed_inc = ctrl.clone();
+    let c_speed_sub = ctrl.clone();
+    let c_speed_apply = ctrl.clone();
+    let c_speed_reset = ctrl.clone();
+    let c_speed_preset = ctrl.clone();
     let c_cycle_toggle = ctrl.clone();
     let c_reset_colors = ctrl.clone();
+
+    let mut speed_presets = view().flex_row().flex_wrap().items_center().gap(px(s(4.0)));
+    for pct in [75u16, 100, 150, 200, 225, 300] {
+        let c_p = c_speed_preset.clone();
+        speed_presets = speed_presets.child(
+            press()
+                .label(Some(SharedString::from(format!(
+                    "Set animation speed {pct}%"
+                ))))
+                .on_press(move || c_p.set_search_anim_speed_percent(pct))
+                .child(
+                    view()
+                        .h(px(cs(26.0)))
+                        .px(px(s(8.0)))
+                        .rounded(px(s(6.0)))
+                        .border_curve(BorderCurve::Continuous)
+                        .border_1()
+                        .border_color(move || {
+                            if anim_speed_pct.get() == pct {
+                                colors::accent()
+                            } else {
+                                colors::border()
+                            }
+                        })
+                        .bg(move || {
+                            if anim_speed_pct.get() == pct {
+                                colors::raised()
+                            } else {
+                                colors::surface()
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(format!("{pct}%"))
+                                .app_class("font-mono")
+                                .text_size(px(fs(11.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if anim_speed_pct.get() == pct {
+                                        colors::accent()
+                                    } else {
+                                        colors::muted()
+                                    }
+                                }),
+                        ),
+                ),
+        );
+    }
 
     let mut anim_top = view().flex_row().flex_wrap().gap_2();
     let mut anim_bot = view().flex_row().flex_wrap().gap_2();
@@ -4510,6 +4568,110 @@ fn settings_animations_page(ctrl: AppController) -> impl IntoElement {
                         .into_element(),
                     ),
                     view().flex_col().gap_2().child(anim_top).child(anim_bot),
+                ),
+                quiet_stacked_row(
+                    move || {
+                        let pct = anim_speed_pct.get();
+                        format!("Animation Speed ({pct}% / {:.2}x)", f32::from(pct) / 100.0)
+                    },
+                    quiet_desc(
+                        "Controls live search animation playback speed (50%-300%). Default is 150% (1.50x); updates immediately while previewing or searching.",
+                    ),
+                    Some(
+                        Button::new(
+                            format!("Reset ({DEFAULT_ANIM_SPEED_PERCENT}%)"),
+                            move || c_speed_reset.reset_search_anim_speed(),
+                        )
+                        .compact()
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(move || anim_speed_pct.get() == DEFAULT_ANIM_SPEED_PERCENT)
+                        .into_element(),
+                    ),
+                    view()
+                        .flex_col()
+                        .gap(px(s(6.0)))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(s(6.0)))
+                                .child(compact_icon_button(
+                                    IconName::Minus,
+                                    colors::text(),
+                                    false,
+                                    move || anim_speed_pct.get() <= MIN_ANIM_SPEED_PERCENT,
+                                    "Decrease animation speed",
+                                    move || {
+                                        c_speed_dec
+                                            .step_search_anim_speed(-(ANIM_SPEED_STEP_PERCENT as i16))
+                                    },
+                                ))
+                                .child(
+                                    input()
+                                        .value(move || anim_speed_text.get())
+                                        .on_change(move |v: &str| anim_speed_text.set(v.to_owned()))
+                                        .on_submit(move |v: &str| {
+                                            c_speed_sub.apply_search_anim_speed_raw(v)
+                                        })
+                                        .placeholder("150")
+                                        .label("Animation speed percent")
+                                        .w(px(s(76.0)))
+                                        .h(px(cs(30.0)))
+                                        .px(px(s(8.0)))
+                                        .border_1()
+                                        .border_color(colors::border())
+                                        .rounded(px(s(radius::CONTROL)))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(colors::surface())
+                                        .app_class("font-mono")
+                                        .text_size(px(fs(12.5)))
+                                        .text_color(colors::text()),
+                                )
+                                .child(
+                                    text("%")
+                                        .app_class("font-mono")
+                                        .text_size(px(fs(12.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::muted()),
+                                )
+                                .child(
+                                    Button::new("Apply Speed", move || {
+                                        c_speed_apply.apply_search_anim_speed_text()
+                                    })
+                                    .compact()
+                                    .variant(ButtonVariant::Secondary),
+                                )
+                                .child(compact_icon_button(
+                                    IconName::Plus,
+                                    colors::text(),
+                                    false,
+                                    move || anim_speed_pct.get() >= MAX_ANIM_SPEED_PERCENT,
+                                    "Increase animation speed",
+                                    move || {
+                                        c_speed_inc
+                                            .step_search_anim_speed(ANIM_SPEED_STEP_PERCENT as i16)
+                                    },
+                                )),
+                        )
+                        .child(speed_presets)
+                        .child(when(
+                            move || {
+                                let raw = anim_speed_text.get();
+                                match parse_scale_percent_input(&raw) {
+                                    Some(n) => !(MIN_ANIM_SPEED_PERCENT..=MAX_ANIM_SPEED_PERCENT)
+                                        .contains(&n),
+                                    None => true,
+                                }
+                            },
+                            move || {
+                                text(format!(
+                                    "Enter {MIN_ANIM_SPEED_PERCENT}-{MAX_ANIM_SPEED_PERCENT}% and press Enter or Apply Speed"
+                                ))
+                                .text_size(px(fs(10.5)))
+                                .text_color(colors::warn())
+                            },
+                        )),
                 ),
                 quiet_row(
                     "Auto-cycle animation each run",

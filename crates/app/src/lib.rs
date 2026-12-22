@@ -544,6 +544,30 @@ mod tests {
             .expect("switches Settings drawer to Animations tab");
         app.press("Radar Sweep")
             .expect("selects Radar Sweep live search animation");
+        app.wait_for("Animation Speed (150% / 1.50x)")
+            .expect("renders default 150% (1.50x) animation speed");
+        app.press("Increase animation speed")
+            .expect("increases animation speed by 25%");
+        app.wait_for("Animation Speed (175% / 1.75x)")
+            .expect("updates animation speed heading to 175%");
+        app.press("Set animation speed 225%")
+            .expect("applies 225% animation speed preset");
+        app.wait_for("Animation Speed (225% / 2.25x)")
+            .expect("updates animation speed heading to 225%");
+        app.clear("Animation speed percent")
+            .expect("clears animation speed text input");
+        app.type_text("Animation speed percent", "125")
+            .expect("types custom 125% animation speed");
+        app.press("Apply Speed")
+            .expect("applies custom 125% animation speed");
+        app.wait_for("Animation Speed (125% / 1.25x)")
+            .expect("updates animation speed heading to 125%");
+        app.press("Reset (150%)")
+            .expect("resets animation speed back to default 150%");
+        app.wait_for("Animation Speed (150% / 1.50x)")
+            .expect("restores default 150% (1.50x) animation speed");
+        app.scroll("Live Search Animations", px(260.0))
+            .expect("scrolls Animations page down to auto-cycle and scan zone colors");
         app.wait_for("Auto-cycle animation each run")
             .expect("renders auto-cycle animation toggle");
         app.press("Before color Violet")
@@ -831,7 +855,18 @@ mod tests {
         assert_eq!(ctrl.address_font.get_untracked(), picked_font);
         assert!(ctrl.address_font_css().as_ref().contains(&picked_font));
 
-        // Verify persisted settings capture split_copy_parts, theme, scales, address_font, icon toggle, animation colors, clipboard delay, and sidebar state.
+        // Verify animation speed defaults (150% / 1.50x), stepping, clamping, and persistence.
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 150);
+        ctrl.step_search_anim_speed(25);
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 175);
+        ctrl.apply_search_anim_speed_raw("999");
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 300);
+        ctrl.apply_search_anim_speed_raw("20");
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 50);
+        ctrl.apply_search_anim_speed_raw("225%");
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 225);
+
+        // Verify persisted settings capture split_copy_parts, theme, scales, address_font, icon toggle, animation speed & colors, clipboard delay, and sidebar state.
         ctrl.set_search_anim(ui::search_anim::SearchAnimStyle::OrbitalPrism);
         ctrl.set_auto_cycle_search_anim(true);
         let reloaded = AppSettings::load_from(&settings_path);
@@ -855,6 +890,9 @@ mod tests {
             reloaded.search_anim,
             ui::search_anim::SearchAnimStyle::OrbitalPrism
         );
+        assert_eq!(reloaded.search_anim_speed_percent, 225);
+        ctrl.reset_search_anim_speed();
+        assert_eq!(ctrl.search_anim_speed_percent.get_untracked(), 150);
         assert_eq!(reloaded.search_anim_colors.before, "violet");
         assert_eq!(reloaded.search_anim_colors.current, "#00ffcc");
         assert_eq!(reloaded.search_anim_colors.after, "crimson");

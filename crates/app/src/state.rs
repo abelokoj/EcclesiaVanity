@@ -40,11 +40,13 @@ use crate::{
     os_hardening, privacy_shield,
     secret_split::{SecretSection, next_split_parts, normalize_split_parts},
     settings::{
-        AppSettings, DEFAULT_FONT_SCALE_PERCENT, DEFAULT_UI_SCALE_PERCENT,
-        MAX_CLIPBOARD_CLEAR_SECS, MAX_FONT_SCALE_PERCENT, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS,
-        MAX_UI_SCALE_PERCENT, MIN_CLIPBOARD_CLEAR_SECS, MIN_FONT_SCALE_PERCENT,
+        AppSettings, DEFAULT_ANIM_SPEED_PERCENT, DEFAULT_FONT_SCALE_PERCENT,
+        DEFAULT_UI_SCALE_PERCENT, MAX_ANIM_SPEED_PERCENT, MAX_CLIPBOARD_CLEAR_SECS,
+        MAX_FONT_SCALE_PERCENT, MAX_RUN_PRESET_NAME_LEN, MAX_SAVED_RUNS, MAX_UI_SCALE_PERCENT,
+        MIN_ANIM_SPEED_PERCENT, MIN_CLIPBOARD_CLEAR_SECS, MIN_FONT_SCALE_PERCENT,
         MIN_UI_SCALE_PERCENT, RunPresetConfig, SIDEBAR_WIDTH_STEP, SavedGpuTarget, SavedPairRule,
-        SavedRunPreset, clamp_clipboard_clear_secs, clamp_font_scale_percent, clamp_sidebar_width,
+        SavedRunPreset, anim_phase_step_for_percent, clamp_anim_speed_percent,
+        clamp_clipboard_clear_secs, clamp_font_scale_percent, clamp_sidebar_width,
         clamp_ui_scale_percent,
     },
     system_fonts::{self, SystemFontEntry},
@@ -539,6 +541,10 @@ pub struct AppController {
     pub system_fonts: Signal<Vec<SystemFontEntry>>,
     /// Active live search animation style.
     pub search_anim: Signal<SearchAnimStyle>,
+    /// Live search animation playback speed percentage (`50..=300`, default `150` = `1.50x`).
+    pub search_anim_speed_percent: Signal<u16>,
+    /// Editable percentage input buffer for live search animation speed.
+    pub search_anim_speed_text: Signal<String>,
     /// User-configurable Before / Current / After scan-zone animation colors.
     pub search_anim_colors: Signal<SearchAnimPalette>,
     /// Editable custom color text for the Before (incoming) zone.
@@ -717,6 +723,7 @@ impl AppController {
 
         let initial_clear_secs = clamp_clipboard_clear_secs(saved.clipboard_clear_secs);
         let initial_sidebar_w = clamp_sidebar_width(saved.sidebar_width);
+        let initial_anim_speed = clamp_anim_speed_percent(saved.search_anim_speed_percent);
         let initial_anim_colors = saved.search_anim_colors.normalized();
         let next_preset_start = saved
             .saved_runs
@@ -808,6 +815,8 @@ impl AppController {
             address_font: signal(system_fonts::normalize_address_font(&saved.address_font)),
             system_fonts: signal(system_fonts::cached_system_fonts()),
             search_anim: signal(saved.search_anim),
+            search_anim_speed_percent: signal(initial_anim_speed),
+            search_anim_speed_text: signal(initial_anim_speed.to_string()),
             anim_before_text: signal(initial_anim_colors.before.clone()),
             anim_current_text: signal(initial_anim_colors.current.clone()),
             anim_after_text: signal(initial_anim_colors.after.clone()),
@@ -1062,6 +1071,9 @@ impl AppController {
             address_font: system_fonts::normalize_address_font(&self.address_font.get_untracked()),
             split_copy_parts: normalize_split_parts(self.split_copy_parts.get_untracked()),
             search_anim: self.search_anim.get_untracked(),
+            search_anim_speed_percent: clamp_anim_speed_percent(
+                self.search_anim_speed_percent.get_untracked(),
+            ),
             search_anim_colors: self.search_anim_colors.get_untracked().normalized(),
             auto_cycle_search_anim: self.auto_cycle_search_anim.get_untracked(),
             sidebar_collapsed: self.sidebar_collapsed.get_untracked(),
@@ -1599,6 +1611,64 @@ impl AppController {
         self.persist_settings();
     }
 
+    /// Sets the live search animation speed percentage (`50..=300`, default `150` = `1.50x`),
+    /// taking effect on the very next animation tick, and persists the preference.
+    pub fn set_search_anim_speed_percent(&self, percent: u16) {
+        let clamped = clamp_anim_speed_percent(percent);
+        let mult = f32::from(clamped) / 100.0;
+        batch(|| {
+            self.search_anim_speed_percent.set(clamped);
+            self.search_anim_speed_text.set(clamped.to_string());
+            self.error_message.set(None);
+            self.status_message.set(format!(
+                "Search animation speed set to {clamped}% ({mult:.2}x)"
+            ));
+        });
+        self.persist_settings();
+    }
+
+    /// Steps the live search animation speed by `delta` percentage points (e.g. `-25` or `+25`).
+    pub fn step_search_anim_speed(&self, delta: i16) {
+        let cur = i32::from(self.search_anim_speed_percent.get_untracked());
+        let next = (cur + i32::from(delta)).clamp(
+            i32::from(MIN_ANIM_SPEED_PERCENT),
+            i32::from(MAX_ANIM_SPEED_PERCENT),
+        ) as u16;
+        self.set_search_anim_speed_percent(next);
+    }
+
+    /// Parses and applies a user-entered search animation speed percentage (accepting `"175"` or
+    /// `"175%"`).
+    pub fn apply_search_anim_speed_raw(&self, raw: &str) {
+        match parse_scale_percent_input(raw) {
+            Some(parsed) => {
+                let clamped = clamp_anim_speed_percent(parsed);
+                self.set_search_anim_speed_percent(clamped);
+                if clamped != parsed {
+                    self.status_message.set(format!(
+                        "Search animation speed clamped to {clamped}% (range {MIN_ANIM_SPEED_PERCENT}%-{MAX_ANIM_SPEED_PERCENT}%)"
+                    ));
+                }
+            }
+            None => {
+                self.status_message.set(format!(
+                    "Enter an animation speed percentage between {MIN_ANIM_SPEED_PERCENT}% and {MAX_ANIM_SPEED_PERCENT}%"
+                ));
+            }
+        }
+    }
+
+    /// Applies the current editable `search_anim_speed_text` value to live search animation speed.
+    pub fn apply_search_anim_speed_text(&self) {
+        let raw = self.search_anim_speed_text.get_untracked();
+        self.apply_search_anim_speed_raw(&raw);
+    }
+
+    /// Resets the live search animation speed back to the default `150%` (`1.50x`).
+    pub fn reset_search_anim_speed(&self) {
+        self.set_search_anim_speed_percent(DEFAULT_ANIM_SPEED_PERCENT);
+    }
+
     /// Toggles live 30 fps animation preview while idle inside the Appearance card.
     pub fn toggle_anim_preview(&self) {
         let next = !self.anim_previewing.get_untracked();
@@ -1675,6 +1745,7 @@ impl AppController {
         let running = self.running;
         let previewing = self.anim_previewing;
         let phase = self.anim_phase;
+        let speed_pct = self.search_anim_speed_percent;
 
         self.spawn_owned(async move {
             loop {
@@ -1685,8 +1756,9 @@ impl AppController {
                 if !running.get_untracked() && !previewing.get_untracked() {
                     break;
                 }
+                let step = anim_phase_step_for_percent(speed_pct.get_untracked());
                 phase.update(|p| {
-                    *p += 0.018;
+                    *p += step;
                     if *p >= 4800.0 {
                         *p -= 4800.0;
                     }

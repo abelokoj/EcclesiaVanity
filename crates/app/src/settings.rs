@@ -52,6 +52,16 @@ pub const MIN_FONT_SCALE_PERCENT: u16 = 70;
 pub const MAX_FONT_SCALE_PERCENT: u16 = 200;
 /// Step size in percentage points when stepping overall app font scale with `-` / `+`.
 pub const FONT_SCALE_STEP_PERCENT: u16 = 5;
+/// Base animation phase increment per 33 ms tick at `100%` (`1.00x`) speed.
+pub const BASE_ANIM_PHASE_STEP: f32 = 0.018;
+/// Default live search animation speed percentage (`150%` = `1.50x`, +0.027 phase / 33 ms tick).
+pub const DEFAULT_ANIM_SPEED_PERCENT: u16 = 150;
+/// Minimum live search animation speed percentage (`50%` = `0.50x`).
+pub const MIN_ANIM_SPEED_PERCENT: u16 = 50;
+/// Maximum live search animation speed percentage (`300%` = `3.00x`).
+pub const MAX_ANIM_SPEED_PERCENT: u16 = 300;
+/// Step size in percentage points when stepping live search animation speed with `-` / `+`.
+pub const ANIM_SPEED_STEP_PERCENT: u16 = 25;
 /// Maximum number of named saved run presets persisted in settings.
 pub const MAX_SAVED_RUNS: usize = 50;
 /// Maximum character length for a saved run preset name.
@@ -338,6 +348,25 @@ pub const fn clamp_font_scale_percent(percent: u16) -> u16 {
     }
 }
 
+/// Clamps a live search animation speed percentage into
+/// [`MIN_ANIM_SPEED_PERCENT`]..=[`MAX_ANIM_SPEED_PERCENT`].
+#[must_use]
+pub const fn clamp_anim_speed_percent(percent: u16) -> u16 {
+    if percent < MIN_ANIM_SPEED_PERCENT {
+        MIN_ANIM_SPEED_PERCENT
+    } else if percent > MAX_ANIM_SPEED_PERCENT {
+        MAX_ANIM_SPEED_PERCENT
+    } else {
+        percent
+    }
+}
+
+/// Computes the per-33 ms tick phase delta for a given live search animation speed percentage.
+#[must_use]
+pub fn anim_phase_step_for_percent(percent: u16) -> f32 {
+    BASE_ANIM_PHASE_STEP * (f32::from(clamp_anim_speed_percent(percent)) / 100.0)
+}
+
 /// Persisted user preferences for privacy protections, theme, and application icon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -380,6 +409,8 @@ pub struct AppSettings {
     pub split_copy_parts: u8,
     /// Selected live search animation displayed while grinding is active.
     pub search_anim: SearchAnimStyle,
+    /// Live search animation playback speed percentage (`50..=300`, default `150` = `1.50x`).
+    pub search_anim_speed_percent: u16,
     /// User-configurable Before / Current / After scan-zone animation colors.
     pub search_anim_colors: SearchAnimPalette,
     /// Automatically rotate to the next search animation on each new search run.
@@ -415,6 +446,7 @@ impl Default for AppSettings {
             address_font: String::new(),
             split_copy_parts: DEFAULT_SPLIT_PARTS,
             search_anim: SearchAnimStyle::default(),
+            search_anim_speed_percent: DEFAULT_ANIM_SPEED_PERCENT,
             search_anim_colors: SearchAnimPalette::default(),
             auto_cycle_search_anim: false,
             sidebar_collapsed: false,
@@ -464,6 +496,8 @@ impl AppSettings {
         settings.font_scale_percent = clamp_font_scale_percent(settings.font_scale_percent);
         settings.address_font = normalize_address_font(&settings.address_font);
         settings.gpu_duty_percent = settings.gpu_duty_percent.clamp(25, 100);
+        settings.search_anim_speed_percent =
+            clamp_anim_speed_percent(settings.search_anim_speed_percent);
         settings.search_anim_colors = settings.search_anim_colors.normalized();
         settings
     }
@@ -499,6 +533,13 @@ mod tests {
         assert!(defaults.address_font.is_empty());
         assert_eq!(defaults.split_copy_parts, DEFAULT_SPLIT_PARTS);
         assert_eq!(defaults.search_anim, SearchAnimStyle::PageScanner);
+        assert_eq!(
+            defaults.search_anim_speed_percent,
+            DEFAULT_ANIM_SPEED_PERCENT
+        );
+        assert!((anim_phase_step_for_percent(100) - 0.018).abs() < 1e-6);
+        assert!((anim_phase_step_for_percent(DEFAULT_ANIM_SPEED_PERCENT) - 0.027).abs() < 1e-6);
+        assert!((anim_phase_step_for_percent(225) - 0.0405).abs() < 1e-6);
         assert_eq!(defaults.search_anim_colors, SearchAnimPalette::default());
         assert!(!defaults.auto_cycle_search_anim);
         assert!(!defaults.sidebar_collapsed);
@@ -556,6 +597,7 @@ mod tests {
             address_font: "Cascadia Mono".to_owned(),
             split_copy_parts: 6,
             search_anim: SearchAnimStyle::OrbitalPrism,
+            search_anim_speed_percent: 225,
             search_anim_colors: SearchAnimPalette {
                 before: "violet".to_owned(),
                 current: "#00ffcc".to_owned(),
@@ -598,17 +640,31 @@ mod tests {
         assert!(migrated.app_icon_dark_variant);
         assert_eq!(migrated.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
         assert_eq!(migrated.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
+        assert_eq!(
+            migrated.search_anim_speed_percent,
+            DEFAULT_ANIM_SPEED_PERCENT
+        );
         assert!(migrated.address_font.is_empty());
 
-        // Out-of-range UI and font scale percentages clamp cleanly into safe bounds (70..=200).
+        // Out-of-range UI scale, font scale, and animation speed percentages clamp into safe bounds.
         let extreme = dir.path().join("extreme.json");
         fs::write(
             &extreme,
-            r#"{"ui_scale_percent": 15, "font_scale_percent": 450}"#,
+            r#"{"ui_scale_percent": 15, "font_scale_percent": 450, "search_anim_speed_percent": 10}"#,
         )
         .expect("write extreme");
         let clamped = AppSettings::load_from(&extreme);
         assert_eq!(clamped.ui_scale_percent, MIN_UI_SCALE_PERCENT);
         assert_eq!(clamped.font_scale_percent, MAX_FONT_SCALE_PERCENT);
+        assert_eq!(clamped.search_anim_speed_percent, MIN_ANIM_SPEED_PERCENT);
+
+        let extreme_fast = dir.path().join("extreme_fast.json");
+        fs::write(&extreme_fast, r#"{"search_anim_speed_percent": 900}"#)
+            .expect("write extreme_fast");
+        let clamped_fast = AppSettings::load_from(&extreme_fast);
+        assert_eq!(
+            clamped_fast.search_anim_speed_percent,
+            MAX_ANIM_SPEED_PERCENT
+        );
     }
 }
