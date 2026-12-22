@@ -28,4 +28,11 @@ pub enum StoreError {
     /// Attempted to read or write an encrypted vault while locked.
     #[error("vault is locked; unlock with your vault master password first")]
     VaultLocked,
+
+    /// Caller supplied a vault encryption cipher, but the database on disk is no longer encrypted
+    /// (for example after an external `--reset-vault`), so writing would silently persist plaintext.
+    #[error(
+        "vault encryption state changed (expected encrypted vault, found unencrypted database); refusing to write plaintext keys"
+    )]
+    VaultEncryptionMismatch,
 }

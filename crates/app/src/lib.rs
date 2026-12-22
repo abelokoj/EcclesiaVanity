@@ -13,7 +13,10 @@ pub mod ui;
 
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
-    element::{Root, desktop::window as app_window},
+    element::{
+        Root,
+        desktop::{main_window, window as app_window},
+    },
     prelude::*,
 };
 
@@ -50,6 +53,7 @@ fn hidden_titlebar_attrs(
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(tb);
     attrs.min_size = Some(Some(size(px(740.0), px(520.0))));
+    attrs.close_on_press = Some(false);
     attrs
 }
 
@@ -124,6 +128,27 @@ pub fn App() -> impl IntoElement {
     let c_settings_win = ctrl.clone();
 
     let content = move || {
+        // Intercept main window close so unsaved Memory-Only matches are never silently lost (N1),
+        // and wipe any pending sensitive clipboard secret before exiting cleanly (L11).
+        let c_close_guard = ctrl.clone();
+        let win = main_window();
+        let win_for_cb = win.clone();
+        win.on_close_press(move |_reason| {
+            let unsaved = c_close_guard.unsaved_live_match_count();
+            if unsaved > 0 && !c_close_guard.confirm_close_unsaved.get_untracked() {
+                c_close_guard.confirm_close_unsaved.set(true);
+                c_close_guard
+                    .active_tab
+                    .set(crate::state::ResultsTab::LiveMatches);
+                c_close_guard.status_message.set(format!(
+                    "Warning: {unsaved} unsaved Memory-Only match(es) will be lost on exit. Save/export first, or press Close again to discard and exit."
+                ));
+                return;
+            }
+            c_close_guard.prepare_clean_shutdown();
+            win_for_cb.close();
+        });
+
         // Apply OS window display affinity and active Day/Night app icon immediately and again on
         // the first painted frame so newly created native windows receive both from frame 1.
         let _ = privacy_shield::refresh_process_windows();
@@ -1451,6 +1476,10 @@ mod tests {
             .expect("confirms encrypted vault reset");
         app.wait_for("SQLite vault is empty")
             .expect("reset deletes old saved wallets and clears encryption");
+        app.wait_for(
+            "Memory-Only mode is active by default until you encrypt your vault or select Vault in Run Storage Policy. Use Save Live to Vault on Live Matches, or switch to Vault mode to persist runs here.",
+        )
+        .expect("empty vault message reflects Memory-Only default (N13)");
 
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
@@ -1534,10 +1563,10 @@ mod tests {
                 // Every results toolbar button (including Clear Live!) must wrap cleanly inside viewport.
                 for btn in [
                     "Reveal Secrets",
-                    "Encrypted Backup",
+                    "Backup Live",
                     "Restore Backup",
-                    "Export CSV",
-                    "Export JSON",
+                    "Export Live CSV",
+                    "Export Live JSON",
                     "Clear Live",
                 ] {
                     assert_in_bounds(&app, btn, vw, &ctx);
@@ -1588,6 +1617,254 @@ mod tests {
         let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
         theme::set_active_theme(prev_theme);
         theme::set_active_scales(prev_ui_scale, prev_font_scale);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn V2ReviewRegressionHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_v2_review_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            Some(dir.join("settings.json")),
+            AppSettings::default(),
+        );
+        // Fast CPU CREATE2 config with empty prefix (matches every salt in ~2ms even in debug)
+        // and limit 600 (> MAX_ENTRIES_PER_RUN = 500) to exercise N1 Memory-Only cap without
+        // dropping keys.
+        ctrl.use_gpu.set(false);
+        ctrl.set_wallet_mode(crate::state::WalletModeKind::Create2);
+        ctrl.create2_deployer
+            .set("0x4e59b44847b379578588920ca78fbf26c0b4956c".to_owned());
+        ctrl.create2_init_code_hash
+            .set("0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned());
+        ctrl.set_run_storage_mode(crate::state::RunStorageMode::MemoryOnly);
+        ctrl.pair_rows.update(|rows| {
+            if let Some(first) = rows.first_mut() {
+                first.prefix = String::new();
+                first.suffix = String::new();
+            }
+        });
+        ctrl.limit_text.set("600".to_owned());
+        ctrl.cpu_threads_text.set("2".to_owned());
+
+        let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
+        let c_settings_win = ctrl.clone();
+        let c_ctrl_ui = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("v2-review-main")
+                    .title("Ecclesia Vanity")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || ui::workbench(c_ctrl_ui.clone())),
+            )
+            .child(settings_popup_window(c_settings_win, false))
+    }
+
+    #[test]
+    fn headless_v2_review_n1_memory_only_cap_save_clear_and_n13_empty_vault() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
+        theme::set_active_theme(theme::AppTheme::Graphite);
+
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<V2ReviewRegressionHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start v2 review regression harness");
+
+        // N13: Empty vault view reflects Memory-Only default.
+        app.wait_for("SQLite Vault").expect("renders tabs");
+        app.press("SQLite Vault").expect("switches to vault tab");
+        app.wait_for(
+            "Memory-Only mode is active by default until you encrypt your vault or select Vault in Run Storage Policy. Use Save Live to Vault on Live Matches, or switch to Vault mode to persist runs here.",
+        )
+        .expect("empty vault message mentions Memory-Only default");
+        app.press("Live Matches")
+            .expect("switches back to Live Matches");
+
+        // N1: Memory-Only run with limit 600 pauses cleanly at 500 with zero dropped keys.
+        app.press("Start Search")
+            .expect("starts Memory-Only run with 600 requested");
+        app.wait_for("500 / 500 matches")
+            .expect("Memory-Only pauses at 500-match cap instead of silently dropping keys");
+        app.wait_for(
+            "Memory-Only buffer reached 500 matches - search paused so no keys are dropped. Save to Vault or Export Live Matches before continuing.",
+        )
+        .expect("surfaces clear pause warning banner");
+        app.wait_for("Save Live to Vault")
+            .expect("offers one-click bulk Save Live to Vault");
+        app.wait_for("Backup Live")
+            .expect("Live Matches toolbar offers live encrypted backup");
+
+        // N1: Clear Live requires two-step confirmation while unsaved Memory-Only matches exist.
+        app.press("Clear Live")
+            .expect("arms two-step discard confirmation");
+        app.wait_for("Confirm Discard Live")
+            .expect("shows Confirm Discard Live button");
+        app.press("Cancel")
+            .expect("cancels Clear Live without losing matches");
+        app.wait_for("500 / 500 matches")
+            .expect("all 500 matches preserved after cancel");
+
+        // N1: Bulk Save Live to Vault persists all 500 rows to SQLite and clears unsaved state.
+        app.press("Save Live to Vault")
+            .expect("saves all 500 live matches to SQLite vault");
+        app.wait_for(
+            "Saved 500 live match(es) to SQLite vault (unencrypted vault; encrypt in Settings -> Privacy)",
+        )
+        .expect("confirms all 500 live matches saved");
+
+        // Once persisted, Clear Live clears immediately with zero unsaved keys at risk.
+        app.press("Clear Live")
+            .expect("clears already-persisted live matches cleanly");
+        app.wait_for("No live matches yet")
+            .expect("live matches list cleared cleanly");
+
+        // Switch to SQLite Vault tab and confirm all 500 saved wallets are available (paginated).
+        app.press("SQLite Vault").expect("opens vault tab");
+        app.wait_for("Load More (+200)")
+            .expect("vault contains all 500 saved matches with Load More pagination");
+        app.wait_for("Showing newest 200 of 500 wallets")
+            .expect("vault pagination summary confirms all 500 saved matches");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
+        app_icon::set_active_icon_quiet(prev_icon, prev_dark);
+    }
+
+    #[component]
+    fn N4N6ReviewHarness() -> impl IntoElement {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_vanity_n4_n6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backup_path = dir.join("sample.evault.json");
+        let sample_wallet = ecclesia_vanity_core::inspect_private_key_hex(&"33".repeat(32))
+            .expect("build sample wallet");
+        let sample_row = ecclesia_vanity_store::StoredWallet {
+            id: 1,
+            wallet: sample_wallet,
+            created_at: "2026-12-21T00:00:00Z".to_owned(),
+        };
+        ecclesia_vanity_store::export_wallets_encrypted_backup_with_params(
+            &backup_path,
+            &[sample_row],
+            "backup-secret-123",
+            ecclesia_vanity_store::KdfParams::FAST_TEST,
+        )
+        .expect("write test encrypted backup");
+
+        let ctrl = AppController::with_paths(
+            dir.join("vault.db"),
+            Some(dir.join("settings.json")),
+            AppSettings::default(),
+        );
+        ctrl.use_gpu.set(false);
+        ctrl.set_wallet_mode(crate::state::WalletModeKind::PrivateKey);
+        ctrl.pair_rows.update(|rows| {
+            if let Some(first) = rows.first_mut() {
+                // 12-nibble prefix won't hit during a sub-second UI check.
+                first.prefix = "0x000000000000".to_owned();
+                first.suffix = String::new();
+            }
+        });
+        ctrl.cpu_threads_text.set("1".to_owned());
+        ctrl.export_pass_input.set("backup-secret-123".to_owned());
+        ctrl.pending_plaintext_restore_path.set(Some(backup_path));
+
+        let header_sig = ctrl.header_style;
+        let ui_scale_sig = ctrl.ui_scale_percent;
+        let font_scale_sig = ctrl.font_scale_percent;
+        let c_settings_win = ctrl.clone();
+        let c_ctrl_ui = ctrl.clone();
+        view()
+            .child(
+                app_window()
+                    .id("v2-n4-n6-main")
+                    .title("Ecclesia Vanity")
+                    .default_size(size(px(1280.0), px(820.0)))
+                    .attributes(move || {
+                        hidden_titlebar_attrs(
+                            header_sig.get(),
+                            ui_scale_sig.get(),
+                            font_scale_sig.get(),
+                        )
+                    })
+                    .content(move || ui::workbench(c_ctrl_ui.clone())),
+            )
+            .child(settings_popup_window(c_settings_win, false))
+    }
+
+    #[test]
+    fn headless_v2_review_n4_encrypt_guard_while_running_and_n6_plaintext_restore_banner() {
+        let _guard = theme::THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_shield = privacy_shield::is_active();
+        let (prev_icon, prev_dark) = app_icon::active_icon_variant();
+        let prev_theme = theme::active_theme();
+        theme::set_active_theme(theme::AppTheme::Graphite);
+
+        let tokens = theme::AppTheme::Graphite.tokens();
+        let mut cfg = EngineConfig::new(
+            Root::of::<N4N6ReviewHarness>()
+                .tokens(tokens)
+                .appearance(Appearance::Dark),
+        );
+        cfg.viewport = Size::new(px(1280.0), px(820.0));
+        let mut app = Headless::start(cfg).expect("start N4/N6 harness");
+
+        // N6: Plaintext restore warning banner appears and confirms cleanly into SQLite vault.
+        app.wait_for("Confirm Plaintext Restore")
+            .expect("shows plaintext restore warning banner");
+        app.press("Confirm Plaintext Restore")
+            .expect("confirms plaintext restore");
+        app.wait_for("Restored 1 wallet(s) from encrypted backup (0 duplicate(s) skipped)")
+            .expect("restores encrypted backup after explicit confirmation");
+
+        // N4: While search is running, Encrypt Vault in Settings -> Privacy is disabled with notice.
+        app.press("Start Search").expect("starts slow CPU search");
+        app.wait_for("Stop Search").expect("search is active");
+        app.press("Settings").expect("opens Settings while running");
+        app.press("Privacy").expect("switches to Privacy tab");
+        app.wait_for("Stop the active search before encrypting the vault.")
+            .expect("displays N4 inline guard warning while searching");
+        app.press("Close settings").expect("closes Settings");
+        app.press("Stop Search").expect("stops active search");
+        app.wait_for("Start Search")
+            .expect("search stopped cleanly");
+
+        let _ = privacy_shield::apply_screen_capture_protection(prev_shield);
+        theme::set_active_theme(prev_theme);
         app_icon::set_active_icon_quiet(prev_icon, prev_dark);
     }
 }

@@ -4905,8 +4905,23 @@ fn settings_privacy_page(ctrl: AppController) -> impl IntoElement {
                                     })
                                     .compact()
                                     .icon(IconName::Lock)
-                                    .variant(ButtonVariant::Accent),
+                                    .variant(ButtonVariant::Accent)
+                                    .disabled({
+                                        let is_running = c_enc.running;
+                                        move || is_running.get()
+                                    }),
                                 )
+                                .child(when(
+                                    {
+                                        let is_running = c_enc.running;
+                                        move || is_running.get()
+                                    },
+                                    || {
+                                        text("Stop the active search before encrypting the vault.")
+                                            .text_size(px(fs(11.0)))
+                                            .text_color(colors::warn())
+                                    },
+                                ))
                         },
                     ))
                     .child(when(
@@ -5949,6 +5964,10 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
     let vault_pw = ctrl.vault_pass_input;
     let export_pw = ctrl.export_pass_input;
     let confirm_clear = ctrl.confirm_clear_vault;
+    let confirm_clear_live = ctrl.confirm_clear_live;
+    let confirm_close_unsaved = ctrl.confirm_close_unsaved;
+    let pending_plaintext_restore = ctrl.pending_plaintext_restore_path;
+    let vault_corrupted_warn = ctrl.vault_corrupted_warning;
     let status = ctrl.status_message;
     let error = ctrl.error_message;
     let clip_countdown = ctrl.clipboard_countdown;
@@ -5959,11 +5978,21 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
     let c_count = ctrl.clone();
     let c_tab = ctrl.clone();
     let c_reveal = ctrl.clone();
+    let c_save_live = ctrl.clone();
+    let c_unsaved_chk = ctrl.clone();
     let c_csv = ctrl.clone();
     let c_json = ctrl.clone();
     let c_backup = ctrl.clone();
     let c_restore = ctrl.clone();
-    let c_clear = ctrl.clone();
+    let c_clear_req = ctrl.clone();
+    let c_clear_ok = ctrl.clone();
+    let c_clear_cancel = ctrl.clone();
+    let c_close_save = ctrl.clone();
+    let c_close_discard = ctrl.clone();
+    let c_close_stay = ctrl.clone();
+    let c_close_cnt = ctrl.clone();
+    let c_pt_ok = ctrl.clone();
+    let c_pt_cancel = ctrl.clone();
     let c_shred_req = ctrl.clone();
     let c_shred_ok = ctrl.clone();
     let c_shred_cancel = ctrl.clone();
@@ -6080,10 +6109,38 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
                                         }
                                     }),
                                 )
+                                .child(when(
+                                    move || {
+                                        tab.get() == ResultsTab::LiveMatches
+                                            && c_unsaved_chk.unsaved_live_match_count_tracked() > 0
+                                    },
+                                    move || {
+                                        let c = c_save_live.clone();
+                                        Button::new("Save Live to Vault", move || {
+                                            let _ = c.save_live_matches_to_vault();
+                                        })
+                                        .compact()
+                                        .icon(IconName::Vault)
+                                        .variant(ButtonVariant::Accent)
+                                    },
+                                ))
                                 .child(
-                                    Button::new("Encrypted Backup", move || {
-                                        c_backup.export_encrypted_backup();
-                                    })
+                                    Button::new(
+                                        move || {
+                                            if tab.get() == ResultsTab::LiveMatches {
+                                                "Backup Live"
+                                            } else {
+                                                "Encrypted Backup"
+                                            }
+                                        },
+                                        move || {
+                                            if tab.get_untracked() == ResultsTab::LiveMatches {
+                                                c_backup.export_live_encrypted_backup();
+                                            } else {
+                                                c_backup.export_encrypted_backup();
+                                            }
+                                        },
+                                    )
                                     .compact()
                                     .icon(IconName::Lock)
                                     .variant(ButtonVariant::Secondary),
@@ -6097,23 +6154,87 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
                                     .variant(ButtonVariant::Secondary),
                                 )
                                 .child(
-                                    Button::new("Export CSV", move || c_csv.export_vault(false))
-                                        .compact()
-                                        .icon(IconName::Download),
+                                    Button::new(
+                                        move || {
+                                            if tab.get() == ResultsTab::LiveMatches {
+                                                "Export Live CSV"
+                                            } else {
+                                                "Export CSV"
+                                            }
+                                        },
+                                        move || {
+                                            if tab.get_untracked() == ResultsTab::LiveMatches {
+                                                c_csv.export_live_matches(false);
+                                            } else {
+                                                c_csv.export_vault(false);
+                                            }
+                                        },
+                                    )
+                                    .compact()
+                                    .icon(IconName::Download),
                                 )
                                 .child(
-                                    Button::new("Export JSON", move || c_json.export_vault(true))
-                                        .compact()
-                                        .icon(IconName::Download),
+                                    Button::new(
+                                        move || {
+                                            if tab.get() == ResultsTab::LiveMatches {
+                                                "Export Live JSON"
+                                            } else {
+                                                "Export JSON"
+                                            }
+                                        },
+                                        move || {
+                                            if tab.get_untracked() == ResultsTab::LiveMatches {
+                                                c_json.export_live_matches(true);
+                                            } else {
+                                                c_json.export_vault(true);
+                                            }
+                                        },
+                                    )
+                                    .compact()
+                                    .icon(IconName::Download),
                                 )
                                 .child(when(
-                                    move || tab.get() == ResultsTab::LiveMatches,
                                     move || {
-                                        let c = c_clear.clone();
-                                        Button::new("Clear Live", move || c.clear_live_matches())
-                                            .compact()
-                                            .icon(IconName::Trash)
-                                            .variant(ButtonVariant::Ghost)
+                                        tab.get() == ResultsTab::LiveMatches
+                                            && !confirm_clear_live.get()
+                                    },
+                                    move || {
+                                        let c = c_clear_req.clone();
+                                        Button::new("Clear Live", move || {
+                                            c.request_clear_live_matches();
+                                        })
+                                        .compact()
+                                        .icon(IconName::Trash)
+                                        .variant(ButtonVariant::Ghost)
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        tab.get() == ResultsTab::LiveMatches
+                                            && confirm_clear_live.get()
+                                    },
+                                    move || {
+                                        let c_ok = c_clear_ok.clone();
+                                        let c_no = c_clear_cancel.clone();
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                Button::new("Confirm Discard Live", move || {
+                                                    c_ok.clear_live_matches();
+                                                })
+                                                .compact()
+                                                .icon(IconName::Trash)
+                                                .variant(ButtonVariant::Danger),
+                                            )
+                                            .child(
+                                                Button::new("Cancel", move || {
+                                                    c_no.cancel_clear_live();
+                                                })
+                                                .compact()
+                                                .variant(ButtonVariant::Ghost),
+                                            )
                                     },
                                 ))
                                 .child(when(
@@ -6201,6 +6322,129 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
                             .text_size(px(fs(12.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::danger())
+                    },
+                ))
+                .child(when(
+                    move || vault_corrupted_warn.get().is_some(),
+                    move || {
+                        text(move || vault_corrupted_warn.get().unwrap_or_default())
+                            .text_size(px(fs(12.0)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::warn())
+                    },
+                ))
+                .child(when(
+                    move || confirm_close_unsaved.get(),
+                    move || {
+                        let c_s = c_close_save.clone();
+                        let c_d = c_close_discard.clone();
+                        let c_stay = c_close_stay.clone();
+                        let c_cnt = c_close_cnt.clone();
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .p(px(8.0))
+                            .rounded(px(s(radius::CONTROL)))
+                            .border_1()
+                            .border_color(colors::danger())
+                            .bg(colors::surface())
+                            .child(
+                                text(move || {
+                                    format!(
+                                        "{} unsaved Memory-Only match(es) will be permanently lost if you close now.",
+                                        c_cnt.unsaved_live_match_count_tracked()
+                                    )
+                                })
+                                .flex_1()
+                                .min_w(px(180.0))
+                                .text_size(px(fs(12.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::danger()),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("Save to Vault & Close", move || {
+                                            if c_s.save_live_matches_to_vault().is_ok() {
+                                                c_s.prepare_clean_shutdown();
+                                                nsh_core::element::desktop::main_window().close();
+                                            }
+                                        })
+                                        .compact()
+                                        .icon(IconName::Vault)
+                                        .variant(ButtonVariant::Accent),
+                                    )
+                                    .child(
+                                        Button::new("Discard & Close", move || {
+                                            c_d.prepare_clean_shutdown();
+                                            nsh_core::element::desktop::main_window().close();
+                                        })
+                                        .compact()
+                                        .icon(IconName::Trash)
+                                        .variant(ButtonVariant::Danger),
+                                    )
+                                    .child(
+                                        Button::new("Stay Open", move || {
+                                            c_stay.cancel_close_unsaved();
+                                        })
+                                        .compact()
+                                        .variant(ButtonVariant::Ghost),
+                                    ),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || pending_plaintext_restore.get().is_some(),
+                    move || {
+                        let c_ok = c_pt_ok.clone();
+                        let c_no = c_pt_cancel.clone();
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .p(px(8.0))
+                            .rounded(px(s(radius::CONTROL)))
+                            .border_1()
+                            .border_color(colors::warn())
+                            .bg(colors::surface())
+                            .child(
+                                text("Warning: Local vault is unencrypted. Restoring this encrypted backup will store private keys in plaintext on disk. Encrypt the vault first, or confirm plaintext restore.")
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .text_size(px(fs(12.0)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::warn()),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("Confirm Plaintext Restore", move || {
+                                            c_ok.confirm_plaintext_restore_now();
+                                        })
+                                        .compact()
+                                        .variant(ButtonVariant::Danger),
+                                    )
+                                    .child(
+                                        Button::new("Cancel", move || {
+                                            c_no.cancel_plaintext_restore();
+                                        })
+                                        .compact()
+                                        .variant(ButtonVariant::Ghost),
+                                    ),
+                            )
                     },
                 )),
         )
@@ -6474,29 +6718,109 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
                                                             .text_color(colors::muted())
                                                         },
                                                     ))
-                                                    .child(
-                                                        view().flex_col().gap_2().child(each(
-                                                            move || group_sig.get().entries,
-                                                            |entry| entry.index_in_run,
-                                                            move |entry_sig, _| {
-                                                                let entry =
-                                                                    entry_sig.get_untracked();
-                                                                let key = format!(
-                                                                    "live:{run_id}:{}",
-                                                                    entry.index_in_run
-                                                                );
-                                                                wallet_card(
-                                                                    c_cards.clone(),
-                                                                    key,
-                                                                    entry.index_in_run,
-                                                                    true,
-                                                                    entry.wallet,
-                                                                    None,
-                                                                    None,
-                                                                )
-                                                            },
-                                                        )),
-                                                    )
+                                                    .child({
+                                                        let c_more_cards = c_cards.clone();
+                                                        let c_all_cards = c_cards.clone();
+                                                        view()
+                                                            .flex_col()
+                                                            .gap_2()
+                                                            .child(each(
+                                                                move || {
+                                                                    let g = group_sig.get();
+                                                                    let cap =
+                                                                        g.visible_limit.max(50);
+                                                                    g.entries
+                                                                        .into_iter()
+                                                                        .take(cap)
+                                                                        .collect::<Vec<_>>()
+                                                                },
+                                                                |entry| entry.index_in_run,
+                                                                move |entry_sig, _| {
+                                                                    let entry =
+                                                                        entry_sig.get_untracked();
+                                                                    let key = format!(
+                                                                        "live:{run_id}:{}",
+                                                                        entry.index_in_run
+                                                                    );
+                                                                    wallet_card(
+                                                                        c_cards.clone(),
+                                                                        key,
+                                                                        entry.index_in_run,
+                                                                        true,
+                                                                        entry.wallet,
+                                                                        None,
+                                                                        None,
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .child(when(
+                                                                move || {
+                                                                    let g = group_sig.get();
+                                                                    g.entries.len()
+                                                                        > g.visible_limit.max(50)
+                                                                },
+                                                                move || {
+                                                                    let c_m = c_more_cards.clone();
+                                                                    let c_a = c_all_cards.clone();
+                                                                    view()
+                                                                        .flex_row()
+                                                                        .flex_wrap()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .px(px(6.0))
+                                                                        .py(px(6.0))
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let g = group_sig
+                                                                                    .get();
+                                                                                let shown = g
+                                                                                    .visible_limit
+                                                                                    .max(50)
+                                                                                    .min(
+                                                                                        g.entries
+                                                                                            .len(),
+                                                                                    );
+                                                                                format!(
+                                                                                    "Showing {shown} of {} matches in Run #{run_id} (all {} included in Save / Export)",
+                                                                                    g.entries.len(),
+                                                                                    g.entries.len(),
+                                                                                )
+                                                                            })
+                                                                            .text_size(px(fs(11.5)))
+                                                                            .text_color(
+                                                                                colors::muted(),
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            view()
+                                                                                .flex_row()
+                                                                                .items_center()
+                                                                                .gap(px(6.0))
+                                                                                .child(
+                                                                                    Button::new(
+                                                                                        "Show More (+50)",
+                                                                                        move || {
+                                                                                            c_m.show_more_live_run(run_id);
+                                                                                        },
+                                                                                    )
+                                                                                    .compact()
+                                                                                    .variant(ButtonVariant::Secondary),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(
+                                                                                        "Show All",
+                                                                                        move || {
+                                                                                            c_a.show_all_live_run(run_id);
+                                                                                        },
+                                                                                    )
+                                                                                    .compact()
+                                                                                    .variant(ButtonVariant::Ghost),
+                                                                                ),
+                                                                        )
+                                                                },
+                                                            ))
+                                                    })
                                             },
                                         )))
                                 },
@@ -6570,7 +6894,7 @@ fn results_workspace(ctrl: AppController, show_tabs: Memo<bool>) -> impl IntoEle
                                     empty_state(
                                         IconName::Vault,
                                         "SQLite vault is empty",
-                                        "Verified matches save automatically to your local SQLite WAL vault unless Memory-Only or Dry-Run mode is enabled.",
+                                        "Memory-Only mode is active by default until you encrypt your vault or select Vault in Run Storage Policy. Use Save Live to Vault on Live Matches, or switch to Vault mode to persist runs here.",
                                     )
                                 },
                             ))

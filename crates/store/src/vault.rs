@@ -52,6 +52,35 @@ pub struct BackupRestoreReport {
     pub skipped_duplicates: usize,
 }
 
+/// Details for one damaged or tampered encrypted row skipped during resilient loading or export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptedRowReport {
+    /// SQLite row ID of the unreadable record.
+    pub id: i64,
+    /// Stored address string recorded on disk (unverified).
+    pub stored_address: String,
+    /// Reason why decryption or integrity verification rejected this row.
+    pub reason: String,
+}
+
+/// Outcome returned by [`VaultStore::list_recent_resilient`].
+#[derive(Debug, Clone)]
+pub struct VaultLoadReport {
+    /// Successfully decrypted and verified wallets.
+    pub wallets: Vec<StoredWallet>,
+    /// Damaged rows skipped instead of blocking access to the rest of the vault.
+    pub corrupted: Vec<CorruptedRowReport>,
+}
+
+/// Outcome returned by resilient vault exports (`export_*_resilient`).
+#[derive(Debug, Clone)]
+pub struct VaultExportReport {
+    /// Number of verified wallets written to the destination file.
+    pub exported: usize,
+    /// Damaged rows skipped so intact wallets remain recoverable.
+    pub corrupted: Vec<CorruptedRowReport>,
+}
+
 /// Ensures `dir` exists, setting owner-only permissions (`0o700`) on Unix when creating new
 /// directories.
 fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -90,6 +119,7 @@ fn precreate_private_file(path: &Path) {
     let _ = fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .mode(0o600)
         .open(path);
     restrict_file_permissions(path);
@@ -129,41 +159,87 @@ pub(crate) fn restrict_vault_sidecars(db_path: &Path) {
     }
 }
 
-/// Atomically writes `bytes` to `path` with owner-only (`0o600`) Unix permissions established
-/// BEFORE a single sensitive byte is written to disk, and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on
-/// Windows.
+/// Atomically writes `bytes` to `path` using a CSPRNG-randomized sibling temporary file created
+/// exclusively (`O_CREAT | O_EXCL` / `CREATE_NEW`, preventing planted-symlink hijacking), with
+/// owner-only (`0o600`) Unix permissions BEFORE a single sensitive byte is written and
+/// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on Windows.
 pub fn write_sensitive_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ensure_private_parent_dir(path)?;
-    let tmp = sidecar_path(path, ".tmp");
-    {
+
+    let mut last_err = None;
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..8 {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| std::io::Error::other(format!("OS CSPRNG failed: {e}")))?;
+        let suffix = format!(".{}.tmp", hex::encode(nonce));
+        let candidate = sidecar_path(path, &suffix);
+
         #[cfg(unix)]
-        let mut file = {
+        let open_res = {
             use std::os::unix::fs::OpenOptionsExt;
             fs::OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
                 .mode(0o600)
-                .open(&tmp)?
+                .open(&candidate)
         };
         #[cfg(not(unix))]
-        let mut file = fs::OpenOptions::new()
-            .create(true)
+        let open_res = fs::OpenOptions::new()
+            .create_new(true)
             .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+            .open(&candidate);
 
-        #[cfg(windows)]
-        windows_fs::mark_not_content_indexed(&tmp);
-
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        match open_res {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    if fs::rename(&tmp, path).is_err() {
-        // Windows rename can fail when destination already exists; fall back safely.
-        fs::write(path, bytes)?;
+    let (tmp, mut file) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary export file",
+            )
+        })
+    })?;
+
+    #[cfg(windows)]
+    windows_fs::mark_not_content_indexed(&tmp);
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+
+    if let Err(rename_err) = fs::rename(&tmp, path) {
+        // On Windows, `rename` can fail if `path` already exists; replace without following links.
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            if let Err(second_err) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(second_err);
+            }
+            let _ = rename_err;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(rename_err);
+        }
     }
     restrict_file_permissions(path);
     Ok(())
@@ -438,13 +514,17 @@ impl VaultStore {
 
     /// Inserts a single wallet, automatically encrypting sensitive columns with `cipher` when the
     /// vault has at-rest encryption enabled. Returns [`StoreError::VaultLocked`] if encrypted and
-    /// `cipher` is `None`.
+    /// `cipher` is `None`, or [`StoreError::VaultEncryptionMismatch`] if `cipher` is supplied for
+    /// a database that is no longer encrypted (e.g. after an external vault reset).
     pub fn insert_wallet_with_cipher(
         &self,
         wallet: &Wallet,
         cipher: Option<&VaultCipher>,
     ) -> Result<i64, StoreError> {
         let encrypted = self.is_encrypted()?;
+        if !encrypted && cipher.is_some() {
+            return Err(StoreError::VaultEncryptionMismatch);
+        }
         let (pk, mn, pass) = if encrypted {
             let c = cipher.ok_or(StoreError::VaultLocked)?;
             let enc_pk = encrypt_row_field(c, &wallet.address, "private_key", &wallet.private_key)?;
@@ -500,6 +580,9 @@ impl VaultStore {
         let encrypted = self.is_encrypted()?;
         if encrypted && cipher.is_none() {
             return Err(StoreError::VaultLocked);
+        }
+        if !encrypted && cipher.is_some() {
+            return Err(StoreError::VaultEncryptionMismatch);
         }
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
@@ -564,12 +647,35 @@ impl VaultStore {
 
     /// Lists the most recently stored wallets, decrypting rows with `cipher` when encrypted and
     /// optionally filtering by a case-insensitive query across address, passphrase, or HD path.
+    ///
+    /// Returns an error immediately if any loaded encrypted row fails decryption or verification;
+    /// prefer [`Self::list_recent_resilient`] in UI and recovery paths so one damaged row never
+    /// blocks access to intact wallets.
     pub fn list_recent_with_cipher(
         &self,
         query: Option<&str>,
         limit: usize,
         cipher: Option<&VaultCipher>,
     ) -> Result<Vec<StoredWallet>, StoreError> {
+        let report = self.list_recent_resilient(query, limit, cipher)?;
+        if let Some(bad) = report.corrupted.first() {
+            return Err(StoreError::Crypto(format!(
+                "row #{} ({}): {}",
+                bad.id, bad.stored_address, bad.reason
+            )));
+        }
+        Ok(report.wallets)
+    }
+
+    /// Lists the most recently stored wallets while skipping damaged or tampered encrypted rows
+    /// instead of blocking the entire vault, reporting every skipped row in
+    /// [`VaultLoadReport::corrupted`].
+    pub fn list_recent_resilient(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        cipher: Option<&VaultCipher>,
+    ) -> Result<VaultLoadReport, StoreError> {
         let encrypted = self.is_encrypted()?;
         let cap = limit.max(1);
         let q = query.map(str::trim).filter(|s| !s.is_empty());
@@ -583,8 +689,21 @@ impl VaultStore {
             };
             let needle = q.map(str::to_lowercase);
             let mut out = Vec::with_capacity(raw_rows.len().min(cap));
+            let mut corrupted = Vec::new();
             for row in raw_rows {
-                let decrypted = decrypt_stored_wallet(row, c)?;
+                let row_id = row.id;
+                let stored_addr = row.wallet.address.clone();
+                let decrypted = match decrypt_stored_wallet(row, c) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        corrupted.push(CorruptedRowReport {
+                            id: row_id,
+                            stored_address: stored_addr,
+                            reason: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
                 if let Some(ref term) = needle {
                     let hit = decrypted.wallet.address.to_lowercase().contains(term)
                         || decrypted
@@ -615,7 +734,10 @@ impl VaultStore {
                     break;
                 }
             }
-            return Ok(out);
+            return Ok(VaultLoadReport {
+                wallets: out,
+                corrupted,
+            });
         }
 
         let capped = cap as i64;
@@ -636,9 +758,12 @@ impl VaultStore {
                 rows_out.push(item?);
             }
         } else {
-            return self.list_recent_raw(cap);
+            rows_out = self.list_recent_raw(cap)?;
         }
-        Ok(rows_out)
+        Ok(VaultLoadReport {
+            wallets: rows_out,
+            corrupted: Vec::new(),
+        })
     }
 
     /// Deletes a stored wallet by row id and immediately scrubs freed pages/WAL space.
@@ -686,39 +811,23 @@ impl VaultStore {
         path: impl AsRef<Path>,
         cipher: Option<&VaultCipher>,
     ) -> Result<usize, StoreError> {
-        let path = path.as_ref();
-        let rows = self.list_all_decrypted(cipher)?;
-        let mut buf = Zeroizing::new(Vec::new());
-        {
-            let mut writer = csv::Writer::from_writer(&mut *buf);
-            writer.write_record([
-                "id",
-                "address",
-                "checksum_address",
-                "private_key",
-                "mnemonic",
-                "passphrase",
-                "hd_path",
-                "bits",
-                "created_at",
-            ])?;
-            for row in &rows {
-                writer.write_record([
-                    row.id.to_string(),
-                    row.wallet.address.clone(),
-                    row.wallet.checksum_address.clone(),
-                    row.wallet.private_key.clone(),
-                    row.wallet.mnemonic.clone().unwrap_or_default(),
-                    row.wallet.passphrase.clone().unwrap_or_default(),
-                    row.wallet.hd_path.clone().unwrap_or_default(),
-                    row.wallet.bits.to_string(),
-                    row.created_at.clone(),
-                ])?;
-            }
-            writer.flush()?;
-        }
-        write_sensitive_file_atomic(path, &buf)?;
-        Ok(rows.len())
+        let report = self.export_csv_resilient(path, cipher)?;
+        Ok(report.exported)
+    }
+
+    /// Exports all intact wallets to a UTF-8 CSV file while skipping any damaged encrypted rows
+    /// and returning them in [`VaultExportReport::corrupted`].
+    pub fn export_csv_resilient(
+        &self,
+        path: impl AsRef<Path>,
+        cipher: Option<&VaultCipher>,
+    ) -> Result<VaultExportReport, StoreError> {
+        let (rows, corrupted) = self.list_all_decrypted_resilient(cipher)?;
+        let exported = export_wallets_csv(path, &rows)?;
+        Ok(VaultExportReport {
+            exported,
+            corrupted,
+        })
     }
 
     /// Exports all stored wallets (newest first) to a formatted JSON file (unencrypted vault).
@@ -733,11 +842,23 @@ impl VaultStore {
         path: impl AsRef<Path>,
         cipher: Option<&VaultCipher>,
     ) -> Result<usize, StoreError> {
-        let path = path.as_ref();
-        let rows = self.list_all_decrypted(cipher)?;
-        let payload = Zeroizing::new(serde_json::to_vec_pretty(&rows)?);
-        write_sensitive_file_atomic(path, &payload)?;
-        Ok(rows.len())
+        let report = self.export_json_resilient(path, cipher)?;
+        Ok(report.exported)
+    }
+
+    /// Exports all intact wallets to a formatted JSON file while skipping any damaged encrypted
+    /// rows and returning them in [`VaultExportReport::corrupted`].
+    pub fn export_json_resilient(
+        &self,
+        path: impl AsRef<Path>,
+        cipher: Option<&VaultCipher>,
+    ) -> Result<VaultExportReport, StoreError> {
+        let (rows, corrupted) = self.list_all_decrypted_resilient(cipher)?;
+        let exported = export_wallets_json(path, &rows)?;
+        Ok(VaultExportReport {
+            exported,
+            corrupted,
+        })
     }
 
     /// Exports all stored wallets into a post-quantum-aligned Argon2id + AES-256-GCM encrypted
@@ -764,11 +885,47 @@ impl VaultStore {
         cipher: Option<&VaultCipher>,
         params_kdf: KdfParams,
     ) -> Result<usize, StoreError> {
-        let path = path.as_ref();
-        let rows = self.list_all_decrypted(cipher)?;
-        let payload = encrypt_backup_json_with_params(&rows, backup_password, params_kdf)?;
-        write_sensitive_file_atomic(path, payload.as_bytes())?;
-        Ok(rows.len())
+        let report = self.export_encrypted_backup_resilient_with_params(
+            path,
+            backup_password,
+            cipher,
+            params_kdf,
+        )?;
+        Ok(report.exported)
+    }
+
+    /// Exports all intact wallets into an `.evault.json` backup while skipping any damaged rows
+    /// and returning them in [`VaultExportReport::corrupted`].
+    pub fn export_encrypted_backup_resilient(
+        &self,
+        path: impl AsRef<Path>,
+        backup_password: &str,
+        cipher: Option<&VaultCipher>,
+    ) -> Result<VaultExportReport, StoreError> {
+        self.export_encrypted_backup_resilient_with_params(
+            path,
+            backup_password,
+            cipher,
+            KdfParams::PRODUCTION,
+        )
+    }
+
+    /// Exports all intact wallets into an `.evault.json` backup with explicit Argon2id parameters
+    /// while skipping damaged rows so intact keys remain recoverable.
+    pub fn export_encrypted_backup_resilient_with_params(
+        &self,
+        path: impl AsRef<Path>,
+        backup_password: &str,
+        cipher: Option<&VaultCipher>,
+        params_kdf: KdfParams,
+    ) -> Result<VaultExportReport, StoreError> {
+        let (rows, corrupted) = self.list_all_decrypted_resilient(cipher)?;
+        let exported =
+            export_wallets_encrypted_backup_with_params(path, &rows, backup_password, params_kdf)?;
+        Ok(VaultExportReport {
+            exported,
+            corrupted,
+        })
     }
 
     /// Decrypts an `.evault.json` encrypted backup (enforcing Argon2id resource bounds),
@@ -780,8 +937,12 @@ impl VaultStore {
         backup_password: &str,
         active_cipher: Option<&VaultCipher>,
     ) -> Result<BackupRestoreReport, StoreError> {
-        if self.is_encrypted()? && active_cipher.is_none() {
+        let encrypted = self.is_encrypted()?;
+        if encrypted && active_cipher.is_none() {
             return Err(StoreError::VaultLocked);
+        }
+        if !encrypted && active_cipher.is_some() {
+            return Err(StoreError::VaultEncryptionMismatch);
         }
         let raw = fs::read_to_string(path.as_ref())?;
         let restored_rows = decrypt_backup_json(&raw, backup_password)?;
@@ -817,19 +978,31 @@ impl VaultStore {
         Ok(())
     }
 
-    fn list_all_decrypted(
+    fn list_all_decrypted_resilient(
         &self,
         cipher: Option<&VaultCipher>,
-    ) -> Result<Vec<StoredWallet>, StoreError> {
+    ) -> Result<(Vec<StoredWallet>, Vec<CorruptedRowReport>), StoreError> {
         let encrypted = self.is_encrypted()?;
         let rows = self.list_all_raw()?;
         if !encrypted {
-            return Ok(rows);
+            return Ok((rows, Vec::new()));
         }
         let c = cipher.ok_or(StoreError::VaultLocked)?;
-        rows.into_iter()
-            .map(|r| decrypt_stored_wallet(r, c))
-            .collect()
+        let mut ok_rows = Vec::with_capacity(rows.len());
+        let mut corrupted = Vec::new();
+        for row in rows {
+            let row_id = row.id;
+            let stored_addr = row.wallet.address.clone();
+            match decrypt_stored_wallet(row, c) {
+                Ok(w) => ok_rows.push(w),
+                Err(err) => corrupted.push(CorruptedRowReport {
+                    id: row_id,
+                    stored_address: stored_addr,
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        Ok((ok_rows, corrupted))
     }
 
     fn list_recent_raw(&self, limit: usize) -> Result<Vec<StoredWallet>, StoreError> {
@@ -860,6 +1033,79 @@ impl VaultStore {
         }
         Ok(rows_out)
     }
+}
+
+/// Exports an arbitrary slice of [`StoredWallet`] records (for example in-memory live matches) to
+/// a UTF-8 CSV file atomically with restrictive OS permissions.
+pub fn export_wallets_csv(
+    path: impl AsRef<Path>,
+    rows: &[StoredWallet],
+) -> Result<usize, StoreError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    {
+        let mut writer = csv::Writer::from_writer(&mut *buf);
+        writer.write_record([
+            "id",
+            "address",
+            "checksum_address",
+            "private_key",
+            "mnemonic",
+            "passphrase",
+            "hd_path",
+            "bits",
+            "created_at",
+        ])?;
+        for row in rows {
+            writer.write_record([
+                row.id.to_string(),
+                row.wallet.address.clone(),
+                row.wallet.checksum_address.clone(),
+                row.wallet.private_key.clone(),
+                row.wallet.mnemonic.clone().unwrap_or_default(),
+                row.wallet.passphrase.clone().unwrap_or_default(),
+                row.wallet.hd_path.clone().unwrap_or_default(),
+                row.wallet.bits.to_string(),
+                row.created_at.clone(),
+            ])?;
+        }
+        writer.flush()?;
+    }
+    write_sensitive_file_atomic(path.as_ref(), &buf)?;
+    Ok(rows.len())
+}
+
+/// Exports an arbitrary slice of [`StoredWallet`] records to a formatted JSON file atomically with
+/// restrictive OS permissions.
+pub fn export_wallets_json(
+    path: impl AsRef<Path>,
+    rows: &[StoredWallet],
+) -> Result<usize, StoreError> {
+    let payload = Zeroizing::new(serde_json::to_vec_pretty(rows)?);
+    write_sensitive_file_atomic(path.as_ref(), &payload)?;
+    Ok(rows.len())
+}
+
+/// Exports an arbitrary slice of [`StoredWallet`] records into an Argon2id + AES-256-GCM encrypted
+/// `.evault.json` backup using production KDF parameters.
+pub fn export_wallets_encrypted_backup(
+    path: impl AsRef<Path>,
+    rows: &[StoredWallet],
+    backup_password: &str,
+) -> Result<usize, StoreError> {
+    export_wallets_encrypted_backup_with_params(path, rows, backup_password, KdfParams::PRODUCTION)
+}
+
+/// Exports an arbitrary slice of [`StoredWallet`] records into an Argon2id + AES-256-GCM encrypted
+/// `.evault.json` backup using explicit Argon2id parameters.
+pub fn export_wallets_encrypted_backup_with_params(
+    path: impl AsRef<Path>,
+    rows: &[StoredWallet],
+    backup_password: &str,
+    params_kdf: KdfParams,
+) -> Result<usize, StoreError> {
+    let payload = encrypt_backup_json_with_params(rows, backup_password, params_kdf)?;
+    write_sensitive_file_atomic(path.as_ref(), payload.as_bytes())?;
+    Ok(rows.len())
 }
 
 fn encrypt_row_field(
@@ -1209,5 +1455,113 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(export_mode & 0o077, 0, "export must be owner-only");
+    }
+
+    #[test]
+    fn refuses_stale_cipher_after_vault_reset_and_never_writes_plaintext() {
+        let mut store = VaultStore::open_in_memory().expect("in-memory vault");
+        let w1 = derive_wallet_from_entropy(&[10u8; 16], "", &DerivationPath::ethereum_default())
+            .expect("w1");
+        let w2 = derive_wallet_from_entropy(&[11u8; 16], "", &DerivationPath::ethereum_default())
+            .expect("w2");
+
+        let stale_cipher = store
+            .enable_encryption_with_params("initial-master-pw", KdfParams::FAST_TEST)
+            .expect("encrypt");
+        store
+            .insert_wallet_with_cipher(&w1, Some(&stale_cipher))
+            .expect("insert w1");
+
+        // Simulate external reset while another writer still holds `stale_cipher` (N7).
+        assert_eq!(store.reset_vault().expect("reset"), 1);
+        assert!(!store.is_encrypted().expect("unencrypted"));
+
+        assert!(matches!(
+            store.insert_wallet_with_cipher(&w2, Some(&stale_cipher)),
+            Err(StoreError::VaultEncryptionMismatch)
+        ));
+        assert!(matches!(
+            store.insert_batch_with_cipher(&[w2], Some(&stale_cipher)),
+            Err(StoreError::VaultEncryptionMismatch)
+        ));
+        assert_eq!(
+            store.count().expect("count must stay 0"),
+            0,
+            "stale cipher writer must never insert plaintext rows"
+        );
+    }
+
+    #[test]
+    fn resilient_load_and_export_skip_damaged_encrypted_rows_and_recover_intact_wallets() {
+        let mut store = VaultStore::open_in_memory().expect("in-memory vault");
+        let cipher = store
+            .enable_encryption_with_params("resilient-pw", KdfParams::FAST_TEST)
+            .expect("encrypt");
+
+        let mut wallets = Vec::new();
+        for i in 1u8..=4 {
+            let w = derive_wallet_from_entropy(&[i; 16], "", &DerivationPath::ethereum_default())
+                .expect("wallet");
+            store
+                .insert_wallet_with_cipher(&w, Some(&cipher))
+                .expect("insert");
+            wallets.push(w);
+        }
+
+        // Corrupt row #2's ciphertext on disk (N5).
+        store
+            .conn
+            .execute(
+                "UPDATE wallets SET private_key = 'corrupted-not-valid-aead' WHERE address = ?1",
+                params![wallets[1].address],
+            )
+            .expect("corrupt row");
+
+        let loaded = store
+            .list_recent_resilient(None, 20, Some(&cipher))
+            .expect("resilient list succeeds");
+        assert_eq!(loaded.wallets.len(), 3, "3 intact wallets recovered");
+        assert_eq!(loaded.corrupted.len(), 1, "1 damaged row reported");
+        assert_eq!(loaded.corrupted[0].stored_address, wallets[1].address);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let csv_rep = store
+            .export_csv_resilient(dir.path().join("ok.csv"), Some(&cipher))
+            .expect("resilient csv");
+        assert_eq!(csv_rep.exported, 3);
+        assert_eq!(csv_rep.corrupted.len(), 1);
+
+        let json_rep = store
+            .export_json_resilient(dir.path().join("ok.json"), Some(&cipher))
+            .expect("resilient json");
+        assert_eq!(json_rep.exported, 3);
+        assert_eq!(json_rep.corrupted.len(), 1);
+
+        let bak_rep = store
+            .export_encrypted_backup_resilient_with_params(
+                dir.path().join("ok.evault.json"),
+                "bak-pw",
+                Some(&cipher),
+                KdfParams::FAST_TEST,
+            )
+            .expect("resilient backup");
+        assert_eq!(bak_rep.exported, 3);
+        assert_eq!(bak_rep.corrupted.len(), 1);
+    }
+
+    #[test]
+    fn atomic_sensitive_write_ignores_planted_predictable_tmp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("export.json");
+        let planted_tmp = dir.path().join("export.json.tmp");
+        fs::write(&planted_tmp, b"planted-decoy").expect("plant predictable tmp");
+
+        write_sensitive_file_atomic(&target, b"{\"ok\":true}").expect("atomic write");
+        assert_eq!(fs::read(&target).expect("read target"), b"{\"ok\":true}");
+        assert_eq!(
+            fs::read(&planted_tmp).expect("planted tmp untouched"),
+            b"planted-decoy",
+            "atomic writer must use randomized exclusive temp files, never predictable .tmp (N11)"
+        );
     }
 }

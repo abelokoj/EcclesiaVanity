@@ -4,6 +4,7 @@ mod term;
 
 use std::{
     env, fs,
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -220,9 +221,20 @@ struct CliArgs {
     export_json: Option<PathBuf>,
 
     /// Permanently delete all saved wallets from `--db`, remove vault encryption metadata, scrub
-    /// freed SQLite pages/WAL frames, and exit (no old master password required).
+    /// freed SQLite pages/WAL frames, and exit (no old master password required). Requires typed
+    /// confirmation on an interactive terminal or `--yes` for scripts.
     #[arg(long)]
     reset_vault: bool,
+
+    /// Enable Argon2id + AES-256-GCM at-rest encryption on `--db` (migrating any existing rows and
+    /// scrubbing freed pages) using the password in `--vault-password-env` (`>= 8` chars) and exit.
+    #[arg(long)]
+    encrypt_vault: bool,
+
+    /// Confirm destructive actions (`--reset-vault`) or explicit plaintext backup restores
+    /// (`--restore-backup` into an unencrypted database) without an interactive prompt.
+    #[arg(short = 'y', long)]
+    yes: bool,
 
     /// Emit matched wallets and final summary as JSON lines.
     #[arg(long)]
@@ -274,8 +286,45 @@ fn run(args: CliArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    if args.memory_only && args.no_print_secrets {
+        return Err(
+            "invalid flag combination: `--memory-only` with `--no-print-secrets` discards every generated key without printing or saving it; remove one of those flags"
+                .to_owned(),
+        );
+    }
+
     if args.reset_vault {
         let mut store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        let existing_count = store.count().map_err(|e| e.to_string())?;
+        let encrypted = store.is_encrypted().map_err(|e| e.to_string())?;
+        if !args.yes {
+            let state_label = if encrypted {
+                "encrypted"
+            } else {
+                "unencrypted"
+            };
+            if !io::stdin().is_terminal() {
+                return Err(format!(
+                    "refusing to permanently reset {state_label} vault {} ({existing_count} saved wallet(s)) without confirmation; pass `--yes` in non-interactive scripts",
+                    args.db.display()
+                ));
+            }
+            eprintln!(
+                "WARNING: This will permanently delete all {existing_count} wallet(s) in {state_label} vault {} and scrub SQLite pages with no recovery.",
+                args.db.display()
+            );
+            eprint!("Type RESET to confirm: ");
+            let _ = io::stderr().flush();
+            let mut reply = String::new();
+            io::stdin()
+                .read_line(&mut reply)
+                .map_err(|e| format!("failed to read confirmation: {e}"))?;
+            if reply.trim() != "RESET" {
+                return Err(
+                    "vault reset cancelled (typed confirmation did not match RESET)".to_owned(),
+                );
+            }
+        }
         let removed = store.reset_vault().map_err(|e| e.to_string())?;
         println!(
             "Reset vault {}: permanently deleted {removed} wallet(s), cleared encryption, and scrubbed SQLite pages",
@@ -284,10 +333,67 @@ fn run(args: CliArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    if args.encrypt_vault {
+        let mut store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        if store.is_encrypted().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "vault {} is already encrypted with Argon2id + AES-256-GCM",
+                args.db.display()
+            ));
+        }
+        let master_pw = Zeroizing::new(env::var(&args.vault_password_env).map_err(|_| {
+            format!(
+                "set environment variable `{}` (at least 8 characters) to run --encrypt-vault",
+                args.vault_password_env
+            )
+        })?);
+        if master_pw.chars().count() < 8 {
+            return Err(format!(
+                "master password in `{}` must be at least 8 characters",
+                args.vault_password_env
+            ));
+        }
+        let count = store.count().map_err(|e| e.to_string())?;
+        let _cipher = store
+            .enable_encryption(&master_pw)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Enabled Argon2id + AES-256-GCM encryption on {} ({count} existing wallet(s) migrated and freed pages scrubbed)",
+            args.db.display()
+        );
+        return Ok(());
+    }
+
     // Restore encrypted `.evault.json` backup into `--db` when requested.
     if let Some(backup_path) = args.restore_backup.as_ref() {
         let mut store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
+        let encrypted = store.is_encrypted().map_err(|e| e.to_string())?;
         let vault_cipher = unlock_vault_if_needed(&store, &args.vault_password_env)?;
+        if !encrypted && !args.yes {
+            if !io::stdin().is_terminal() {
+                return Err(format!(
+                    "refusing to restore encrypted backup into unencrypted vault {}; run `--encrypt-vault` first, or pass `--yes` to explicitly allow plaintext storage",
+                    args.db.display()
+                ));
+            }
+            eprintln!(
+                "WARNING: Target vault {} is UNENCRYPTED. Restoring {} will write decrypted private keys in plaintext to disk.",
+                args.db.display(),
+                backup_path.display()
+            );
+            eprint!("Type PLAINTEXT to continue, or anything else to abort: ");
+            let _ = io::stderr().flush();
+            let mut reply = String::new();
+            io::stdin()
+                .read_line(&mut reply)
+                .map_err(|e| format!("failed to read confirmation: {e}"))?;
+            if reply.trim() != "PLAINTEXT" {
+                return Err(
+                    "restore cancelled; encrypt the target vault with `--encrypt-vault` first"
+                        .to_owned(),
+                );
+            }
+        }
         let backup_pw = Zeroizing::new(env::var(&args.backup_password_env).map_err(|_| {
             format!(
                 "set environment variable `{}` with the `.evault.json` backup password to run --restore-backup",
@@ -304,6 +410,14 @@ fn run(args: CliArgs) -> Result<(), String> {
             report.total_in_backup,
             report.skipped_duplicates
         );
+        if args.export_csv.is_some() || args.export_json.is_some() {
+            handle_exports(
+                &store,
+                vault_cipher.as_ref(),
+                args.export_csv.as_ref(),
+                args.export_json.as_ref(),
+            )?;
+        }
         return Ok(());
     }
 
@@ -428,6 +542,16 @@ fn run(args: CliArgs) -> Result<(), String> {
     let (vault, vault_cipher) = if run_mode == RunMode::Live {
         let store = VaultStore::open(&args.db).map_err(|e| e.to_string())?;
         let cipher = unlock_vault_if_needed(&store, &args.vault_password_env)?;
+        if cipher.is_none() && !args.json {
+            eprintln!(
+                "{}",
+                style.yellow(&format!(
+                    "WARNING: Saving matched keys in PLAINTEXT to unencrypted vault {}. Run `--encrypt-vault` (with `{}`) or pass `--memory-only` to avoid plaintext disk writes.",
+                    args.db.display(),
+                    args.vault_password_env
+                ))
+            );
+        }
         (Some(Arc::new(Mutex::new(store))), cipher)
     } else {
         (None, None)
@@ -739,16 +863,48 @@ fn handle_exports(
     json_path: Option<&PathBuf>,
 ) -> Result<(), String> {
     if let Some(path) = csv_path {
-        let n = store
-            .export_csv_with_cipher(path, cipher)
+        let report = store
+            .export_csv_resilient(path, cipher)
             .map_err(|e| e.to_string())?;
-        println!("Exported {n} wallet(s) to {}", path.display());
+        println!(
+            "Exported {} wallet(s) to {}",
+            report.exported,
+            path.display()
+        );
+        if !report.corrupted.is_empty() {
+            let ids: Vec<String> = report
+                .corrupted
+                .iter()
+                .map(|c| format!("#{}", c.id))
+                .collect();
+            eprintln!(
+                "WARNING: skipped {} damaged encrypted row(s) during CSV export: {}",
+                report.corrupted.len(),
+                ids.join(", ")
+            );
+        }
     }
     if let Some(path) = json_path {
-        let n = store
-            .export_json_with_cipher(path, cipher)
+        let report = store
+            .export_json_resilient(path, cipher)
             .map_err(|e| e.to_string())?;
-        println!("Exported {n} wallet(s) to {}", path.display());
+        println!(
+            "Exported {} wallet(s) to {}",
+            report.exported,
+            path.display()
+        );
+        if !report.corrupted.is_empty() {
+            let ids: Vec<String> = report
+                .corrupted
+                .iter()
+                .map(|c| format!("#{}", c.id))
+                .collect();
+            eprintln!(
+                "WARNING: skipped {} damaged encrypted row(s) during JSON export: {}",
+                report.corrupted.len(),
+                ids.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -925,5 +1081,153 @@ mod tests {
         assert_eq!(parsed.color, ColorMode::Always);
         assert!(parsed.no_progress);
         assert!(parsed.dry_run);
+    }
+
+    #[test]
+    fn rejects_memory_only_combined_with_no_print_secrets() {
+        let args = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--memory-only",
+            "--no-print-secrets",
+            "--prefix",
+            "0x00",
+        ])
+        .expect("parses args");
+        let err = run(args).expect_err("must reject --memory-only + --no-print-secrets (N8)");
+        assert!(err.contains("discards every generated key"));
+    }
+
+    #[test]
+    fn reset_vault_requires_yes_when_non_interactive_and_wipes_with_yes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("reset_guard.db");
+        {
+            let store = VaultStore::open(&db).expect("open");
+            let w = ecclesia_vanity_core::derive_wallet_from_entropy(
+                &[42u8; 16],
+                "",
+                &DerivationPath::ethereum_default(),
+            )
+            .expect("wallet");
+            store.insert_wallet(&w).expect("insert");
+        }
+
+        // Without `--yes`, non-interactive reset must refuse (N3).
+        let unconfirmed = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--db",
+            db.to_str().expect("utf8"),
+            "--reset-vault",
+        ])
+        .expect("parse");
+        let err = run(unconfirmed).expect_err("reset without --yes must fail non-interactively");
+        assert!(err.contains("--yes"));
+        assert_eq!(
+            VaultStore::open(&db)
+                .expect("reopen")
+                .count()
+                .expect("count"),
+            1,
+            "wallet must remain intact when reset is unconfirmed"
+        );
+
+        // With `--yes`, reset succeeds cleanly.
+        let confirmed = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--db",
+            db.to_str().expect("utf8"),
+            "--reset-vault",
+            "--yes",
+        ])
+        .expect("parse");
+        run(confirmed).expect("reset with --yes succeeds");
+        assert_eq!(
+            VaultStore::open(&db)
+                .expect("reopen")
+                .count()
+                .expect("count"),
+            0
+        );
+    }
+
+    #[test]
+    fn restore_backup_guards_unencrypted_target_and_chains_export_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_db = dir.path().join("src.db");
+        let dst_db = dir.path().join("dst.db");
+        let bak_path = dir.path().join("bak.evault.json");
+        let json_out = dir.path().join("restored.json");
+
+        {
+            let store = VaultStore::open(&src_db).expect("open src");
+            let w = ecclesia_vanity_core::derive_wallet_from_entropy(
+                &[7u8; 16],
+                "",
+                &DerivationPath::ethereum_default(),
+            )
+            .expect("wallet");
+            store.insert_wallet(&w).expect("insert");
+            store
+                .export_encrypted_backup_with_params(
+                    &bak_path,
+                    "bak-test-pw",
+                    None,
+                    ecclesia_vanity_store::KdfParams::FAST_TEST,
+                )
+                .expect("export backup");
+        }
+
+        // Refuses restoring encrypted backup into unencrypted DB without `--yes` (N6).
+        let env_bak = "EV_TEST_BAK_PW_N6N9";
+        // SAFETY: Test-scoped unique environment variable name.
+        unsafe {
+            env::set_var(env_bak, "bak-test-pw");
+        }
+        let unconfirmed = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--db",
+            dst_db.to_str().expect("utf8"),
+            "--restore-backup",
+            bak_path.to_str().expect("utf8"),
+            "--backup-password-env",
+            env_bak,
+            "-n",
+            "0",
+            "--export-json",
+            json_out.to_str().expect("utf8"),
+        ])
+        .expect("parse");
+        let err = run(unconfirmed).expect_err("must guard plaintext restore without --yes");
+        assert!(err.contains("unencrypted"));
+        assert!(!json_out.exists());
+
+        // With `--yes`, restores AND chains `--export-json` cleanly (N9).
+        let confirmed = CliArgs::try_parse_from([
+            "ecclesia-vanity-cli",
+            "--db",
+            dst_db.to_str().expect("utf8"),
+            "--restore-backup",
+            bak_path.to_str().expect("utf8"),
+            "--backup-password-env",
+            env_bak,
+            "-n",
+            "0",
+            "--export-json",
+            json_out.to_str().expect("utf8"),
+            "--yes",
+        ])
+        .expect("parse");
+        run(confirmed).expect("restore + chained export succeeds");
+        assert!(
+            json_out.exists(),
+            "--restore-backup must also execute --export-json (N9)"
+        );
+        assert_eq!(
+            VaultStore::open(&dst_db)
+                .expect("open dst")
+                .count()
+                .expect("count"),
+            1
+        );
     }
 }

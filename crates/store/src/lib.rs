@@ -15,6 +15,8 @@ pub use crypto::{
 pub use error::StoreError;
 pub use passphrases::{collect_passphrases, load_passphrases_from_file};
 pub use vault::{
-    BackupRestoreReport, StoredWallet, VaultStore, restrict_file_permissions,
+    BackupRestoreReport, CorruptedRowReport, StoredWallet, VaultExportReport, VaultLoadReport,
+    VaultStore, export_wallets_csv, export_wallets_encrypted_backup,
+    export_wallets_encrypted_backup_with_params, export_wallets_json, restrict_file_permissions,
     write_sensitive_file_atomic,
 };

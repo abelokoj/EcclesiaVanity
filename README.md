@@ -268,12 +268,14 @@ Storage, Vault & Automation:
   --memory-only                Output verified matches in RAM only without writing to SQLite
   --dry-run                    Benchmark throughput without persisting matches to SQLite
   --vault-password-env <VAR>   Env var holding vault master password [default: EV_VAULT_PASSWORD]
-  --restore-backup <FILE>      Restore an Argon2id + AES-256-GCM .evault.json backup into --db and exit
+  --encrypt-vault              Enable Argon2id + AES-256-GCM encryption on --db using --vault-password-env and exit
+  --restore-backup <FILE>      Restore an Argon2id + AES-256-GCM .evault.json backup into --db (chains --export-* flags)
   --backup-password-env <VAR>  Env var holding backup password for --restore-backup [default: EV_BACKUP_PASSWORD]
-  --export-csv <FILE>          Export wallets from --db to CSV (standalone with -n 0, or after generation)
-  --export-json <FILE>         Export wallets from --db to JSON (standalone with -n 0, or after generation)
-  --reset-vault                Permanently delete saved wallets, clear vault encryption, scrub SQLite pages, and exit
-  --no-print-secrets           Print only EIP-55 addresses to stdout (hide mnemonics, private keys, and passphrases)
+  --export-csv <FILE>          Export wallets from --db to CSV (standalone with -n 0, after generation, or after --restore-backup)
+  --export-json <FILE>         Export wallets from --db to JSON (standalone with -n 0, after generation, or after --restore-backup)
+  --reset-vault                Permanently delete saved wallets, clear vault encryption, scrub SQLite pages, and exit (prompts unless --yes)
+  -y, --yes                    Skip interactive confirmation prompts for --reset-vault or plaintext --restore-backup
+  --no-print-secrets           Print only EIP-55 addresses to stdout (requires vault persistence; rejected with --memory-only)
   --json                       Emit verified matches and the final summary as newline-delimited JSON
   --color <MODE>               Control ANSI terminal color output: auto, always, or never (respects NO_COLOR) [default: auto]
   --no-progress                Disable live in-place progress bar animation (alias: --compatible)
@@ -521,24 +523,27 @@ Total Matched  : 2
 ### 🗄️ 7. Encrypted SQLite vault, backups, exports, reset, and JSON automation
 
 ```console
-# Suppress secrets on stdout while emitting machine-readable JavaScript Object Notation (JSON) lines
-$ ecclesia-vanity-cli --mode privkey --prefix 0x000 -n 2 --memory-only --no-print-secrets --json
+# Suppress secrets on stdout while persisting verified matches to an encrypted vault and emitting JSON lines
+$ EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db --mode privkey --prefix 0x000 -n 2 --no-print-secrets --json
 {"address":"0x000431585f00a444ec75eee1ab29f23cf26700f9","checksum_address":"0x000431585F00A444Ec75eeE1ab29F23cf26700f9","bits":0}
 {"address":"0x0008725c236ba2efca4bf0f0a625a3285a778c63","checksum_address":"0x0008725C236bA2EfCA4BF0f0a625a3285a778C63","bits":0}
 {"summary":true,"checked":13152,"matched":2,"elapsed_secs":0.022,"rate_per_sec":609820.56}
 ```
 
 ```bash
-# Save verified matches into a named SQLite vault (unlocks automatically via EV_VAULT_PASSWORD if encrypted)
+# Enable Argon2id + AES-256-GCM encryption on a vault from the CLI (migrates existing rows & scrubs freed pages)
+EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db --encrypt-vault
+
+# Save verified matches into an encrypted SQLite vault (unlocks automatically via EV_VAULT_PASSWORD)
 EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db --mode mnemonic --bits 256 --prefix 0x0000 -n 5 --gpu
 
-# Restore an Argon2id + AES-256-GCM `.evault.json` backup into `--db`
-EV_VAULT_PASSWORD="<master>" EV_BACKUP_PASSWORD="<backup>" ecclesia-vanity-cli --db vanity_vault.db --restore-backup backup.evault.json
+# Restore an Argon2id + AES-256-GCM `.evault.json` backup into `--db` (optionally chaining `--export-json` / `--export-csv`)
+EV_VAULT_PASSWORD="<master>" EV_BACKUP_PASSWORD="<backup>" ecclesia-vanity-cli --db vanity_vault.db --restore-backup backup.evault.json --export-json restored.json
 
 # Export all wallets from `--db` to comma-separated values (CSV) or JSON without running a search (`-n 0`)
 EV_VAULT_PASSWORD="<master>" ecclesia-vanity-cli --db vanity_vault.db -n 0 --export-csv wallets.csv --export-json wallets.json
 
-# Permanently reset an encrypted vault (deletes saved wallets, removes encryption, and scrubs SQLite pages)
+# Permanently reset a vault (prompts to type RESET interactively; pass --yes for non-interactive scripts)
 ecclesia-vanity-cli --db vanity_vault.db --reset-vault
 ```
 

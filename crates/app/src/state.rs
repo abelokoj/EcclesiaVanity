@@ -21,8 +21,8 @@ use ecclesia_vanity_gpu::{
     DeviceSelection, GpuDeviceInfo, GpuSearchConfig, list_devices, run_gpu_search,
 };
 use ecclesia_vanity_store::{
-    BackupRestoreReport, KdfParams, StoredWallet, VaultCipher, VaultStore,
-    load_passphrases_from_file,
+    BackupRestoreReport, KdfParams, StoredWallet, VaultCipher, VaultStore, export_wallets_csv,
+    export_wallets_encrypted_backup_with_params, export_wallets_json, load_passphrases_from_file,
 };
 use nsh_core::{
     element::{Owner, on_key},
@@ -64,6 +64,8 @@ const MAX_PAIR_ROWS: usize = 16;
 const MAX_REGEX_ROWS: usize = 12;
 const MAX_RUN_HISTORY: usize = 40;
 const MAX_ENTRIES_PER_RUN: usize = 500;
+const DEFAULT_LIVE_VISIBLE_CARDS: usize = 50;
+const LIVE_CARDS_PAGE_STEP: usize = 50;
 const DEFAULT_VAULT_LIMIT: usize = 200;
 const VAULT_PAGE_STEP: usize = 200;
 
@@ -355,6 +357,12 @@ pub struct LiveRunGroup {
     pub checked_count: u64,
     /// Full reusable configuration snapshot captured when this run started.
     pub config: RunPresetConfig,
+    /// Whether this run's matches have been persisted to the SQLite vault (`false` for unsaved
+    /// Memory-Only runs or runs whose vault persistence failed).
+    pub persisted_to_vault: bool,
+    /// Number of wallet cards currently expanded in the UI for this run (all matches remain in
+    /// `entries` for bulk Save/Export so UI layout stays smooth even at 500 matches).
+    pub visible_limit: usize,
     /// Ordered matches discovered during this run (`index_in_run = 1..=N`).
     pub entries: Vec<LiveMatchEntry>,
 }
@@ -362,8 +370,11 @@ pub struct LiveRunGroup {
 /// Shared synchronization handles for an active background search worker.
 struct ActiveRun {
     run_id: u32,
+    run_mode: RunMode,
+    capped_by_memory_only: bool,
     stop: Arc<AtomicBool>,
     force_stopped: Arc<AtomicBool>,
+    save_failed: Arc<AtomicBool>,
     stats: Arc<SearchStats>,
     pending_matches: Arc<Mutex<VecDeque<Wallet>>>,
     save_errors: Arc<Mutex<VecDeque<String>>>,
@@ -576,6 +587,16 @@ pub struct AppController {
     pub confirm_reset_vault: Signal<bool>,
     /// Two-step destructive confirmation target for deleting a single wallet from the SQLite vault.
     pub pending_delete_vault_id: Signal<Option<i64>>,
+    /// Two-step destructive confirmation flag for clearing unsaved Memory-Only live matches.
+    pub confirm_clear_live: Signal<bool>,
+    /// Two-step close confirmation flag when closing the app with unsaved Memory-Only live matches.
+    pub confirm_close_unsaved: Signal<bool>,
+    /// Two-step warning target before restoring an encrypted `.evault.json` backup into an
+    /// unencrypted local SQLite vault (plaintext disk storage guard, N6).
+    pub pending_plaintext_restore_path: Signal<Option<PathBuf>>,
+    /// Non-blocking warning banner when one or more encrypted vault rows failed integrity checks
+    /// and were skipped so intact wallets remained accessible (N5).
+    pub vault_corrupted_warning: Signal<Option<String>>,
 
     /// Offline Inspector: mnemonic phrase or 64-hex private key input (RAM-only).
     pub inspector_input: Signal<String>,
@@ -809,6 +830,10 @@ impl AppController {
             confirm_clear_vault: signal(false),
             confirm_reset_vault: signal(false),
             pending_delete_vault_id: signal(None),
+            confirm_clear_live: signal(false),
+            confirm_close_unsaved: signal(false),
+            pending_plaintext_restore_path: signal(None),
+            vault_corrupted_warning: signal(None),
             inspector_input: signal(String::new()),
             inspector_input_visible: signal(false),
             inspector_passphrase: signal(String::new()),
@@ -920,6 +945,16 @@ impl AppController {
             on_key("escape", move |_| {
                 if c_esc.settings_open.get_untracked() {
                     c_esc.close_settings();
+                } else if c_esc.confirm_close_unsaved.get_untracked() {
+                    c_esc.cancel_close_unsaved();
+                } else if c_esc.confirm_clear_live.get_untracked() {
+                    c_esc.cancel_clear_live();
+                } else if c_esc
+                    .pending_plaintext_restore_path
+                    .get_untracked()
+                    .is_some()
+                {
+                    c_esc.cancel_plaintext_restore();
                 } else if c_esc.confirm_clear_vault.get_untracked() {
                     c_esc.cancel_clear_vault();
                 } else if c_esc.confirm_reset_vault.get_untracked() {
@@ -2185,8 +2220,20 @@ impl AppController {
         self.vault_cipher.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Lightweight SQLite count refresh (`SELECT COUNT(*)`) used during live searches so the
+    /// Vault tab badge stays current in `< 0.1 ms` without stalling the UI thread re-deriving
+    /// hundreds of encrypted rows on every match (N10).
+    pub fn refresh_vault_count_only(&self) {
+        if let Ok(store) = VaultStore::open(&self.vault_path)
+            && let Ok(total) = store.count()
+        {
+            self.vault_total.set(total);
+        }
+    }
+
     /// Reloads persisted wallets from the SQLite vault using the current search query, pagination
-    /// limit, and active encryption cipher (if vault encryption is enabled).
+    /// limit, and active encryption cipher (if vault encryption is enabled). Damaged rows are
+    /// skipped and surfaced via `vault_corrupted_warning` rather than blocking the entire vault.
     pub fn refresh_vault(&self) {
         let query = self.vault_search.get_untracked();
         let limit = self.vault_limit.get_untracked().max(DEFAULT_VAULT_LIMIT);
@@ -2201,16 +2248,38 @@ impl AppController {
                         self.vault_unlocked.set(false);
                         self.vault_total.set(total);
                         self.vault_rows.set(Vec::new());
+                        self.vault_corrupted_warning.set(None);
                     });
                     return;
                 }
-                match store.list_recent_with_cipher(Some(&query), limit, cipher.as_ref()) {
-                    Ok(rows) => {
+                match store.list_recent_resilient(Some(&query), limit, cipher.as_ref()) {
+                    Ok(report) => {
+                        let corrupt_warn = if report.corrupted.is_empty() {
+                            None
+                        } else {
+                            let ids: Vec<String> = report
+                                .corrupted
+                                .iter()
+                                .take(5)
+                                .map(|c| format!("#{}", c.id))
+                                .collect();
+                            let suffix = if report.corrupted.len() > 5 {
+                                format!(", +{} more", report.corrupted.len() - 5)
+                            } else {
+                                String::new()
+                            };
+                            Some(format!(
+                                "Skipped {} damaged encrypted row(s) ({}{suffix}); remaining intact wallets loaded safely",
+                                report.corrupted.len(),
+                                ids.join(", "),
+                            ))
+                        };
                         batch(|| {
                             self.vault_encrypted.set(encrypted);
                             self.vault_unlocked.set(encrypted && cipher.is_some());
                             self.vault_total.set(total);
-                            self.vault_rows.set(rows);
+                            self.vault_rows.set(report.wallets);
+                            self.vault_corrupted_warning.set(corrupt_warn);
                         });
                     }
                     Err(err) => {
@@ -2239,6 +2308,12 @@ impl AppController {
     /// Encrypts the local SQLite vault at rest using Argon2id (64 MiB, t=3, p=4) + AES-256-GCM,
     /// migrating any existing plaintext rows and scrubbing freed SQLite pages/WAL.
     pub fn enable_vault_encryption(&self) {
+        if self.running.get_untracked() {
+            self.error_message.set(Some(
+                "Stop the active search before encrypting the vault".to_owned(),
+            ));
+            return;
+        }
         let pass = self.vault_pass_input.get_untracked();
         let confirm = self.vault_pass_confirm.get_untracked();
         if pass.len() < 8 {
@@ -2578,10 +2653,294 @@ impl AppController {
         }
     }
 
+    /// Returns the total number of unsaved live matches currently held only in RAM (N1).
+    #[must_use]
+    pub fn unsaved_live_match_count(&self) -> usize {
+        self.live_runs.with_untracked(|runs| {
+            runs.iter()
+                .filter(|g| !g.persisted_to_vault)
+                .map(|g| g.entries.len())
+                .sum()
+        })
+    }
+
+    /// Reactive count of unsaved live matches currently held only in RAM.
+    #[must_use]
+    pub fn unsaved_live_match_count_tracked(&self) -> usize {
+        self.live_runs.with(|runs| {
+            runs.iter()
+                .filter(|g| !g.persisted_to_vault)
+                .map(|g| g.entries.len())
+                .sum()
+        })
+    }
+
+    /// Collects all live session matches across runs (newest run first) as [`StoredWallet`] rows
+    /// suitable for bulk CSV, JSON, or `.evault.json` export without writing to SQLite.
+    #[must_use]
+    pub fn collect_live_matches_for_export(&self) -> Vec<StoredWallet> {
+        let mut rows = Vec::new();
+        let mut seq: i64 = 1;
+        self.live_runs.with_untracked(|runs| {
+            for group in runs {
+                for entry in &group.entries {
+                    rows.push(StoredWallet {
+                        id: seq,
+                        wallet: entry.wallet.clone(),
+                        created_at: group.started_at.clone(),
+                    });
+                    seq += 1;
+                }
+            }
+        });
+        rows
+    }
+
+    /// Saves all unsaved Memory-Only live matches into the local SQLite vault in one atomic batch,
+    /// respecting vault encryption and marking saved runs as persisted (N1).
+    pub fn save_live_matches_to_vault(&self) -> Result<usize, String> {
+        if self.vault_encrypted.get_untracked() && !self.vault_unlocked.get_untracked() {
+            let msg =
+                "Vault is locked - unlock it in Settings -> Privacy before saving live matches"
+                    .to_owned();
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        let wallets: Vec<Wallet> = self.live_runs.with_untracked(|runs| {
+            runs.iter()
+                .filter(|g| !g.persisted_to_vault)
+                .flat_map(|g| g.entries.iter().map(|e| e.wallet.clone()))
+                .collect()
+        });
+        if wallets.is_empty() {
+            self.status_message
+                .set("All live matches are already saved to the vault".to_owned());
+            return Ok(0);
+        }
+        let cipher = self.active_vault_cipher();
+        let mut store = VaultStore::open(&self.vault_path).map_err(|e| {
+            let msg = format!("Vault open failed: {e}");
+            self.error_message.set(Some(msg.clone()));
+            msg
+        })?;
+        let inserted = store
+            .insert_batch_with_cipher(&wallets, cipher.as_ref())
+            .map_err(|e| {
+                let msg = format!("Save live matches failed: {e}");
+                self.error_message.set(Some(msg.clone()));
+                msg
+            })?;
+        let skipped = wallets.len().saturating_sub(inserted);
+        batch(|| {
+            self.live_runs.update(|runs| {
+                for group in runs.iter_mut() {
+                    if !group.persisted_to_vault {
+                        group.persisted_to_vault = true;
+                    }
+                }
+            });
+            self.confirm_clear_live.set(false);
+            self.confirm_close_unsaved.set(false);
+            self.error_message.set(None);
+            let dup_note = if skipped > 0 {
+                format!(" ({skipped} duplicate(s) already in vault)")
+            } else {
+                String::new()
+            };
+            let enc_note = if self.vault_encrypted.get_untracked() {
+                ""
+            } else {
+                " (unencrypted vault; encrypt in Settings -> Privacy)"
+            };
+            self.status_message.set(format!(
+                "Saved {inserted} live match(es) to SQLite vault{dup_note}{enc_note}"
+            ));
+        });
+        self.refresh_vault();
+        Ok(inserted)
+    }
+
+    /// Exports all current live session matches directly to CSV or JSON without writing to SQLite.
+    pub fn export_live_matches(&self, as_json: bool) {
+        let rows = self.collect_live_matches_for_export();
+        if rows.is_empty() {
+            self.error_message
+                .set(Some("No live matches to export yet".to_owned()));
+            return;
+        }
+        let status = self.status_message;
+        let error = self.error_message;
+        self.spawn_owned(async move {
+            let (title, default_name, filter) = if as_json {
+                (
+                    "Export Live Matches as JSON",
+                    "ecclesia_vanity_live.json",
+                    FileFilter::new("JSON", ["json"]),
+                )
+            } else {
+                (
+                    "Export Live Matches as CSV",
+                    "ecclesia_vanity_live.csv",
+                    FileFilter::new("CSV", ["csv"]),
+                )
+            };
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .title(title)
+                    .file_name(default_name)
+                    .filter(filter),
+            )
+            .await;
+            if let Ok(Some(dest)) = picked {
+                let res = if as_json {
+                    export_wallets_json(&dest, &rows)
+                } else {
+                    export_wallets_csv(&dest, &rows)
+                };
+                match res {
+                    Ok(count) => {
+                        error.set(None);
+                        status.set(format!(
+                            "Exported {count} live match(es) to {}",
+                            dest.display()
+                        ));
+                    }
+                    Err(err) => {
+                        error.set(Some(format!("Live export failed: {err}")));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Exports all current live session matches into an Argon2id + AES-256-GCM encrypted backup
+    /// (`*.evault.json`) directly from RAM without writing plaintext to disk (N1).
+    pub fn export_live_encrypted_backup(&self) {
+        let rows = self.collect_live_matches_for_export();
+        if rows.is_empty() {
+            self.error_message
+                .set(Some("No live matches to back up yet".to_owned()));
+            return;
+        }
+        let pass = self.export_pass_input.get_untracked();
+        if pass.len() < 8 {
+            self.error_message.set(Some(
+                "Enter an Export Password (>= 8 chars) before creating an encrypted live backup"
+                    .to_owned(),
+            ));
+            return;
+        }
+        let pass_sig = self.export_pass_input;
+        let status = self.status_message;
+        let error = self.error_message;
+        self.spawn_owned(async move {
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .title("Backup Live Matches (Argon2id + AES-256-GCM)")
+                    .file_name("ecclesia_vanity_live.evault.json")
+                    .filter(FileFilter::new("Ecclesia Encrypted Vault", ["json"])),
+            )
+            .await;
+            if let Ok(Some(dest)) = picked {
+                match export_wallets_encrypted_backup_with_params(
+                    &dest,
+                    &rows,
+                    &pass,
+                    ACTIVE_KDF_PARAMS,
+                ) {
+                    Ok(count) => {
+                        batch(|| {
+                            pass_sig.set(String::new());
+                            error.set(None);
+                            status.set(format!(
+                                "Backed up {count} live match(es) to AES-256-GCM file {}",
+                                dest.display()
+                            ));
+                        });
+                    }
+                    Err(err) => {
+                        error.set(Some(format!("Live encrypted backup failed: {err}")));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Arms two-step confirmation before discarding unsaved Memory-Only live matches; clears
+    /// immediately when every live match has already been persisted to the vault (N1).
+    pub fn request_clear_live_matches(&self) {
+        let unsaved = self.unsaved_live_match_count();
+        if unsaved == 0 {
+            self.clear_live_matches();
+            return;
+        }
+        self.confirm_clear_live.set(true);
+        self.status_message.set(format!(
+            "Warning: {unsaved} unsaved Memory-Only match(es) will be lost. Save/export first, or click Confirm Discard Live (Esc cancels)."
+        ));
+    }
+
+    /// Expands the visible live card pagination window for a specific run by 50 cards.
+    pub fn show_more_live_run(&self, run_id: u32) {
+        self.live_runs.update(|runs| {
+            if let Some(group) = runs.iter_mut().find(|r| r.run_id == run_id) {
+                group.visible_limit = group
+                    .visible_limit
+                    .saturating_add(LIVE_CARDS_PAGE_STEP)
+                    .min(group.entries.len().max(DEFAULT_LIVE_VISIBLE_CARDS));
+            }
+        });
+    }
+
+    /// Expands all remaining live cards for a specific run.
+    pub fn show_all_live_run(&self, run_id: u32) {
+        self.live_runs.update(|runs| {
+            if let Some(group) = runs.iter_mut().find(|r| r.run_id == run_id) {
+                group.visible_limit = group.entries.len().max(DEFAULT_LIVE_VISIBLE_CARDS);
+            }
+        });
+    }
+
+    /// Cancels an armed clear-live confirmation.
+    pub fn cancel_clear_live(&self) {
+        self.confirm_clear_live.set(false);
+    }
+
+    /// Cancels an armed unsaved-matches close prompt.
+    pub fn cancel_close_unsaved(&self) {
+        self.confirm_close_unsaved.set(false);
+    }
+
+    /// Performs clean shutdown hygiene (stops any running search, closes Settings popup, and wipes
+    /// any pending sensitive clipboard entry before the process exits, closing L11).
+    pub fn prepare_clean_shutdown(&self) {
+        if self.running.get_untracked() {
+            self.stop_search();
+        }
+        self.close_settings();
+        self.confirm_close_unsaved.set(false);
+        // Cancel any pending countdown and wipe clipboard if a secret copy was armed.
+        let had_secret = self
+            .last_copied_secret_hash
+            .lock()
+            .ok()
+            .and_then(|mut h| h.take())
+            .is_some();
+        self.clipboard_gen.fetch_add(1, Ordering::AcqRel);
+        self.clipboard_countdown.set(None);
+        if had_secret && !os_hardening::set_sensitive_clipboard_text("") {
+            self.spawn_owned(async {
+                let _ = set_clipboard_text(String::new()).await;
+            });
+        }
+    }
+
     /// Clears all live session run groups and their per-card reveal/copy state.
     pub fn clear_live_matches(&self) {
         self.set_scroll_offset_y(ScrollSlot::LiveMatches, 0.0);
         batch(|| {
+            self.confirm_clear_live.set(false);
+            self.confirm_close_unsaved.set(false);
             self.live_runs.set(Vec::new());
             self.item_reveal_overrides.update(|m| {
                 m.retain(|k, _| !k.starts_with("live:"));
@@ -2649,15 +3008,18 @@ impl AppController {
             }
             if gen_counter.load(Ordering::Acquire) == my_gen {
                 let current = clipboard_text().await;
-                let still_matches = expected_hash.is_some_and(|expected| {
-                    !current.is_empty()
-                        && <[u8; 32]>::from(Sha256::digest(current.as_bytes())) == expected
-                });
+                // Fail-safe (N12): clear when clipboard still matches the copied secret OR when
+                // `clipboard_text()` returns empty (which can indicate either already empty or a
+                // failed OS clipboard read). Skip only when a different non-empty user copy exists.
+                let should_clear = current.is_empty()
+                    || expected_hash.is_some_and(|expected| {
+                        <[u8; 32]>::from(Sha256::digest(current.as_bytes())) == expected
+                    });
                 if let Ok(mut h) = hash_slot.lock() {
                     *h = None;
                 }
                 countdown.set(None);
-                if still_matches {
+                if should_clear {
                     let _ = set_clipboard_text(String::new()).await;
                     status.set("Sensitive clipboard entry automatically cleared".to_owned());
                 } else {
@@ -2757,15 +3119,21 @@ impl AppController {
                 match VaultStore::open(&vault_path) {
                     Ok(store) => {
                         let res = if as_json {
-                            store.export_json_with_cipher(&dest, cipher.as_ref())
+                            store.export_json_resilient(&dest, cipher.as_ref())
                         } else {
-                            store.export_csv_with_cipher(&dest, cipher.as_ref())
+                            store.export_csv_resilient(&dest, cipher.as_ref())
                         };
                         match res {
-                            Ok(count) => {
+                            Ok(report) => {
                                 error.set(None);
+                                let corrupt_note = if report.corrupted.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (skipped {} damaged row(s))", report.corrupted.len())
+                                };
                                 status.set(format!(
-                                    "Exported {count} wallet(s) to {}",
+                                    "Exported {} wallet(s) to {}{corrupt_note}",
+                                    report.exported,
                                     dest.display()
                                 ));
                             }
@@ -2817,18 +3185,27 @@ impl AppController {
             if let Ok(Some(dest)) = picked {
                 match VaultStore::open(&vault_path) {
                     Ok(store) => {
-                        match store.export_encrypted_backup_with_params(
+                        match store.export_encrypted_backup_resilient_with_params(
                             &dest,
                             &pass,
                             cipher.as_ref(),
                             ACTIVE_KDF_PARAMS,
                         ) {
-                            Ok(count) => {
+                            Ok(report) => {
+                                let corrupt_note = if report.corrupted.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " (skipped {} damaged row(s))",
+                                        report.corrupted.len()
+                                    )
+                                };
                                 batch(|| {
                                     pass_sig.set(String::new());
                                     error.set(None);
                                     status.set(format!(
-                                        "Exported {count} wallet(s) to AES-256-GCM backup {}",
+                                        "Exported {} wallet(s) to AES-256-GCM backup {}{corrupt_note}",
+                                        report.exported,
                                         dest.display()
                                     ));
                                 });
@@ -2921,9 +3298,38 @@ impl AppController {
             if let Ok(Some(paths)) = picked
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = ctrl.restore_encrypted_backup_from_path(path);
+                if !ctrl.vault_encrypted.get_untracked() {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    batch(|| {
+                        ctrl.pending_plaintext_restore_path.set(Some(path));
+                        ctrl.error_message.set(None);
+                        ctrl.status_message.set(format!(
+                            "Warning: local vault is unencrypted. Restoring {fname} will store private keys in plaintext. Encrypt your vault first, or confirm plaintext restore."
+                        ));
+                    });
+                } else {
+                    let _ = ctrl.restore_encrypted_backup_from_path(path);
+                }
             }
         });
+    }
+
+    /// Confirms restoring a staged encrypted `.evault.json` backup into an unencrypted SQLite vault.
+    pub fn confirm_plaintext_restore_now(&self) {
+        if let Some(path) = self.pending_plaintext_restore_path.get_untracked() {
+            self.pending_plaintext_restore_path.set(None);
+            let _ = self.restore_encrypted_backup_from_path(path);
+        }
+    }
+
+    /// Cancels an armed plaintext restore warning without modifying the vault.
+    pub fn cancel_plaintext_restore(&self) {
+        self.pending_plaintext_restore_path.set(None);
+        self.status_message
+            .set("Cancelled restore into unencrypted vault".to_owned());
     }
 
     /// Exports a single EOA wallet private key to a standard Ethereum Web3 Secret Storage V3
@@ -3457,8 +3863,17 @@ impl AppController {
             self.persist_settings();
         }
 
+        let capped_by_memory_only = run_mode == RunMode::MemoryOnly
+            && (limit.is_none() || limit.is_some_and(|l| l > MAX_ENTRIES_PER_RUN as u64));
+        let effective_limit = if capped_by_memory_only {
+            Some(MAX_ENTRIES_PER_RUN as u64)
+        } else {
+            limit
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let force_stopped = Arc::new(AtomicBool::new(false));
+        let save_failed = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SearchStats::new());
         let pending_matches: Arc<Mutex<VecDeque<Wallet>>> = Arc::new(Mutex::new(VecDeque::new()));
         let save_errors: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -3466,13 +3881,16 @@ impl AppController {
 
         let active = Arc::new(ActiveRun {
             run_id,
+            run_mode,
+            capped_by_memory_only,
             stop: Arc::clone(&stop),
             force_stopped: Arc::clone(&force_stopped),
+            save_failed: Arc::clone(&save_failed),
             stats: Arc::clone(&stats),
             pending_matches: Arc::clone(&pending_matches),
             save_errors: Arc::clone(&save_errors),
             finished: Arc::clone(&finished),
-            target_limit: limit,
+            target_limit: effective_limit,
         });
         if let Ok(mut guard) = self.active_run.lock() {
             *guard = Some(Arc::clone(&active));
@@ -3487,31 +3905,55 @@ impl AppController {
             mode_summary,
             filter_summary,
             engine_summary: engine_label.clone(),
-            target_limit: limit,
+            target_limit: effective_limit,
             is_running: true,
             checked_count: 0,
             config: run_config.clone(),
+            persisted_to_vault: run_mode == RunMode::Live,
+            visible_limit: DEFAULT_LIVE_VISIBLE_CARDS,
             entries: Vec::new(),
         };
 
+        let mut kept_unsaved_history = false;
         batch(|| {
             self.error_message.set(None);
+            self.confirm_clear_live.set(false);
             self.running.set(true);
             self.checked.set(0);
             self.matched.set(0);
-            self.active_limit.set(limit);
+            self.active_limit.set(effective_limit);
             self.rate_per_sec.set(0.0);
             self.elapsed_ms.set(0);
             self.last_run_config.set(Some(run_config));
             self.active_tab.set(ResultsTab::LiveMatches);
             self.live_runs.update(|runs| {
                 runs.insert(0, new_group);
-                if runs.len() > MAX_RUN_HISTORY {
-                    runs.truncate(MAX_RUN_HISTORY);
+                // Evict only already-persisted or empty runs past MAX_RUN_HISTORY; never silently
+                // discard an older unsaved Memory-Only run containing unbacked keys (N1).
+                while runs.len() > MAX_RUN_HISTORY {
+                    if let Some(pos) = runs
+                        .iter()
+                        .rposition(|r| r.persisted_to_vault || r.entries.is_empty())
+                    {
+                        runs.remove(pos);
+                    } else {
+                        kept_unsaved_history = true;
+                        break;
+                    }
                 }
             });
-            self.status_message
-                .set(format!("Run #{run_id} active on {engine_label}..."));
+            let mut status_txt = format!("Run #{run_id} active on {engine_label}...");
+            if capped_by_memory_only {
+                status_txt.push_str(&format!(
+                    " (Memory-Only capped at {MAX_ENTRIES_PER_RUN} matches so no keys are dropped)"
+                ));
+            }
+            if kept_unsaved_history {
+                status_txt.push_str(
+                    " (Retained >40 unsaved Memory-Only runs; save or export older runs)",
+                );
+            }
+            self.status_message.set(status_txt);
         });
         self.persist_settings();
 
@@ -3522,12 +3964,17 @@ impl AppController {
                 match VaultStore::open(&vault_path) {
                     Ok(store) => Some(Mutex::new(store)),
                     Err(err) => {
+                        save_failed.store(true, Ordering::Release);
+                        stop.store(true, Ordering::Release);
                         if let Ok(mut errs) = save_errors.lock() {
                             errs.push_back(format!(
-                                "Vault open failed (matches kept in Live Matches only): {err}"
+                                "Vault open failed (search stopped so no keys are lost): {err}"
                             ));
                         }
-                        None
+                        if let Ok(mut guard) = finished.lock() {
+                            *guard = Some(Err(format!("Vault open failed: {err}")));
+                        }
+                        return;
                     }
                 }
             } else {
@@ -3537,6 +3984,8 @@ impl AppController {
             let pending_cb = Arc::clone(&pending_matches);
             let save_errs_cb = Arc::clone(&save_errors);
             let force_cb = Arc::clone(&force_stopped);
+            let stop_cb = Arc::clone(&stop);
+            let save_failed_cb = Arc::clone(&save_failed);
             let cipher_cb = active_cipher;
             let on_match = move |wallet: Wallet| {
                 // Never record late matches after an explicit force-stop (natural limit hits still
@@ -3547,12 +3996,17 @@ impl AppController {
                 if let Some(store) = &store_lock
                     && let Ok(guard) = store.lock()
                     && let Err(err) = guard.insert_wallet_with_cipher(&wallet, cipher_cb.as_ref())
-                    && let Ok(mut errs) = save_errs_cb.lock()
                 {
-                    errs.push_back(format!(
-                        "Vault persistence failed for {} (still shown in Live Matches): {err}",
-                        wallet.checksum_address
-                    ));
+                    // N4: stop searching immediately on vault write failure so subsequent matches
+                    // are never lost or silently dropped, while keeping this match in Live Matches.
+                    save_failed_cb.store(true, Ordering::Release);
+                    stop_cb.store(true, Ordering::Release);
+                    if let Ok(mut errs) = save_errs_cb.lock() {
+                        errs.push_back(format!(
+                            "Vault save failed for {} (search stopped; match kept in Live Matches): {err}",
+                            wallet.checksum_address
+                        ));
+                    }
                 }
                 if let Ok(mut q) = pending_cb.lock() {
                     q.push_back(wallet);
@@ -3563,7 +4017,7 @@ impl AppController {
                 let cfg = GpuSearchConfig {
                     mode,
                     filter,
-                    limit,
+                    limit: effective_limit,
                     run_mode,
                     devices: gpu_selection,
                     batch_size: batch_override,
@@ -3575,7 +4029,7 @@ impl AppController {
                 let cfg = CpuSearchConfig {
                     mode,
                     filter,
-                    limit,
+                    limit: effective_limit,
                     run_mode,
                     threads: cpu_threads,
                     extra_entropy,
@@ -3609,6 +4063,7 @@ impl AppController {
                         last_save_err = Some(e);
                     }
                 }
+                let had_save_failure = active.save_failed.load(Ordering::Acquire);
 
                 let checked = active.stats.checked();
                 let matched = active.stats.matched();
@@ -3627,12 +4082,18 @@ impl AppController {
                         ctrl.error_message.set(Some(err_msg));
                     }
 
-                    if has_new || done.is_some() {
+                    if has_new || done.is_some() || had_save_failure {
                         ctrl.live_runs.update(|runs| {
                             if let Some(group) = runs.iter_mut().find(|r| r.run_id == active_id) {
                                 group.checked_count = checked;
+                                if had_save_failure {
+                                    group.persisted_to_vault = false;
+                                }
                                 for wallet in drained {
-                                    if group.entries.len() < MAX_ENTRIES_PER_RUN {
+                                    // Never drop unsaved Memory-Only (or save-failed) matches (N1).
+                                    if !group.persisted_to_vault
+                                        || group.entries.len() < MAX_ENTRIES_PER_RUN
+                                    {
                                         let next_idx = group.entries.len() + 1;
                                         group.entries.push(LiveMatchEntry {
                                             index_in_run: next_idx,
@@ -3648,8 +4109,11 @@ impl AppController {
                     }
                 });
 
-                if has_new {
-                    ctrl.refresh_vault();
+                // N10: avoid re-deriving 200+ encrypted vault rows on the UI thread every 80ms;
+                // update only the O(1) SQLite count while on Live Matches, and refresh rows on
+                // Vault tab view or search completion.
+                if has_new && active.run_mode == RunMode::Live {
+                    ctrl.refresh_vault_count_only();
                 }
 
                 if let Some(outcome) = done {
@@ -3660,16 +4124,31 @@ impl AppController {
                         ctrl.running.set(false);
                         match outcome {
                             Ok(()) => {
-                                let suffix = if active.target_limit.is_some_and(|l| matched >= l) {
-                                    "Target reached"
+                                if active.capped_by_memory_only
+                                    && matched >= MAX_ENTRIES_PER_RUN as u64
+                                {
+                                    let warn = format!(
+                                        "Memory-Only buffer reached {MAX_ENTRIES_PER_RUN} matches - search paused so no keys are dropped. Save to Vault or Export Live Matches before continuing."
+                                    );
+                                    ctrl.error_message.set(Some(warn.clone()));
+                                    ctrl.status_message.set(warn);
+                                } else if had_save_failure {
+                                    ctrl.status_message.set(format!(
+                                        "Run #{active_id} stopped after vault save error ({matched} match(es) preserved in Live Matches)"
+                                    ));
                                 } else {
-                                    "Stopped"
-                                };
-                                ctrl.status_message.set(format!(
-                                    "Run #{active_id} {suffix}: {matched} match(es) across {} checked ({})",
-                                    crate::format::format_count(checked),
-                                    crate::format::format_rate(rate),
-                                ));
+                                    let suffix =
+                                        if active.target_limit.is_some_and(|l| matched >= l) {
+                                            "Target reached"
+                                        } else {
+                                            "Stopped"
+                                        };
+                                    ctrl.status_message.set(format!(
+                                        "Run #{active_id} {suffix}: {matched} match(es) across {} checked ({})",
+                                        crate::format::format_count(checked),
+                                        crate::format::format_rate(rate),
+                                    ));
+                                }
                             }
                             Err(err) => {
                                 ctrl.error_message.set(Some(err));
@@ -3678,7 +4157,13 @@ impl AppController {
                             }
                         }
                     });
-                    ctrl.refresh_vault();
+                    if active.run_mode == RunMode::Live {
+                        if ctrl.active_tab.get_untracked() == ResultsTab::Vault {
+                            ctrl.refresh_vault();
+                        } else {
+                            ctrl.refresh_vault_count_only();
+                        }
+                    }
                     break;
                 }
             }
@@ -3711,6 +4196,7 @@ impl AppController {
                     last_save_err = Some(e);
                 }
             }
+            let had_save_failure = active.save_failed.load(Ordering::Acquire);
 
             let checked = active.stats.checked();
             let matched = active.stats.matched();
@@ -3731,8 +4217,13 @@ impl AppController {
                 self.live_runs.update(|runs| {
                     if let Some(group) = runs.iter_mut().find(|r| r.run_id == active_id) {
                         group.checked_count = checked;
+                        if had_save_failure {
+                            group.persisted_to_vault = false;
+                        }
                         for wallet in drained {
-                            if group.entries.len() < MAX_ENTRIES_PER_RUN {
+                            if !group.persisted_to_vault
+                                || group.entries.len() < MAX_ENTRIES_PER_RUN
+                            {
                                 let next_idx = group.entries.len() + 1;
                                 group.entries.push(LiveMatchEntry {
                                     index_in_run: next_idx,
@@ -3750,8 +4241,12 @@ impl AppController {
                 ));
             });
 
-            if has_new {
-                self.refresh_vault();
+            if has_new && active.run_mode == RunMode::Live {
+                if self.active_tab.get_untracked() == ResultsTab::Vault {
+                    self.refresh_vault();
+                } else {
+                    self.refresh_vault_count_only();
+                }
             }
         } else {
             batch(|| {
