@@ -392,9 +392,13 @@ fn same_normalized_dir(a: &str, b: &str) -> bool {
 /// Inno Setup uninstaller (`unins*.exe`), without ever matching another application's uninstaller.
 #[cfg(any(target_os = "windows", test))]
 fn matches_app_or_uninstaller_shortcut(lnk: &Path, target_path: &str, exe_path: &Path) -> bool {
-    let Some(exe_name) = exe_path.file_name().and_then(std::ffi::OsStr::to_str) else {
+    let Some(exe_str) = exe_path.to_str() else {
         return false;
     };
+    let (exe_dir, exe_name) = split_path_components(exe_str);
+    if exe_name.is_empty() {
+        return false;
+    }
     if same_exe_name(target_path, exe_name) {
         return true;
     }
@@ -404,14 +408,12 @@ fn matches_app_or_uninstaller_shortcut(lnk: &Path, target_path: &str, exe_path: 
         return false;
     }
 
-    if let Some(exe_dir) = exe_path.parent().and_then(Path::to_str)
-        && same_normalized_dir(target_dir, exe_dir)
-    {
+    if !exe_dir.is_empty() && same_normalized_dir(target_dir, exe_dir) {
         return true;
     }
 
-    lnk.file_name()
-        .and_then(std::ffi::OsStr::to_str)
+    lnk.to_str()
+        .map(|s| split_path_components(s).1)
         .is_some_and(|name| name.eq_ignore_ascii_case("Uninstall Ecclesia Vanity.lnk"))
 }
 
