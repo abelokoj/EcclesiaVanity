@@ -81,7 +81,7 @@ Under [BIP-32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki), 
 
 ## Regex Engines, Pattern Examples & Case-Sensitive EIP-55 Matching
 
-Ecclesia Vanity supports comma-separated multi-pair Prefix/Suffix rules, `contains` rules, optional **Case-sensitive EIP-55 prefix / suffix / contains** (requiring exact EIP-55 uppercase/lowercase letters, multiplying expected difficulty by $2^{\text{alpha\_hex}}$), and multi-regex patterns (match **ANY** with OR or **ALL** with AND) across three selectable engines:
+Ecclesia Vanity supports comma-separated multi-pair Prefix/Suffix rules, `contains` rules, optional **Case-sensitive EIP-55 prefix / suffix / contains** (requiring exact EIP-55 uppercase/lowercase letters, multiplying expected difficulty by $2^{\text{letters}}$ for `a-f` hex characters), and multi-regex patterns (match **ANY** with OR or **ALL** with AND) across three selectable engines:
 
 | Engine Mode | Crate / Backend | Capabilities | Performance |
 | :--- | :--- | :--- | :--- |
